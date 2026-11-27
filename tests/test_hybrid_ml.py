@@ -8,9 +8,46 @@ import uuid
 import numpy as np
 
 from coach import hybrid_ml, ml_data, ml_models, sim_learning, match_retention
+from coach.strategies import seed
 
 
 class LearningTests(unittest.TestCase):
+    def test_sparse_imbalanced_features_do_not_saturate_newton_fit(self):
+        rng = np.random.default_rng(21)
+        x = rng.normal(size=(3000, 4))
+        x[:, 0] = rng.random(len(x)) < .03
+        positives = np.where(x[:, 0] == 1, .30, .02)
+        y = (rng.random(len(x)) < positives).astype(float)
+        probability = ml_models.logistic_predict(ml_models.fit_logistic(x, y), x)
+        for group in (x[:, 0] == 1, x[:, 0] == 0):
+            self.assertAlmostEqual(probability[group].mean(), y[group].mean(), delta=.01)
+        self.assertLess(np.mean((probability - y)**2), y.var())
+
+    def test_collapsed_fit_supplies_no_advice_or_checkpoint(self):
+        sample = ({'match_id':'one'}, np.ones((200, 14)), np.tile([1.,0.], 100))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ml_data,'STORE',Path(tmp)), patch.object(hybrid_ml,'_fps_datasets',return_value=[sample]):
+            result = hybrid_ml.train_fps()
+            self.assertFalse(result['model_fitted'])
+            self.assertEqual(result['status'], 'no_validated_gain')
+            self.assertNotIn('exploratory_associations', result)
+            self.assertFalse((Path(tmp)/'fps/model.npz').exists())
+
+    def test_racing_uses_observed_track_controls_and_stop_distance(self):
+        book = seed('racing')
+        adjusted = {'preview': .15, 'stops': [{**book['stops'][0], 'request_ahead_m': 120}]}
+        trial = {**book, 'map_profiles': {'highland': {**adjusted, 'fuel_load_kg': 999}}}
+        actual = ml_data.racing_features(trial, 'highland')
+        np.testing.assert_array_equal(actual, ml_data.racing_features({**book, **adjusted}))
+        np.testing.assert_array_equal(ml_data.racing_features(trial, 'parkland'), ml_data.racing_features(book))
+        self.assertEqual(np.count_nonzero(actual != ml_data.racing_features(book)), 2)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ml_data,'STORE',Path(tmp)/'ml'):
+            records = Path(tmp)/'logs'
+            records.mkdir()
+            result = {'status':'succeeded', 'recording':{'facts':{'track_id':'highland','finished':True}}}
+            (records/f'{uuid.uuid4()}.json').write_text(json.dumps({'played_strategy':trial,'result':result}))
+            row, = ml_data.racing_records(records)
+            np.testing.assert_array_equal(row['features'], actual)
+
     def test_logistic_generalizes_to_separate_examples_and_auc_handles_ties(self):
         rng=np.random.default_rng(7);x=rng.normal(size=(400,3));y=(x[:,0]+.5*x[:,1]>0).astype(float)
         model=ml_models.fit_logistic(x[:300],y[:300]);p=ml_models.logistic_predict(model,x[300:])

@@ -1,0 +1,43 @@
+--- a/formula_pace.py
++++ b/formula_pace.py
+@@ -17,12 +17,19 @@
+     qualified_grip = (highland_qualifying and c['distance'] > 0.
+                       and 140. <= c['s'] <= 6100.
+                       and self.wet < .86 and min(c['tyre_temp_c']) >= 44.)
++    crossover_qualifying = (self.phase == 'qualifying' and abs(self.length - 5803.167) < .1
++                            and c['distance'] > 0. and 135. <= c['s'] <= 4775.
++                            and min(c['tyre_temp_c']) >= 44.
++                            and not 2560. <= c['s'] <= 2900.)
++    qualified_grip = qualified_grip or crossover_qualifying
+     key = (qualified_grip, c['compound'], c['pit_stops'], self.o['tick'] // 30, int(self.wet * 100), int(min(c['tyre_temp_c']) / 2), int(max(c['tyre_temp_c']) / 2))
+     if key == self.pace_key:
+         return
+     table = self.tables[c['compound']]
+     band = min(3, int(self.wet * 4))
+     blend = self.wet * 4 - band
++    if crossover_qualifying and self.wet >= .90 and min(c['tyre_temp_c']) >= 55.:
++        blend = min(blend, .60)
+     nominal = table['nominal']
+     mass = p['dry_mass']
+     load = math.sqrt((mass + p['reference_fuel']) / (mass + c['fuel_kg']))
+@@ -435,11 +442,19 @@
+             reference=reference+.90*wet*np.minimum(1.,mass)*ramp*(own-reference)
+         lane, curve = self.road_geometry(self.wet_line(reference if last_bend_offset is None else reference+last_bend_offset), 0.0)
+     self.base_corner_curve = curve
++    if (self.phase == 'qualifying' and abs(self.length - 5803.167) < .1
++            and self.wet >= .85 and min(c['tyre_temp_c']) < 48.):
++        nodes = np.arange(self.count) * self.ds
++        cold_chicane = np.interp(nodes, (2620., 2700., 2730., 2770., 2860.),
++                                 (100., 15., 10.5, 10.5, 100.), left=100., right=100.)
++        final_chicane = np.interp(nodes, (5080., 5192., 5225., 5295., 5380.),
++                                  (100., 16., 13., 13., 100.), left=100., right=100.)
++        squared = np.minimum(squared, np.minimum(cold_chicane, final_chicane) ** 2)
+     self.base_squared = squared.copy()
+     ratio = np.clip(np.maximum(abs(self.reference_k), 0.0003) / np.maximum(curve, 0.0003), 0.35, 1.0)
+     self.gg_active = bool(self.capabilities) and (self.o['phase'] == 'race'
+         or (self.o['phase'] == 'qualifying' and abs(self.length - 5795.843) < .1) or qualified_grip)
+-    if qualified_grip and self.gg_active:
++    if highland_qualifying and qualified_grip and self.gg_active:
+         # The final linked turn keeps the nominal fallback curvature reserve.
+         # Its conservative ceiling propagates back through the approach.
+         nodes = np.arange(self.count) * self.ds

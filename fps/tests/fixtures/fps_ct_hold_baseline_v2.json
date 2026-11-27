@@ -1,0 +1,182 @@
+{
+  "schema": 1,
+  "reference_bundle_sha256": "4127d748807c0aa20990f0db83a04520b68bd62b61bca0847086e0f1ae13ff0c",
+  "held_out_reset_seed": 731391,
+  "maps": {
+    "mirage-cs2-v54": {
+      "sha256": "cd356bd50897dc0625c311a4a2728f4a995d2611e11e87ffb950f729f24c00eb",
+      "sites": {
+        "A": {
+          "point": [
+            36.0,
+            79.5,
+            15.7328
+          ],
+          "watch": [
+            40.949747,
+            84.449747,
+            16.1728
+          ],
+          "reviewed_setup_seconds": 12.45,
+          "setup_deadline_seconds": 17.02,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        },
+        "B": {
+          "point": [
+            108.0444,
+            41.3213,
+            15.7328
+          ],
+          "watch": [
+            102.682089,
+            45.820813,
+            16.1728
+          ],
+          "reviewed_setup_seconds": 15.95,
+          "setup_deadline_seconds": 22.78,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        }
+      }
+    },
+    "dust2-cs2-v54": {
+      "sha256": "6ccd57e93783487eb18712a22b70eaf0770f7de618db90bdaab8e68208eafc3c",
+      "sites": {
+        "A": {
+          "point": [
+            176.0,
+            128.0,
+            23.26713
+          ],
+          "watch": [
+            168.2726,
+            130.0706,
+            23.7071
+          ],
+          "reviewed_setup_seconds": 12.9,
+          "setup_deadline_seconds": 28.25,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        },
+        "B": {
+          "point": [
+            168.90462,
+            60.76406,
+            20.15563
+          ],
+          "watch": [
+            161.6541577037068,
+            64.1450060939256,
+            20.59563
+          ],
+          "reviewed_setup_seconds": 13.45,
+          "setup_deadline_seconds": 20.02,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        }
+      }
+    },
+    "borgo-r3-v54": {
+      "sha256": "13b1b731bc98d42b6f3d3c63d223d91c6a8a445ebfc9246f126bff59b6394571",
+      "sites": {
+        "A": {
+          "point": [
+            112.04905,
+            97.97949,
+            0.6
+          ],
+          "watch": [
+            109.2206,
+            95.1511,
+            1.04
+          ],
+          "reviewed_setup_seconds": 15.05,
+          "setup_deadline_seconds": 17.03,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        },
+        "B": {
+          "point": [
+            36.5,
+            89.5,
+            0.0
+          ],
+          "watch": [
+            35.11081457866456,
+            81.62153797590234,
+            0.44
+          ],
+          "reviewed_setup_seconds": 12.9,
+          "setup_deadline_seconds": 21.0,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        }
+      }
+    },
+    "nevaio-r3-v54": {
+      "sha256": "3baf67d178b516b30fc11a6415d068d028451be5c1780eaca728546ec5f1b9af",
+      "sites": {
+        "A": {
+          "point": [
+            119.22161,
+            68.46131,
+            0.0
+          ],
+          "watch": [
+            113.56475575050762,
+            74.11816424949238,
+            0.44
+          ],
+          "reviewed_setup_seconds": 10.25,
+          "setup_deadline_seconds": 19.77,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        },
+        "B": {
+          "point": [
+            67.0,
+            13.0,
+            0.0
+          ],
+          "watch": [
+            60.238519,
+            14.811733,
+            0.44
+          ],
+          "reviewed_setup_seconds": 10.0,
+          "setup_deadline_seconds": 17.0,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        }
+      }
+    },
+    "molo-r3-v54": {
+      "sha256": "7d51ac370964601a281dcb4f130b83df0cffdd417dacc37129410f28e1a1343e",
+      "sites": {
+        "A": {
+          "point": [
+            86.2,
+            96.85,
+            1.2
+          ],
+          "watch": [
+            80.6109,
+            92.6855,
+            1.64
+          ],
+          "reviewed_setup_seconds": 12.2,
+          "setup_deadline_seconds": 14.7,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        },
+        "B": {
+          "point": [
+            109.6,
+            85.1,
+            0.6
+          ],
+          "watch": [
+            113.6,
+            78.1718,
+            1.04
+          ],
+          "reviewed_setup_seconds": 8.15,
+          "setup_deadline_seconds": 12.55,
+          "deadline_basis": "Reviewed setup deadline preserved on the deployed runtime"
+        }
+      }
+    }
+  }
+}

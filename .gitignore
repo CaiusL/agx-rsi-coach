@@ -14,7 +14,8 @@ venv/
 build/
 dist/
 sim/out/
-sim/params/*_measured.json
+/fps/sim/*_measured.json
+/racing/sim/*_measured.json
 # Local operator notes and private run history are not project documentation.
 HANDOFF.md
 BRIEF.md

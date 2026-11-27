@@ -15,13 +15,35 @@ def fit_logistic(x,y,regularization=1.):
     weights=np.zeros(design.shape[1]);prior=float(np.clip(y.mean(),1e-4,1-1e-4))
     weights[0]=math.log(prior/(1-prior))
     penalty=np.eye(len(weights))*regularization;penalty[0,0]=1e-6
-    for _ in range(35):
+    def objective(coefficients):
+        logits = design @ coefficients
+        # log(1 + exp(-signed_logit)) stays finite for confident predictions.
+        loss = np.logaddexp(0, (1 - 2*y) * logits).sum()
+        return float(loss + .5 * coefficients @ penalty @ coefficients)
+
+    loss = objective(weights)
+    for _ in range(60):
         predicted=sigmoid(design@weights)
         gradient=design.T@(predicted-y)+penalty@weights
         hessian=design.T@(design*np.maximum(predicted*(1-predicted),1e-6)[:,None])+penalty
         step=np.linalg.solve(hessian,gradient)
-        weights-=step
-        if np.linalg.norm(step)<1e-6:break
+        decrement = float(gradient @ step)
+        if not np.isfinite(decrement) or decrement < 0:
+            raise ValueError('Invalid Newton step fitting FPS risk')
+        if decrement <= 1e-9:
+            break
+        for _ in range(40):
+            candidate = weights - step
+            candidate_loss = objective(candidate)
+            if np.isfinite(candidate_loss) and candidate_loss <= loss - 1e-4 * decrement:
+                weights, loss = candidate, candidate_loss
+                break
+            step *= .5
+            decrement *= .5
+        else:
+            raise ValueError('FPS risk fit failed to reduce the penalized loss')
+    else:
+        raise ValueError('FPS risk fit did not converge')
     return {'weights':weights,'mean':mean,'scale':scale}
 
 

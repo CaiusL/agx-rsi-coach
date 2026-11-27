@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "match_id": "71366f19-e543-4bdb-9d5a-35bf88527887",
+  "map_id": "mirage-cs2-v54",
+  "map_sha256": "cd356bd50897dc0625c311a4a2728f4a995d2611e11e87ffb950f729f24c00eb",
+  "seed": 1875007818,
+  "contract_id": "rsi-fps-5.5",
+  "seat_number": 2,
+  "seat_index": 1,
+  "team": 0,
+  "side": "attack",
+  "role": 0,
+  "spawn_team": "T",
+  "spawn_index": 4,
+  "spawn": {
+    "nav_id": "936",
+    "position": [95.1424, 134.163, 15.807640991007965],
+    "yaw": -1.5707963267948966
+  },
+  "objective": {
+    "id": "A",
+    "center": [44.67, 88.18, 15.42799997329712],
+    "radius": 6.1
+  },
+  "me": {
+    "cash": 800,
+    "armor": 0,
+    "carrying_bomb": false,
+    "weapons": [null, {"id": "pistol", "ammo": 20, "reserve": 60, "shot_ready": 0}, {"id": "knife"}],
+    "active_slot": 1,
+    "ammo": 20,
+    "helmet": false
+  },
+  "bomb": {
+    "id": "r0:bomb",
+    "state": "held",
+    "carrier": 2,
+    "position": null,
+    "site": null,
+    "fuse_end_tick": null
+  },
+  "physics_hz": 60,
+  "decision_hz": 20,
+  "buy_ticks": 360,
+  "buy_deadline_tick": 1860,
+  "live_end_tick": 7260,
+  "live_seconds": 70,
+  "repeats": 2,
+  "metrics": {
+    "exit_15m_seconds": "First completed live decision with horizontal displacement strictly greater than 15 m from reset.",
+    "site_enter_seconds": "First completed live decision at 3D distance strictly smaller than A's published radius.",
+    "renewed_static_attempts": "New movement into a previously corroborated static crossing after disengagement. A continuous blocked approach counts once even if the directed endpoint changes."
+  },
+  "approaches": {
+    "movement_min": 0.2,
+    "max_progress_m": 0.008,
+    "max_translation_m": 0.025,
+    "contact_radius_m": 0.45,
+    "floor_tolerance_m": 0.22,
+    "direction_cosine_min": 0.72,
+    "disengage_decisions": 3,
+    "static_probe_ticks": 21,
+    "static_probe_move_forward": 0.55,
+    "static_probe_passage_m": 0.07
+  },
+  "acceptance": {
+    "exit_15m_seconds": 15,
+    "site_enter_seconds": 45,
+    "renewed_static_attempts": 0,
+    "jump_requests": 0
+  },
+  "controls": {
+    "v29": {
+      "archive": "state/releases/counted-20261114T160000Z/fps-v7-62a4881801a9/fps-v7.zip",
+      "sha256": "81cf7f8d0c9ca423fe71136408b485e0e1106885d66b7ef565a58963b1816838",
+      "exit_15m_seconds": 9.0,
+      "site_enter_seconds": 35.05
+    },
+    "v30": {
+      "archive": "state/releases/counted-20261114T160000Z/fps-v8-a4de1f2c2ce4/fps-v8.zip",
+      "sha256": "ffc16367e32da4d5eb8ca88f41137ba6ba72e3f7a218338c5e66c48e8c7b4741",
+      "exit_15m_seconds": 9.0,
+      "site_enter_seconds": 35.05
+    },
+    "v47": {
+      "archive": "state/releases/counted-20261114T160000Z/fps-v25-076b3d746242/fps-v25.zip",
+      "sha256": "622725b68fe3a7f3323330b4bc1a92060e79b9a357cdbe7e6e818851e88c8038",
+      "exit_15m_seconds": null,
+      "site_enter_seconds": null
+    }
+  }
+}

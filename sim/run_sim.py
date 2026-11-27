@@ -3,7 +3,7 @@
 Racing: kit sim/optimize.py searches a lateral line + speed profile per track.
 FPS:    kit sim/optimize.py searches spawn routes + a minimax position per site.
 
-Parameters come from sim/params/*.json. Fields measured from our own public
+Parameters come from each game’s sim/params.json. Fields measured from our own public
 recordings are tagged "measured"; the rest are labelled estimates. Local
 objectives are approximations, NOT platform scores.
 """
@@ -17,8 +17,8 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-RACING_KIT = ROOT / "agx-racing-kit"
-FPS_KIT = ROOT / "agx-fps-kit"
+RACING_KIT = ROOT / "racing/agx-racing-kit"
+FPS_KIT = ROOT / "fps/agx-fps-kit"
 OUT = ROOT / "sim/out"
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -71,10 +71,10 @@ def main() -> None:
     which = sys.argv[1] if len(sys.argv) > 1 else "both"
     summary = {}
     if which in ("racing", "both"):
-        rp = json.loads((ROOT / "sim/params/racing.json").read_text())
+        rp = json.loads((ROOT / "racing/sim/params.json").read_text())
         summary["racing"] = racing(rp["parameters"])
     if which in ("fps", "both"):
-        fp = json.loads((ROOT / "sim/params/fps.json").read_text())
+        fp = json.loads((ROOT / "fps/sim/params.json").read_text())
         summary["fps"] = fps(fp["parameters"])
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2, default=float) + "\n")
     print(json.dumps(summary, indent=2, default=float))

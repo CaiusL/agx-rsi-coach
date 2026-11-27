@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>PIT WALL · model reasoning console</title>
 <meta name="description" content="Live model reasoning from the RSI coach, plus a direct chat lane to the configured model.">
-<link rel="stylesheet" href="app.css?v=chat-toggle-9">
+<link rel="stylesheet" href="app.css?v=spacious-overview">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23151e19'/%3E%3Cpath d='M7 22V10h4l5 8 5-8h4v12h-4v-6l-5 7-5-7v6z' fill='%23b8ddc8'/%3E%3C/svg%3E">
 </head>
 <body>
@@ -23,7 +23,7 @@
     <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <span class="brand-text">
       <b>PIT&nbsp;WALL</b>
-      <em>model reasoning console</em>
+      <em>competition coach</em>
     </span>
   </div>
 
@@ -47,7 +47,84 @@
 <div class="shell">
 
   <!-- ─────────────── telemetry rail ─────────────── -->
-  <aside class="rail" id="telemetry" aria-label="Telemetry">
+  <aside class="rail" id="telemetry" aria-label="Overview and controls">
+    <div class="rail-toggles">
+      <button class="view-btn" id="providerBtn" type="button" aria-expanded="false" aria-controls="providerPanel">Show model</button>
+      <button class="view-btn" id="queueBtn" type="button" aria-expanded="false" aria-controls="queuePanel">Show queue</button>
+    </div>
+    <section class="panel provider-panel" id="providerPanel" aria-labelledby="providerHeading" hidden>
+      <div class="panel-head"><h2 id="providerHeading">Harness model</h2><span class="tag" id="providerBadge">Checking</span></div>
+      <p class="queue-note" id="providerActive">Reading provider settings…</p>
+      <label class="queue-note" for="providerModel">API model</label>
+      <select id="providerModel" aria-label="Qwen API model"></select>
+      <div class="improve-row"><button class="improve-btn" id="useQwen" type="button">Use Qwen API</button><button class="ghost-btn" id="useLocal" type="button">Use local oMLX</button></div>
+      <p class="queue-note" id="providerStatus" aria-live="polite">Applies to both games between completed cycles. Keys stay on the server.</p>
+    </section>
+    <section class="panel queue-panel" id="queuePanel" aria-labelledby="queueHeading" hidden>
+      <div class="panel-head"><h2 id="queueHeading">Improvement queue</h2><span class="tag" id="queueStatus">Checking</span></div>
+      <div id="improvementQueue" aria-live="polite"><p class="queue-note">Checking the coach schedule…</p></div>
+    </section>
+    <section class="panel game-panel reveal" data-game="racing" id="panelRacing">
+      <div class="panel-head">
+        <h2><i class="team-dot racing"></i>Racing</h2>
+        <span class="tag" id="racingState">—</span>
+      </div>
+      <div class="game-meta">
+        <span>loss streak <b id="racingStreak">—</b></span>
+      </div>
+      <div class="improve-row">
+        <button class="improve-btn" type="button" data-improve="racing">Run sim + improve</button>
+        <button class="ghost-btn" type="button" data-stop-session="racing" hidden>Stop session</button>
+      </div>
+      <div class="improve-status" id="racingImproveStatus" hidden></div>
+      <details class="game-details disclosure">
+        <summary>Details &amp; more actions</summary>
+        <div class="draft-status" id="racingSessionStatus" hidden></div>
+        <div class="draft-status" id="racingDraftStatus" hidden></div>
+        <div class="draft-status" id="racingMlStatus" hidden></div>
+      <div class="game-summary" id="racingSummary"></div>
+      <section class="awareness-panel" id="racingAwareness" aria-label="Racing awareness" aria-live="polite"></section>
+        <div class="improve-row secondary-actions">
+        <a class="view-btn" href="/sim-replay.html">View sim replay</a>
+        <a class="view-btn" href="/sim-replay.html?proposal=latest">Harness proposal replay</a>
+        <a class="view-btn" href="/sim-replay.html?ghost=latest">AGX winner ghosts</a>
+        <a class="view-btn" href="/sim-replay.html?winners=current">Current results vs winners</a>
+        <button class="upload-btn" type="button" data-upload="racing" disabled>Upload to AGX</button>
+        <button class="ghost-btn" type="button" data-test-upload="racing" aria-haspopup="dialog" disabled>Test upload</button>
+          <button class="ghost-btn" type="button" data-filter-game="racing">Filter reasoning →</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="panel game-panel reveal" data-game="fps" id="panelFps">
+      <div class="panel-head">
+        <h2><i class="team-dot fps"></i>FPS</h2>
+        <span class="tag" id="fpsState">—</span>
+      </div>
+      <div class="game-meta">
+        <span>loss streak <b id="fpsStreak">—</b></span>
+      </div>
+      <div class="improve-row">
+        <button class="improve-btn" type="button" data-improve="fps">Run sim + improve</button>
+        <button class="ghost-btn" type="button" data-stop-session="fps" hidden>Stop session</button>
+      </div>
+      <div class="improve-status" id="fpsImproveStatus" hidden></div>
+      <details class="game-details disclosure">
+        <summary>Details &amp; more actions</summary>
+        <div class="draft-status" id="fpsSessionStatus" hidden></div>
+        <div class="draft-status" id="fpsDraftStatus" hidden></div>
+        <div class="draft-status" id="fpsMlStatus" hidden></div>
+        <div class="draft-status" id="fpsQualityStatus" hidden></div>
+      <div class="game-summary" id="fpsSummary"></div>
+      <section class="awareness-panel" id="fpsAwareness" aria-label="FPS awareness" aria-live="polite"></section>
+        <div class="improve-row secondary-actions">
+        <button class="upload-btn" type="button" data-upload="fps" disabled>Upload to AGX</button>
+        <button class="ghost-btn" type="button" data-test-upload="fps" aria-haspopup="dialog" disabled>Test upload</button>
+          <button class="ghost-btn" type="button" data-filter-game="fps">Filter reasoning →</button>
+        </div>
+      </details>
+    </section>
+
     <section class="panel round-panel reveal">
       <div class="panel-head"><h2>Round &amp; activity</h2><span class="tag" id="roundTag">—</span></div>
       <div class="round-body">
@@ -63,7 +140,8 @@
           <div><dt>scheduling</dt><dd id="schedErr">—</dd></div>
         </dl>
       </div>
-      <div class="pulse-panel">
+      <details class="pulse-panel disclosure">
+      <summary>Model activity</summary>
       <div class="panel-head"><h3>Model calls</h3><span class="tag" id="pulseTag">—</span></div>
       <svg class="spark" id="spark" viewBox="0 0 260 64" preserveAspectRatio="none" aria-hidden="true"></svg>
       <div class="pulse-stats">
@@ -71,53 +149,12 @@
         <div><b id="pulseAvg">—</b><em>avg seconds</em></div>
         <div><b id="pulseThink">—</b><em>thinking chars</em></div>
       </div>
-      </div>
+      </details>
     </section>
 
-    <section class="panel game-panel reveal" data-game="racing" id="panelRacing">
-      <div class="panel-head">
-        <h2><i class="team-dot racing"></i>Racing</h2>
-        <span class="tag" id="racingState">—</span>
-      </div>
-      <div class="game-meta">
-        <span>gen <b id="racingGen">—</b></span>
-        <span>phase <b id="racingPhase">—</b></span>
-        <span>loss streak <b id="racingStreak">—</b></span>
-      </div>
-      <div class="slots" id="racingSlots"></div>
-      <div class="improve-row">
-        <button class="improve-btn" type="button" data-improve="racing">Run sim + improve</button>
-        <button class="ghost-btn" type="button" data-stop-session="racing" hidden>Stop session</button>
-        <button class="upload-btn" type="button" data-upload="racing" disabled>Upload to AGX</button>
-      </div>
-      <div class="draft-status" id="racingSessionStatus" hidden></div>
-      <div class="draft-status" id="racingDraftStatus" hidden></div>
-      <div class="draft-status" id="racingMlStatus" hidden></div>
-      <div class="improve-status" id="racingImproveStatus" hidden></div>
-      <button class="ghost-btn" type="button" data-filter-game="racing">Filter reasoning →</button>
-    </section>
-
-    <section class="panel game-panel reveal" data-game="fps" id="panelFps">
-      <div class="panel-head">
-        <h2><i class="team-dot fps"></i>FPS</h2>
-        <span class="tag" id="fpsState">—</span>
-      </div>
-      <div class="game-meta">
-        <span>gen <b id="fpsGen">—</b></span>
-        <span>phase <b id="fpsPhase">—</b></span>
-        <span>loss streak <b id="fpsStreak">—</b></span>
-      </div>
-      <div class="slots" id="fpsSlots"></div>
-      <div class="improve-row">
-        <button class="improve-btn" type="button" data-improve="fps">Run sim + improve</button>
-        <button class="ghost-btn" type="button" data-stop-session="fps" hidden>Stop session</button>
-        <button class="upload-btn" type="button" data-upload="fps" disabled>Upload to AGX</button>
-      </div>
-      <div class="draft-status" id="fpsSessionStatus" hidden></div>
-      <div class="draft-status" id="fpsDraftStatus" hidden></div>
-      <div class="draft-status" id="fpsMlStatus" hidden></div>
-      <div class="improve-status" id="fpsImproveStatus" hidden></div>
-      <button class="ghost-btn" type="button" data-filter-game="fps">Filter reasoning →</button>
+    <section class="panel submission-panel reveal" id="submissionPanel" aria-labelledby="submissionHeading">
+      <div class="panel-head"><h2 id="submissionHeading">Next submission</h2><span class="tag" id="submissionStatus">—</span></div>
+      <details class="disclosure"><summary>View selected files</summary><div id="submissionFiles" aria-live="polite"><p class="queue-note">Reading selected files…</p></div></details>
     </section>
 
   </aside>
@@ -126,7 +163,7 @@
   <main class="stream">
     <div class="stream-head">
       <div class="stream-title">
-        <h1>Live reasoning</h1>
+        <div><span class="eyebrow">COACH ACTIVITY</span><h1>Live reasoning</h1><p class="stream-description">Follow what your coach is working on, as it happens.</p></div>
         <span class="live" id="liveBadge"><i></i>tracing</span>
       </div>
       <div class="stream-tools">
@@ -149,7 +186,7 @@
       </div>
     </div>
 
-    <details class="ml-results" id="mlResults" open>
+    <details class="ml-results" id="mlResults">
       <summary>
         <span><b>Local ML results</b><small id="mlResultsSubtitle">Waiting for the first model report</small></span>
         <span class="tag" id="mlResultsGeneration">—</span>
@@ -161,7 +198,7 @@
 
     <div class="feed-empty" id="feedEmpty" hidden>
       <b>No reasoning matches this filter.</b>
-      <span>The coach traces every model call to <code>state/reasoning.jsonl</code>. New calls appear here the moment they start.</span>
+      <span>New activity will appear here as your coach works. Try another filter or clear your search.</span>
       <button class="ghost-btn" type="button" id="clearFilters">Clear filters</button>
     </div>
 
@@ -271,8 +308,26 @@
   </section>
 </div>
 
+<dialog id="testUploadDialog" class="test-upload-dialog" aria-labelledby="testUploadHeading">
+  <form method="dialog" id="testUploadForm">
+    <h2 id="testUploadHeading">Test upload</h2>
+    <p id="testUploadSelection"></p>
+    <label for="testUploadKey">Dummy account API key</label>
+    <input type="password" id="testUploadKey" required autocomplete="off">
+    <label for="testUploadAgent">Dummy agent ID (optional)</label>
+    <input type="text" id="testUploadAgent" autocomplete="off" placeholder="Blank creates a test agent">
+    <p id="testUploadResult" role="status"></p>
+    <div class="improve-row">
+      <button class="ghost-btn" type="button" id="testUploadClose">Close</button>
+      <button class="upload-btn" type="submit" id="testUploadSend">Send test ZIP</button>
+    </div>
+  </form>
+</dialog>
 <div class="toasts" id="toasts" aria-live="assertive"></div>
-<script src="ml-results.js?v=1"></script>
-<script src="app.js?v=chat-toggle-9"></script>
+<script src="ml-results.js?v=whole-map-4"></script>
+<script src="queue-results.js?v=upload-cadence"></script>
+<script src="awareness-results.js?v=whole-map-7"></script>
+<script src="submission-files.js?v=upload-cadence"></script>
+<script src="app.js?v=spacious-overview"></script>
 </body>
 </html>

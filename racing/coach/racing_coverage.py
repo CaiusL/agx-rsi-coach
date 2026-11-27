@@ -1,0 +1,98 @@
+"""Cache full-distance track/weather trials and run one CPU simulation at a time."""
+import fcntl
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from coach import racing_pace, racing_resources, racing_rules, racing_simulator, training
+from coach.config import ROOT
+
+TRACKS = ('crossover', 'highland', 'parkland')
+PROFILES = ('dry', 'wetting', 'wet', 'drying', 'damp', 'saturated')
+RUNNER = Path(__file__).with_name('racing_distance_runner.py')
+
+
+@contextmanager
+def sim_slot(root=None):
+    root = root or training.STORE/'racing-coverage'
+    root.mkdir(parents=True,exist_ok=True)
+    with (root/'sim.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        racing_resources.wait_for_capacity()
+        yield
+
+
+def fingerprint():
+    sim = ROOT/'racing/agx_racing_gpusim'
+    paths = [RUNNER, Path(__file__), Path(racing_resources.__file__),
+             Path(__file__).with_name('racing_mac_runner.py'), Path(__file__).with_name('replay_racing.py'),
+             Path(__file__).with_name('racing_traffic.py'),
+             sim/'sim/registry.json', *(sim/'sim/ref'/n for n in ('model.py','race_rules.py','track.py')),
+             Path(racing_rules.__file__), Path(racing_simulator.__file__), *racing_simulator.source_files()]
+    for track in TRACKS:
+        paths.extend([ROOT/f'racing/assets/grid/{track}.json',sim/f'tracks_public/{track}.json',
+                      sim/f'docs/kit_20261113/racing-{track}.mapdata.json'])
+    return hashlib.sha256(b''.join(p.read_bytes() for p in paths)).hexdigest()
+
+
+def measure(package, root=None):
+    root = (root or training.STORE)/'racing-coverage'
+    identity = hashlib.sha256(package.read_bytes()).hexdigest()
+    evaluator = fingerprint()
+    folder = root/evaluator/identity
+    folder.mkdir(parents=True,exist_ok=True)
+    cases = []
+    for profile in PROFILES:
+        for track in TRACKS:
+            path = folder/f'{track}-{profile}.json'
+            if path.exists():
+                cases.append(json.loads(path.read_text()))
+                continue
+            with sim_slot(root):
+                if path.exists():
+                    row = json.loads(path.read_text())
+                else:
+                    proc = subprocess.run(['/usr/bin/nice','-n','10',sys.executable,'-I',str(RUNNER),
+                                           str(package.resolve()),track,profile],capture_output=True,text=True,
+                                          env=racing_resources.environment(),check=True,timeout=900)
+                    row = json.loads(proc.stdout)
+                    if (row['track'],row['profile']) != (track,profile):
+                        raise ValueError('Full-distance case identity changed.')
+                    training._save(path,row)
+            cases.append(row)
+    report = {'bundle_sha256':identity,'evaluator':evaluator,'cases':cases,'folder':str(folder)}
+    training._save(folder/'report.json', report)
+    return report
+
+
+def case_failures(row):
+    problems = []
+    if not row['clean'] or row['end'] not in ('finished','time_limit'):
+        problems.append('damage, road exit or retirement')
+    if row['completed_laps'] < 4:
+        problems.append('four laps incomplete')
+    if row.get('dry_compound_rule_met') is not True:
+        problems.append('dry compound requirement')
+    return problems
+
+
+def screen(package, baseline, *, winner_flag=None):
+    parent = measure(baseline)
+    candidate = measure(package)
+    failures = []
+    flag_cases = []
+    for before, after in zip(parent['cases'], candidate['cases']):
+        if problems := case_failures(after):
+            failures.append({'track':after['track'],'weather':after['profile'],'reasons':problems,
+                             'baseline_laps':before['completed_laps'],'candidate_laps':after['completed_laps'],
+                             'events':after['events'][:2], 'end':after['end']})
+        if winner_flag and (timing := racing_pace.simulated_flag(after,winner_flag)) is not None:
+            flag_cases.append({'profile':after['profile'], 'baseline':racing_pace.simulated_flag(before,winner_flag),
+                               'candidate':timing})
+    return dict(ok=not failures, cases=len(candidate['cases']), failures=failures,
+                bundle_sha256=candidate['bundle_sha256'],baseline_sha256=parent['bundle_sha256'],
+                evaluator=candidate['evaluator'], folder=candidate['folder'],baseline_folder=parent['folder'],
+                **({'winner_flag':{**winner_flag,'synthetic_cases':flag_cases}} if winner_flag else {}))

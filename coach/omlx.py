@@ -6,6 +6,9 @@ The historical module/function names remain compatible with existing callers.
 from __future__ import annotations
 
 import json
+import errno
+from http.client import IncompleteRead
+import os
 import re
 import time
 import urllib.error
@@ -20,6 +23,7 @@ _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 TRACE = Path(__file__).resolve().parents[1] / "state" / "reasoning.jsonl"
 _TRACE_CHARS = 60_000
+RACING_PROMPT_BYTE_LIMIT = 24_000
 
 
 def _trace(record: dict) -> None:
@@ -27,9 +31,14 @@ def _trace(record: dict) -> None:
     try:
         TRACE.parent.mkdir(parents=True, exist_ok=True)
         with TRACE.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.write(json.dumps({'pid':os.getpid(),**record}, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def _open_model_request(request,timeout):
+    """Model-only transport boundary; unit tests replace it without touching AGX."""
+    return urllib.request.urlopen(request,timeout=timeout)
 
 
 def close_stale_calls(reason: str = "interrupted by coach restart") -> int:
@@ -71,16 +80,42 @@ class OmlxError(RuntimeError):
     pass
 
 
+class OmlxJsonConflict(OmlxError):
+    def __init__(self, fragments=(), separator='', suffix=''):
+        super().__init__('oMLX returned multiple conflicting JSON objects')
+        self.fragments = fragments
+        self.separator = separator
+        self.suffix = suffix
+
+
 class OmlxTransportError(OmlxError):
     """Transient model-service connectivity/quota failure, not candidate quality."""
 
 
+class OmlxOutputBudgetError(OmlxTransportError):
+    """A thinking call reached its budget with a recoverable analysis artifact."""
+    def __init__(self, reasoning, *, call_id=None, finish_reason=None, usage=None):
+        super().__init__("Model exhausted its output budget before producing a visible answer")
+        self.reasoning = reasoning
+        self.call_id = call_id
+        self.finish_reason = finish_reason
+        self.usage = usage or {}
+
+
 def request_payload(cfg, model, messages, max_tokens, sampling=None, think=False, stream=False):
     """Send local extensions only to oMLX; use the provider's token field."""
-    payload = {'model':model, 'messages':messages, cfg.llm_token_field:max_tokens}
+    payload = {'model':model, 'messages':messages}
+    if max_tokens is not None:payload[cfg.llm_token_field]=max_tokens
     if stream: payload['stream'] = True
     if cfg.llm_provider == 'omlx':
-        payload['chat_template_kwargs'] = {'enable_thinking':think}
+        template = {'enable_thinking': think}
+        model_name = model.rsplit('/', 1)[-1].rsplit('--', 1)[-1].casefold()
+        if not think and model_name.startswith('inkling-'):
+            # Inkling's template uses reasoning_effort instead of enable_thinking.
+            template = {'reasoning_effort': 'minimal'}
+        payload['chat_template_kwargs'] = template
+    elif cfg.llm_provider=='qwen' and model.lower().startswith(('qwen','deepseek')):
+        payload['enable_thinking']=think
     if cfg.llm_send_sampling:
         allowed = {'temperature','top_p'} | ({'top_k'} if cfg.llm_provider == 'omlx' else set())
         payload.update({k:v for k,v in (sampling or {'temperature':.3}).items() if k in allowed and v is not None})
@@ -89,25 +124,46 @@ def request_payload(cfg, model, messages, max_tokens, sampling=None, think=False
 
 def chat_json(
     base_url: str, model: str, messages: list[dict], api_key: str = "",
-    timeout: int = 240, max_tokens: int = 1800, sampling: dict | None = None,
-    think: bool = False, label: str = "",
+    timeout: int = 240, max_tokens: int | None = 1800, sampling: dict | None = None,
+    think: bool = False, label: str = "", repair_format: bool = False,
 ) -> dict:
-    return _parse_json(chat_text(
+    content = chat_text(
         base_url, model, messages, api_key, timeout, max_tokens, sampling, think, label,
-    ))
+    )
+    try:
+        return _parse_json(content)
+    except OmlxError as exc:
+        if not repair_format or not str(exc).startswith('oMLX JSON failed:'):
+            raise
+        # Ask the author to escape its artifact. Never guess edits to source
+        # strings, accept conflicting objects, or retry a transport failure.
+        corrected = chat_text(base_url, model, [
+            {'role':'system','content':
+                'Correct JSON syntax only. Preserve every field and its meaning, including quoted source code. '
+                'Escape double quotes, backslashes and newlines inside strings correctly. '
+                'Return exactly one valid JSON object. Do not add a new hypothesis, source edit or explanation.'},
+            {'role':'user','content':str(exc).split(':',2)[0]+ '\nOriginal artifact:\n'+content},
+        ], api_key, min(timeout,90), max_tokens, sampling, False,
+            (label+' · JSON format correction').strip())
+        return _parse_json(corrected)
 
 
 def chat_text(
     base_url: str, model: str, messages: list[dict], api_key: str = "",
-    timeout: int = 240, max_tokens: int = 1800, sampling: dict | None = None,
+    timeout: int = 240, max_tokens: int | None = 1800, sampling: dict | None = None,
     think: bool = False, label: str = "",
 ) -> str:
-    cfg = load()
+    try:
+        cfg = load()
+    except ValueError as exc:
+        raise OmlxTransportError(f"Model provider configuration unavailable: {exc}") from exc
+    if not base_url or not model:
+        raise OmlxTransportError("Waiting for the selected model configuration at the next cycle")
     candidates = [model] + [item for item in cfg.llm_fallback_models if item != model]
     last = None
     for candidate in candidates:
         try:
-            return _complete(base_url, candidate, messages, api_key, timeout, max_tokens, sampling, think, label)
+            return _complete(base_url, candidate, messages, api_key, timeout, max_tokens, sampling, think, label,cfg=cfg)
         except OmlxError as exc:
             last = exc
             if "failed to load" not in str(exc):
@@ -117,18 +173,25 @@ def chat_text(
 
 
 def _complete(
-    base_url: str, model: str, messages: list[dict], api_key: str, timeout: int, max_tokens: int,
-    sampling: dict | None = None, think: bool = False, label: str = "",
+    base_url: str, model: str, messages: list[dict], api_key: str, timeout: int, max_tokens: int | None,
+    sampling: dict | None = None, think: bool = False, label: str = "",cfg=None,
 ) -> str:
-    payload = request_payload(load(), model, messages, max_tokens, sampling, think)
+    cfg=cfg or load()
+    payload = request_payload(cfg, model, messages, max_tokens, sampling, think)
     call_id = uuid.uuid4().hex[:12]
     started = time.time()
     prompt = "\n\n".join(str(m.get("content") or "") for m in messages)
+    prompt_bytes = len(prompt.encode())
     _trace({
         "event": "start", "id": call_id, "at": started, "source": "coach", "label": label or "coach",
         "model": model, "think": think, "max_tokens": max_tokens, "sampling": sampling or {},
-        "prompt_chars": len(prompt), "prompt": prompt[:_TRACE_CHARS],
+        "prompt_chars": len(prompt), "prompt_bytes":prompt_bytes, "prompt": prompt[:_TRACE_CHARS],
     })
+    if cfg.llm_provider == 'omlx' and label.startswith('racing · ') and prompt_bytes > RACING_PROMPT_BYTE_LIMIT:
+        detail = f'Racing prompt exceeds the local input budget ({prompt_bytes} / {RACING_PROMPT_BYTE_LIMIT} bytes).'
+        _trace({'event':'error','id':call_id,'at':time.time(),'source':'coach','label':label,
+                'model':model,'error':detail,'error_kind':'prompt_budget'})
+        raise OmlxTransportError(detail)
     request = urllib.request.Request(
         base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(payload).encode(),
@@ -139,40 +202,69 @@ def _complete(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_model_request(request, timeout=timeout) as response:
             body = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
         _trace({"event": "error", "id": call_id, "at": time.time(), "source": "coach",
                 "label": label or "coach", "model": model, "seconds": round(time.time() - started, 1),
                 "error": f"HTTP {exc.code}: {detail}"})
-        error_type=OmlxTransportError if exc.code in (429,502,503,504) else OmlxError
-        raise error_type(f"Model API HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, OSError) as exc:
+        # An HTTP failure produced no model reply for the candidate evaluator.
+        raise OmlxTransportError(f"Model API HTTP {exc.code}: {detail}") from exc
+    except (ValueError, urllib.error.URLError, OSError, IncompleteRead) as exc:
         reason = getattr(exc, 'reason', str(exc))
+        permission_denied=isinstance(reason,OSError) and reason.errno in (errno.EPERM,errno.EACCES)
+        # A direct PermissionError has no URLError.reason attribute.
+        permission_denied=permission_denied or isinstance(exc,OSError) and exc.errno in (errno.EPERM,errno.EACCES)
+        detail=('Local OS denied access to the model endpoint: '+str(reason)) if permission_denied else str(reason)
         _trace({"event": "error", "id": call_id, "at": time.time(), "source": "coach",
                 "label": label or "coach", "model": model, "seconds": round(time.time() - started, 1),
-                "error": str(reason)})
-        raise OmlxTransportError(f"Model API is not reachable at {base_url}: {reason}") from exc
+                "error": detail,"error_kind":"permission_denied" if permission_denied else "transport_error"})
+        raise OmlxTransportError(f"Could not read the model API response: {detail}") from exc
     try:
-        message = body["choices"][0]["message"]
+        choice = body["choices"][0]
+        message = choice["message"]
+        finish_reason = choice.get("finish_reason")
         content = message.get("content") or ""
         reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+        if not isinstance(content, str) or not isinstance(reasoning, str):
+            raise TypeError('Expected a text response')
         if reasoning and "<think>" not in content:
             content = "<think>\n" + reasoning.strip() + "\n</think>\n" + content
-    except (KeyError, IndexError, TypeError) as exc:
+    except (AttributeError, KeyError, IndexError, TypeError) as exc:
         _trace({"event": "error", "id": call_id, "at": time.time(), "source": "coach",
                 "label": label or "coach", "model": model, "seconds": round(time.time() - started, 1),
                 "error": f"no message: {json.dumps(body)[:300]}"})
-        raise OmlxError(f"oMLX returned no message: {json.dumps(body)[:400]}") from exc
+        raise OmlxTransportError("The model provider returned an invalid response envelope") from exc
     thought, visible = split_thinking(content)
+    usage = body.get("usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    if not visible:
+        details = usage.get("completion_tokens_details") or {}
+        if not isinstance(details, dict):
+            details = {}
+        reasoning_tokens = details.get("reasoning_tokens") or 0
+        exhausted = finish_reason in ("length", "max_tokens") or (
+            max_tokens is not None and type(reasoning_tokens) in (int, float) and reasoning_tokens >= max_tokens)
+        error = ("Model exhausted its output budget before producing a visible answer"
+                 if exhausted else "Model provider returned no visible answer")
+        _trace({"event":"error", "id":call_id, "at":time.time(), "source":"coach",
+                "label":label or "coach", "model":model, "think":think,
+                "max_tokens":max_tokens, "finish_reason":finish_reason, "usage":usage,
+                "seconds":round(time.time()-started,1), "thinking_chars":len(thought),
+                "content_chars":0, "error":error,
+                "reasoning_recovery_available":bool(think and exhausted and thought)})
+        if think and exhausted and thought:
+            raise OmlxOutputBudgetError(thought,call_id=call_id,finish_reason=finish_reason,usage=usage)
+        raise OmlxTransportError(error)
     _trace({
         "event": "done", "id": call_id, "at": time.time(), "source": "coach", "label": label or "coach",
         "model": model, "think": think, "sampling": sampling or {}, "max_tokens": max_tokens,
         "seconds": round(time.time() - started, 1),
         "thinking": thought[:_TRACE_CHARS], "thinking_chars": len(thought),
         "content": visible[:_TRACE_CHARS], "content_chars": len(visible),
-        "usage": body.get("usage") or {},
+        "usage": usage, "finish_reason": finish_reason,
     })
     return content
 
@@ -217,13 +309,25 @@ def _parse_json(content: str) -> dict:
     if fenced:
         text = fenced.group(1).strip()
     start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end < start:
+    if start < 0:
         raise OmlxError("oMLX did not return a JSON object: " + text[:300])
     try:
-        parsed = json.loads(text[start : end + 1])
+        parsed, end = json.JSONDecoder().raw_decode(text,start)
     except json.JSONDecodeError as exc:
         raise OmlxError(f"oMLX JSON failed: {exc}: {text[:300]}") from exc
     if not isinstance(parsed, dict):
         raise OmlxError("oMLX JSON was not an object")
+    # A valid object followed by prose or an identical repeated object is safe.
+    # Conflicting alternatives must be resolved by the model, never guessed here.
+    tail=text[end:]
+    exact_pair = fenced is None and start == 0
+    while '{' in tail:
+        opening=tail.find('{')
+        try:other,after=json.JSONDecoder().raw_decode(tail,opening)
+        except json.JSONDecodeError:break
+        if isinstance(other,dict) and other!=parsed:
+            fragments = (parsed, other) if exact_pair else ()
+            raise OmlxJsonConflict(fragments, tail[:opening].strip(), tail[after:].strip())
+        exact_pair = False
+        tail=tail[after:]
     return parsed

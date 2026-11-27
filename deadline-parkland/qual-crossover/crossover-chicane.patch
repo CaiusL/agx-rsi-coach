@@ -1,0 +1,23 @@
+--- a/formula_pace.py
++++ b/formula_pace.py
+@@ -17,6 +17,11 @@
+     qualified_grip = (highland_qualifying and c['distance'] > 0.
+                       and 140. <= c['s'] <= 6100.
+                       and self.wet < .86 and min(c['tyre_temp_c']) >= 44.)
++    crossover_qualifying = (self.phase == 'qualifying' and abs(self.length - 5803.167) < .1
++                            and c['distance'] > 0. and 135. <= c['s'] <= 4775.
++                            and min(c['tyre_temp_c']) >= 44.
++                            and not 2560. <= c['s'] <= 2900.)
++    qualified_grip = qualified_grip or crossover_qualifying
+     key = (qualified_grip, c['compound'], c['pit_stops'], self.o['tick'] // 30, int(self.wet * 100), int(min(c['tyre_temp_c']) / 2), int(max(c['tyre_temp_c']) / 2))
+     if key == self.pace_key:
+         return
+@@ -439,7 +444,7 @@
+     ratio = np.clip(np.maximum(abs(self.reference_k), 0.0003) / np.maximum(curve, 0.0003), 0.35, 1.0)
+     self.gg_active = bool(self.capabilities) and (self.o['phase'] == 'race'
+         or (self.o['phase'] == 'qualifying' and abs(self.length - 5795.843) < .1) or qualified_grip)
+-    if qualified_grip and self.gg_active:
++    if highland_qualifying and qualified_grip and self.gg_active:
+         # The final linked turn keeps the nominal fallback curvature reserve.
+         # Its conservative ceiling propagates back through the approach.
+         nodes = np.arange(self.count) * self.ds

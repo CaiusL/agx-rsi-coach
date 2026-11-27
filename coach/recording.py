@@ -276,12 +276,15 @@ def _text(game: str, facts: dict) -> str:
 
 def _racing_text(f: dict) -> str:
     lines = ["Recording (public events, our seat):", f"Track: {f.get('track_id', 'unknown')}."]
+    from coach import racing_rules
+    lines.append('Race classification: '+racing_rules.label(f)+
+                 f"; completed laps {f.get('completed_laps',f.get('finish_laps'))}; required {f.get('classification_required_laps')}; winner laps {f.get('winner_completed_laps')}; final position {f.get('final_position')}.")
     for retirement in f.get("retirements") or []:
         lines.append(f"RETIRED during {retirement.get('phase')}: {retirement.get('reason')}, lap {retirement.get('lap')}.")
     for rejection in f.get("design_rejections") or []:
         lines.append("DESIGN REJECTED: " + json.dumps(rejection, ensure_ascii=False))
     if f.get("finished") is False:
-        lines.append("This seat did NOT finish. Rank-array placement is not a classified finish or a pace measurement.")
+        lines.append("No finished event for this seat. This does not by itself prove non-classification or retirement; use the final lap-based classification and operational status.")
     qual = f.get("qualifying_s")
     if qual is not None:
         line = f"Qualifying {qual:.3f}s"
@@ -335,8 +338,10 @@ def _racing_text(f: dict) -> str:
     if f.get("finish_time_s") is not None:
         lines.append(
             f"Finish {f['finish_time_s']:.3f}s over {f.get('finish_laps')} laps, "
-            f"position {f['finish_position']} of {f['finishers']} finishers, "
-            f"{f['gap_to_winner_s']:.1f}s behind the winner ({f['winner_time_s']:.3f}s)."
+            f"position {f['finish_position']} of {f['finishers']} finish events. "
+            +(f"{f['gap_to_winner_s']:.1f}s behind the winner ({f['winner_time_s']:.3f}s)." if f.get('gap_to_winner_s') is not None and
+              (f.get('winner_completed_laps') is None or f.get('finish_laps')==f.get('winner_completed_laps')) else
+              "Seconds-to-winner comparison unavailable or lap totals differ; rank uses laps then crossing order.")
         )
     field = _field_text(f.get("cars") or [], f.get("seat"))
     if f.get("field_results"):

@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "kind": "protected_fps_navigation_peek",
+  "bundle_sha256": "ad530a724e726396a132ed21c0f090ebbd7fe0a777cc00d9a402f5a378a5ef88",
+  "source_sha256": "4c272917d224ec140865c3fe87703903e1d52cd1b7cb7e2bd2b5c9ae436119fa",
+  "strategy_sha256": "a7770ae39921353d12498bbe513da2ad2cf4f21604cf369254c2da551eaddc3a",
+  "book_sha256": "c243063813bd08c1a4db7c704ae650eb55fbfc57f0d6d21841387254327fb019",
+  "asset_sha256": {
+    "nav_budget.py": "b429bfa6b18bf91ac874c7c6434a38a2f29b6f78b934df9d88b152404ad6598c",
+    "nav_geometry.py": "95fcedd6bf87e6b3cb755451c33bb5ae0b63b3c4191f5c00cb1a98472a1258c3",
+    "nav_ml.py": "8e56b0ad1a5f5e85ac330e16d4e2db5f53366047b7fbb035caddcd324c8feb7c",
+    "weights/fps_nav_ml.npz": "1980d8593d8c7c557fc0afdf90b1bc80d136848a956c98dbfffa3054aa5cb9f7",
+    "weights/fps_nav_ml_manifest.npz": "8a7f31ba2d87d2ae0e9fe1511d9f68d337d18fbd79ae9a493ca1756d74528769",
+    "weights/fps_navigation.npz": "431f77a25e535672e1ea959727c2d6f536c449589656c767519fb33d98b6e621"
+  },
+  "strategy": {
+    "name": "bounded-runtime",
+    "thesis": "Limits expensive mesh planning and preserves the rule action when optional navigation fails.",
+    "default_site": "A",
+    "expect_site": "A",
+    "buy_style": "full_rifle",
+    "utility": "flashbang",
+    "post_plant": "hunt",
+    "ct_setup": "mid",
+    "execute_live_seconds": 12
+  },
+  "validation": {
+    "match_validated": false,
+    "navigation": {
+      "cases": 60,
+      "arrivals": 60,
+      "prompt_completions": 59,
+      "errors": 0
+    },
+    "navigation_report_sha256": "6d02630740e7f1ea810f63fca21286b31df944d05822967c83bc7e105c99d21b",
+    "peek": {
+      "passed": 7,
+      "cases": 7
+    },
+    "runtime": {
+      "scenarios": 16,
+      "callbacks": 24970
+    },
+    "runtime_report_sha256": "6ded628318a233a033e3f3b7b0ac811f998dc55b010ad01fa6cf8db4d9fb3582"
+  }
+}

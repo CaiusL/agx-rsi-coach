@@ -1,0 +1,19 @@
+# Parkland final-lap S-bend correction
+
+Parent `b8776995c346df95963997ad5d6f65651e5d1706ba1caaa33389c233482fd66f`. Both negative-race runs start at the same official pre-pack checkpoints (P7 tick 87945, P9 tick 88359), so the improved pack pass can change the later approach to the S-bend. The dry podium comparison starts at the official grid.
+
+In the P9 parent's final-lap trace, the car reached 1,098 m at 21.29 m/s and was already requesting full left steering. At 1,111 m, lateral position reached +7.36 m with a 5.18 m driver bound. The next reversal saturated full right and overshot to the opposite edge. At 1,140 m the lateral coordinate was −8.34 m. This was a combination of steering saturation, an edge-hugging target, and lateral overshoot through the reversal. Braking alone had failed in the previous trial.
+
+The line trial `22a7639a8205f22d47f5b244299749ffc8d644aa53b43de3bdd9ea5aaac78f73` uses the existing braking behavior and insets the steering waypoint up to 1.35 m inside the existing safe road/rival interval. It fades in before the first reversal and out after the second, and yields to nearby rivals.
+
+- **P9** cleared both S-bend exits. The replay later stopped on seat 5 contact at 453.23 s, with three completed laps. Minimum modeled road margin was 0.84 m, minimum wall clearance 2.34 m and minimum rival clearance −0.089 m. The original car had been 748 m away from that rival at the same tick. This is a new encounter in the counterfactual fixed field, with no official counterpart to validate the response. It still counts as a failure in the replay.
+- **P7** ran four clean laps in 492.90 s, 0.10 s faster than the immediate parent and 23.95 s faster than the pre-pack common driver. Minimum road, wall, and peer clearances were 0.85, 3.36 and 3.16 m.
+- **Dry podium** finished four clean laps in 424.57 s, 2.40 s slower than the immediate parent and within 0.02 s of the pre-pack common driver. Minimum road, wall, and peer clearances were 0.55, 3.32 and 1.62 m.
+
+[Exact line ZIP](../../../state/training/racing-pace-trials/podium-all-maps/parkland-pack-s-bend-line.zip) · [P9 S-bend control trace](../../../state/training/racing-pace-trials/podium-all-maps/parkland-p9-s-bend-control-trace.json) · [Later contact trace](../../../state/training/racing-pace-trials/podium-all-maps/parkland-p9-after-s-bend-contact-trace.json) · [Matched replay receipts](../../../state/training/racing-pace-trials/podium-all-maps/fresh-pairs)
+
+In P9 the line change reduced the 1,065–1,160 m minimum from 15.69 to 15.05 m/s. Exit speed remained close (23.57 to 23.47 m/s) and the exit sample was 0.30 s earlier. The final-lap change therefore improved containment through the S rather than trading away meaningful exit pace.
+
+The next contact near 4,377 m developed with a faster car closing from behind. A reactive corridor reservation `e0cdc259f234affe5786d0b9e99d2a1277b71ec352326ef68df12b34c8783aa5` still made contact at 453.27 s. A persistent side choice on all laps `e628c9d72b7263aca1430a9ce2427b3049fe5b2376864c6e633260b84854abbd` disturbed the earlier trajectory and regressed to an S-bend exit and seat 1 contact. Restricting the persistent choice to the final lap `3ccb06f89fb9e928aa1100c76c4e8fb32416331d41f929fa971e293a00f434e8` preserved the S-bend fix and still made seat 5 contact at 453.35 s. None is a clean four-lap P9 result. The full 18-case matrix and independent map holdouts remain gated. No upload or live selection changed.
+
+The actionable next test is an independent actual rear catch through Parkland's 4,260–4,420 m transition or a responsive opponent reconstruction of the seat 5 pass. The fixed-field line trial alone can verify S-bend containment and the P7 gain, but the late counterfactual contact has no matched official encounter in this recording.

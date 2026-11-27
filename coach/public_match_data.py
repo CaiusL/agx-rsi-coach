@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import time
 import uuid
+import zlib
 
 from coach import training
 
@@ -14,16 +15,25 @@ _executors = {}
 _pending = {}
 
 
+class InvalidExport(ValueError):
+    def __init__(self, path, message):
+        self.path = path
+        super().__init__(message)
+
+
 def rows(path):
     with path.open('rb') as handle:
         compressed=handle.read(2)==b'\x1f\x8b'
     opener=gzip.open if compressed else open
-    with opener(path,'rt',encoding='utf-8') as handle:
-        for line in handle:
-            if line.strip():
-                value=json.loads(line)
-                if not isinstance(value,dict):raise ValueError('Replay row must be an object')
-                yield value
+    try:
+        with opener(path,'rt',encoding='utf-8') as handle:
+            for line in handle:
+                if line.strip():
+                    value=json.loads(line)
+                    if not isinstance(value,dict):raise ValueError('Replay row must be an object')
+                    yield value
+    except (ValueError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise InvalidExport(path, f'Invalid {path.name}: {exc}') from exc
 
 
 def save(path,data):
@@ -45,7 +55,8 @@ def read(client,game,focus,store,schema,analyze,background=True):
     if not 0<=seat<=9:raise ValueError('Invalid own seat')
     from coach.match_retention import archived
     history=archived(game,mid,cache_root=Path(store).parent.parent/'training')
-    if history:return {'schema':schema,'status':'summarized','match_id':mid,'history_path':str(history)}
+    if history and not (game=='racing' and focus.get('_racing_research_replay')):
+        return {'schema':schema,'status':'summarized','match_id':mid,'history_path':str(history)}
     path=Path(store)/mid/f'seat{seat}.summary.json';key=(game,mid,seat)
     try:cached=json.loads(path.read_text())
     except (OSError,ValueError):cached={}
@@ -55,7 +66,10 @@ def read(client,game,focus,store,schema,analyze,background=True):
         return future.result()
     if cached.get('schema')==schema and cached.get('status')=='verified':
         raw,_=training.paths(game,mid,seat)
-        if cached.get('own_observed') or not raw.exists():return cached
+        trace=(focus.get('training') or {}).get('sha256')
+        situation=cached.get('round_situation') or {}
+        paired=(game!='fps' or not trace or situation.get('own_trace_sha256')==trace)
+        if (cached.get('own_observed') and paired) or not raw.exists():return cached
     if cached.get('retry_at',0)>time.time():return cached
     normalized={**focus,'match_id':mid}
     if not background:return collect(client,game,normalized,path,schema,analyze)
@@ -83,7 +97,13 @@ def collect(client,game,focus,summary_path,schema,analyze):
         result.update(schema=schema,status='verified',game=game,match_id=mid,seat=focus['seat'],
                       created_at=focus.get('created_at'),analyzed_at=datetime.now(timezone.utc).isoformat(),
                       source_files={k:{'path':str(p),'bytes':p.stat().st_size,'sha256':sha(p)} for k,p in files.items()})
-        save(summary_path,result);return result
+        save(summary_path,result)
+        if game == 'racing':
+            from coach import racing_winner_ghosts
+            racing_winner_ghosts.capture_recording(folder.parents[2], summary_path)
+        return result
     except Exception as exc:
+        if isinstance(exc, InvalidExport) and exc.path in files.values():
+            exc.path.unlink(missing_ok=True)
         result={'schema':schema,'status':'unavailable','game':game,'match_id':mid,'error':str(exc)[:300],'retry_at':time.time()+120}
         save(summary_path,result);return result

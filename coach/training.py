@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
+import fcntl
 import json
 import math
 import time
+import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
+from coach import source_file
 from coach.agx import AgxError
 from coach.config import ROOT
 
@@ -16,11 +19,23 @@ STORE = ROOT / 'state' / 'training'
 SCHEMA = 5
 _executor = None
 _pending = {}
+_racing_captures = {}
+
+
+class EvidenceUnavailable(RuntimeError):
+    """Data or evaluator unavailable; the candidate has no verdict yet."""
 
 
 def _save(path,result):
     path.parent.mkdir(parents=True,exist_ok=True)
-    temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(result,ensure_ascii=False,indent=2));temporary.replace(path)
+    handle=tempfile.NamedTemporaryFile(mode='w',dir=path.parent,delete=False,encoding='utf-8')
+    temporary=Path(handle.name)
+    try:
+        with handle:
+            json.dump(result,handle,ensure_ascii=False,indent=2)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def paths(game, mid, seat):
@@ -128,7 +143,17 @@ def read(client, game, summary, background=False):
     if cached.get('retry_at',0)>time.time():return cached
     if cached.get('status')=='verified' and cached.get('schema')==SCHEMA and raw.exists():
         stat=raw.stat()
-        if (cached.get('file_size'),cached.get('file_mtime_ns'))==(stat.st_size,stat.st_mtime_ns):return cached
+        if (cached.get('file_size'),cached.get('file_mtime_ns'))==(stat.st_size,stat.st_mtime_ns):
+            if game=='racing':
+                # Cache hits must also reach the capture worker. A match log can
+                # become available after the initial export completed.
+                key=(game,mid,seat)
+                future=_racing_captures.get(key)
+                if future is None or (future.done() and future.result() is None):
+                    from coach.racing_evaluation import capture_export
+                    if _executor is None:_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='own-seat-export')
+                    _racing_captures[key]=_executor.submit(capture_export,raw,dict(cached))
+            return cached
     key=(game,mid,seat)
     future=_pending.get(key)
     if future is not None and future.done():
@@ -141,6 +166,20 @@ def read(client, game, summary, background=False):
 
 
 def _read(client, game, summary):
+    """One downloader/verifier per game across publisher and research processes."""
+    if summary.get('status')!='succeeded' or not summary.get('match_id') or type(summary.get('seat')) is not int:return None
+    paths(game,summary['match_id'],summary['seat'])
+    lock_path=STORE/'.locks'/(game+'.lock');lock_path.parent.mkdir(parents=True,exist_ok=True)
+    with lock_path.open('a') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'status':'preparing','background':True,'retry_at':time.time()+15,
+                    'reason':'Another worker is retrieving or verifying this game export'}
+        try:return _read_export(client,game,summary)
+        finally:fcntl.flock(lock,fcntl.LOCK_UN)
+
+
+def _read_export(client, game, summary):
     """One non-blocking export poll; 202 is preparation, never a successful file."""
     mid, seat = summary.get('match_id'), summary.get('seat')
     if summary.get('status') != 'succeeded' or not mid or type(seat) is not int:
@@ -148,14 +187,18 @@ def _read(client, game, summary):
     raw, cache = paths(game, mid, seat)
     from coach.match_retention import archived
     history=archived(game,mid,cache_root=STORE)
-    if history and not raw.exists():
+    if history and not raw.exists() and not (game=='racing' and summary.get('_racing_research_replay')):
         return {'status':'summarized','schema':SCHEMA,'match_id':mid,'history_path':str(history),
                 'note':'Raw data intentionally removed by latest-match-only retention; do not re-download.'}
     try:
         saved = json.loads(cache.read_text()) if cache.exists() else {}
         if saved.get('schema') == SCHEMA and saved.get('status') == 'verified' and raw.exists():
             stat = raw.stat()
-            if (saved.get('file_size'), saved.get('file_mtime_ns')) == (stat.st_size, stat.st_mtime_ns): return saved
+            if (saved.get('file_size'), saved.get('file_mtime_ns')) == (stat.st_size, stat.st_mtime_ns):
+                if game=='racing':
+                    from coach.racing_evaluation import capture_export
+                    capture_export(raw,saved)
+                return saved
         if saved.get('retry_at', 0) > time.time(): return saved
         if not raw.exists():
             tmp=raw.with_suffix('.part')
@@ -175,7 +218,7 @@ def _read(client, game, summary):
             result = summarize(raw, game, mid, seat)
         try:
             import importlib.util
-            fitter = ROOT/f'agx-{game}-kit'/'calibrate'/'fit.py'
+            fitter = ROOT/game/f'agx-{game}-kit'/'calibrate'/'fit.py'
             spec = importlib.util.spec_from_file_location('own_trace_fit',fitter)
             module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
             result['calibration'] = module.fit(raw,game)
@@ -187,10 +230,16 @@ def _read(client, game, summary):
             from coach import hybrid_ml
             result['created_at']=summary.get('created_at','')
             hybrid_ml.queue_capture(raw,result)
+        elif game=='racing':
+            from coach.racing_evaluation import capture_export
+            capture_export(raw,result)
         return result
     except (AgxError, OSError, ValueError, TypeError) as exc:
-        transient=not isinstance(exc,AgxError) or exc.status in (None,429,502,503,504)
-        result = {'status': 'unavailable', 'reason': str(exc)[:350], 'transient':transient,'retry_at': time.time()+(60 if transient else 900)}
+        transient=not isinstance(exc,AgxError) or exc.status in (None,409,429,502,503,504)
+        preparing=isinstance(exc,AgxError) and exc.status==409
+        delay=max(15,getattr(exc,'retry_after',None) or 60) if transient else 900
+        result = {'status': 'preparing' if preparing else 'unavailable', 'reason': str(exc)[:350],
+                  'transient':transient,'retry_at': time.time()+delay}
         _save(cache,result)
         return result
 
@@ -208,30 +257,56 @@ def text(summary):
 
 def check_replay(game, code, book, focus):
     """Isolated, cached full chronological replay of verified own-seat observations."""
-    if game != 'fps': return True, ''
-    data = (focus or {}).get('training') or {}
+    if game not in ('fps', 'racing'): return True, ''
+    from coach import match_retention
+    focus = focus or {}
+    data = focus.get('training') or {}
+    if focus.get('match_id') and match_retention.latest_only(STORE):
+        if (data.get('status') != 'verified' or data.get('match_id') != focus['match_id']
+                or (focus.get('seat') is not None and data.get('seat') != focus['seat'])):
+            raise EvidenceUnavailable(f'Waiting for the verified own-seat trace of the current {game} match.')
     if data.get('status') != 'verified': return True, 'Recorded-input replay unavailable; real-input compatibility is UNKNOWN.'
     import subprocess
     import sys
     import tempfile
     from coach.strategies import render
     raw, _ = paths(game, data['match_id'], data['seat'])
-    stat = raw.stat()
+    try:
+        stat = raw.stat()
+    except FileNotFoundError as exc:
+        raise EvidenceUnavailable('The verified trace is no longer present; refresh match evidence.') from exc
     if (data.get('file_size'),data.get('file_mtime_ns')) != (stat.st_size,stat.st_mtime_ns):
-        return False, 'FAIL recorded_inputs: cached training file changed; refresh verified training evidence.'
-    runner = Path(__file__).with_name('replay_training.py')
-    key = hashlib.sha256((code+json.dumps(book,sort_keys=True)+data['sha256']).encode()+runner.read_bytes()+Path(__file__).with_name('gate_fps.py').read_bytes()).hexdigest()
+        raise EvidenceUnavailable('Cached training file changed; refresh verified training evidence.')
+    runner = source_file('replay_racing.py' if game == 'racing' else 'replay_training.py')
+    from coach.bundle import build
+    # Freeze the complete deployed package before deriving the cache key.
+    # An unchanged agent can import a changed geometry/ML helper or checkpoint;
+    # a replay of earlier asset bytes cannot certify that new submission.
+    bundle = build(game, book, code)
+    from coach.validation_inputs import evaluator_fingerprint
+    key = hashlib.sha256(json.dumps([game,code,book,data['sha256'],evaluator_fingerprint()],sort_keys=True).encode()
+                         + runner.read_bytes() + bundle).hexdigest()
     cache = STORE/'replay'/f'{key}.json'
-    if cache.exists(): result = json.loads(cache.read_text())
-    else:
+    try:
+        result = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        result = None
+    # Older versions stored this worker failure as a candidate rejection.
+    if not isinstance(result, dict) or (result.get('facts') or {}).get('error') == 'Replay failed or exceeded 90s':
         with tempfile.TemporaryDirectory(prefix='agx-replay-') as folder:
-            root = Path(folder); (root/'agent.py').write_text(code); (root/'strategy.py').write_text(render(book))
+            root = Path(folder)
+            import io
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+                archive.extractall(root)
             try:
                 done = subprocess.run([sys.executable,'-I',str(runner),folder,str(raw)],cwd=folder,
                     capture_output=True,text=True,timeout=90)
                 result = json.loads(done.stdout.splitlines()[-1])
-            except (subprocess.TimeoutExpired, ValueError, IndexError):
-                result = {'ok':False,'facts':{'error':'Replay failed or exceeded 90s'}}
-        cache.parent.mkdir(parents=True,exist_ok=True); cache.write_text(json.dumps(result))
+                if not isinstance(result,dict) or type(result.get('ok')) is not bool or not isinstance(result.get('facts'),dict):
+                    raise ValueError('Incomplete replay result')
+            except (subprocess.TimeoutExpired, OSError, ValueError, IndexError) as exc:
+                raise EvidenceUnavailable('Recorded-input replay timed out or returned no valid report.') from exc
+        _save(cache,result)
     prefix = 'PASS' if result['ok'] else 'FAIL'
     return result['ok'], prefix+' recorded_inputs: '+json.dumps(result['facts'],ensure_ascii=False)+ '\nOffline replay checks compatibility; changed actions do not change the recorded world or estimate a win rate.'

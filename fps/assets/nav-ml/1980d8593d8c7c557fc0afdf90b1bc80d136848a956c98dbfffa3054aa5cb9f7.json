@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "model_sha256": "1980d8593d8c7c557fc0afdf90b1bc80d136848a956c98dbfffa3054aa5cb9f7",
+  "features": 43,
+  "actions": 25,
+  "hidden_units": [
+    64,
+    64
+  ],
+  "feature_contract": "fps_engine_env_v3_43x25",
+  "generation": 37,
+  "trained_at": "2026-11-17T15:58:49.202490+00:00",
+  "engine_archive_sha256": "32476fbdbe9d9f6b836e80e28584d48c23dafb9021d6041b613fb6927414c28f",
+  "source": "local simulator-guided imitation; frozen for packaged candidate"
+}

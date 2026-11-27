@@ -12,5 +12,5 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -q
+      - run: python -m unittest discover -s . -t . -q
       - run: python -m coach self-check

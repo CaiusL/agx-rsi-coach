@@ -12,6 +12,10 @@
     python3 -m coach ml-status
     python3 -m coach ml-sim
     python3 -m coach ml-kit
+    python3 -m coach ml-engine
+    python3 -m coach fps-engine --check
+    python3 -m coach racing-pace-research [--run]
+    python3 -m coach racing-traffic SCENARIO PARENT CANDIDATE
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from coach.config import load
+from coach.config import load, load_service
 from coach.loop import dry_run, run_forever, status, tick_all
 from coach.strategies import clamp, seed
 
@@ -117,52 +121,164 @@ def _exercise_racing(root: Path) -> None:
 
 
 def gate() -> None:
+    from coach import fps_plan, fps_plan_workflow, loop
     from coach.validate import check
 
-    code = (Path(__file__).resolve().parents[1] / "runtime" / "fps" / "agent.py").read_text()
-    ok, report = check("fps", code, seed("fps"))
+    state = loop.load_state('fps')
+    draft = state.get('draft') or {}
+    try:
+        agent_id = fps_plan_workflow.shared_agent_id(state)
+        pin = fps_plan.protected_runtime_pin(agent_id)
+        if fps_plan_workflow.is_plan(draft) and (
+                not pin or (draft.get('fps_plan') or {}).get('protected_sha256') == pin['protected_sha256']):
+            archive, _ = fps_plan_workflow.scope(draft)
+            code, book = draft['code'], draft['strategy']
+            print('Checking the selected FPS plan ZIP.')
+        else:
+            reference = fps_plan.active_reference(agent_id)
+            archive = reference.bundle
+            code, book = reference.members['agent.py'].decode(), reference.book
+            print('Checking the pinned FPS reference ZIP.')
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f'FPS package integrity check failed: {exc}') from exc
+    ok, report = check('fps', code, book, archive=archive, preserve_peek=True, plan_only=True)
     print(report)
     raise SystemExit(0 if ok else 1)
 
 
 def rewrite(cfg) -> None:
-    """Ask oMLX for a new agent.py, gate it, and store it as Plan B. Does not upload."""
+    """Compatibility command for generating a local FPS tactical plan."""
     from coach.agx import Agx
-    from coach.loop import (attach_standings, combat_fault, evidence, gate_best, improve_code,
-                            load_state, sampling_for, save_state, we_won)
+    from coach.loop import load_state, manual_improve
 
     state = load_state("fps")
-    passed, gate_report = gate_best("fps", state)
-    focus = state["A"].get("last") or {}
-    client = Agx(cfg.base_url, cfg.api_key)
-    if focus:
-        attach_standings(client, "fps", focus)
-    mode = "win" if we_won("fps", focus) else "loss"
-    text = evidence(state, mode, focus, client=client)
-    fault = combat_fault(focus)
-    if fault:
-        text += "\n\n" + fault
-    sampling = sampling_for(cfg, state, mode, "code")
-    book, code = improve_code(cfg, "fps", state, text, gate_report, sampling, force=True)
-    if code is None:
-        print("no rewrite passed the local gate")
-        raise SystemExit(1)
-    state["B"]["strategy"] = book
-    state["B"]["code"] = code
-    state["B"]["live_hash"] = None
-    save_state("fps", state)
-    print(f"Plan B '{book['name']}' passed the gate, {len(code.encode())} bytes, stored not uploaded")
+    client = Agx(cfg.base_url, cfg.account_key("fps", "A"))
+    manual_improve(cfg, "fps", state, client)
+    result = state["manual_result"]
+    if result["status"] != "no_upload":
+        raise SystemExit("; ".join(result["rejection_reasons"]))
+    print(f"Validated FPS plan {result['name']!r} is ready for review.")
 
 
 def main(argv: list[str]) -> None:
     command = argv[1] if len(argv) > 1 else "run"
+    if command == 'racing-traffic':
+        from coach import racing_traffic
+
+        try:
+            racing_traffic.command(argv[2:])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f'Local racing traffic test could not run: {exc}') from None
+        return
+    if command == 'racing-pace-research':
+        import json
+        from coach import loop, racing_pace_research
+        from coach.omlx import OmlxError
+
+        if argv[2:] not in ([], ['--run']):
+            raise SystemExit('Usage: python -m coach racing-pace-research [--run]')
+        try:
+            result = (racing_pace_research.run_next(loop.STATE, load()) if argv[2:]
+                      else racing_pace_research.plan(loop.STATE))
+        except (OSError, ValueError, KeyError, TypeError, OmlxError) as exc:
+            raise SystemExit(f'Local racing pace research could not run: {exc}') from None
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    if command == 'pin-fps-plan':
+        from coach import fps_plan
+
+        if len(argv) != 3:
+            raise SystemExit('Usage: python -m coach pin-fps-plan TRIAL_DIRECTORY')
+        try:
+            pin = fps_plan.pin_manual_release(Path(argv[2]))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f'Could not pin the FPS release: {exc}') from None
+        print(f"FPS plan reference pinned to AGX version {pin['agx_version_id']} ({pin['bundle_sha256']}).")
+        return
+    if command == 'stage-fps-navigation':
+        import json
+        from coach.fps_navigation_release import enqueue
+        if len(argv)!=3 and (len(argv)!=5 or argv[3]!='--round'):
+            raise SystemExit('stage-fps-navigation EXPERIMENT [--round ISO_TIMESTAMP]')
+        print(json.dumps(enqueue(argv[2],target_round_at=argv[4] if len(argv)==5 else None)))
+        return
+    if command=='engine-learning-worker':
+        import fcntl,json,os,time
+        from coach import fps_engine_learning, hybrid_ml, ml_data
+        ml_data.STORE.mkdir(parents=True,exist_ok=True)
+        with (ml_data.STORE/'engine_train.lock').open('a') as handle:
+            try:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({'status':'training_in_progress'}));return
+            try:os.nice(5)
+            except OSError:pass  # Some sandboxes disallow even lowering process priority.
+            started=time.monotonic();settings=hybrid_ml.config()
+            result=fps_engine_learning.train(map_weights=settings.get('engine_map_weights'))
+            if result.get('model_sha256'):
+                from coach import fps_full_navigation,fps_ml_curriculum
+                calibration_started=time.monotonic();caches={}
+                try:
+                    prepared=fps_ml_curriculum.prepare_navigation(result,
+                        max_wall_seconds=min(300,max(0,float(settings.get('engine_navigation_calibration_seconds',90)))),
+                        max_trials=min(512,max(0,int(settings.get('engine_navigation_calibration_trials',256)))))
+                    caches=prepared['caches'];result['navigation_calibration']={'status':'measured',**prepared['summary']}
+                except (OSError,ValueError,KeyError,TypeError,RuntimeError) as exc:
+                    result['navigation_calibration']={'status':'unavailable','reason':str(exc)[:240],
+                        'cache_sha256':{},'wall_seconds':round(time.monotonic()-calibration_started,3)}
+                ml_data.save_json(fps_engine_learning.folder()/'report.json',result)
+                testing_started=time.monotonic()
+                try:
+                    navigation=fps_full_navigation.measure(report=result,learner_navigation='learned',traversal_cache=caches)
+                    result['navigation_evaluation']={k:navigation.get(k) for k in
+                        ('status','navigation_mode','case_count','arrivals','prompt_completions','measured_at','wall_seconds')}
+                except (OSError,ValueError,KeyError,TypeError,RuntimeError) as exc:
+                    ml_data.save_json(fps_full_navigation.path(learner=True),
+                        {'status':'unavailable','generation':result.get('generation'),'reason':str(exc)[:240]})
+                    result['navigation_evaluation']={'status':'unavailable','reason':str(exc)[:240]}
+                result['pipeline_timings']={'training_wall_seconds':result.get('wall_seconds'),
+                    'traversal_wall_seconds':result['navigation_calibration']['wall_seconds'],
+                    'full_route_wall_seconds':round(time.monotonic()-testing_started,3),
+                    'worker_wall_seconds':round(time.monotonic()-started,3)}
+                ml_data.save_json(fps_engine_learning.folder()/'report.json',result)
+            print(json.dumps({'status':result['status'],'generation':result['generation']}));return
+    if command=='racing-eval':
+        import json
+        from coach import loop, continuous, racing_evaluation
+        state=loop.load_state('racing');slot=state['B' if state.get('phase')=='play_B' else 'A']
+        draft=continuous.working(state) or slot;focus=slot.get('last') or {}
+        result=racing_evaluation.assess(draft.get('code') or loop.runtime_code('racing'),draft['strategy'],
+            slot.get('code') or loop.runtime_code('racing'),slot['strategy'],focus)
+        print(json.dumps({'coverage':racing_evaluation.evidence(),'evaluation':result},indent=2));return
+    if command=='fps-engine':
+        import json
+        from coach import continuous, fps_engine_sim, fps_engine_audio, fps_full_navigation, loop, fps_context
+        if '--install' in argv[2:]:
+            index=argv.index('--install')
+            if index+1>=len(argv):raise SystemExit('fps-engine --install needs the supplied .tar.gz archive path')
+            if (fps_engine_sim.ENGINE/'install-manifest.json').exists():
+                from coach import fps_engine_upgrade
+                result=fps_engine_upgrade.install(Path(argv[index+1]))
+            else:result=fps_engine_sim.install_archive(Path(argv[index+1]))
+            print(json.dumps(result,indent=2));return
+        state=loop.load_state('fps');draft=continuous.working(state) or state.get('B') or state.get('A') or {}
+        focus=fps_context.plan_focus(state)
+        operation=fps_engine_sim.ensure if '--check' in argv[2:] else fps_engine_sim.evidence
+        result=operation(focus,draft.get('code') or '',draft.get('strategy') or {})
+        result['sound_delivery']=(fps_engine_audio.ensure if '--check' in argv[2:] else fps_engine_audio.evidence)(focus)
+        result['whole_map_navigation']=(fps_full_navigation.ensure if '--check' in argv[2:] else fps_full_navigation.evidence)(
+            draft.get('code') or '',draft.get('strategy') or {})
+        print(json.dumps(result,indent=2));return
+    if command=='research-worker':
+        from coach.continuous import run_worker
+        if len(argv)!=3:raise SystemExit('research-worker needs an isolated job directory')
+        run_worker(Path(argv[2]));return
     if command == "self-check":
         self_check()
         return
     if command == "gate":
         gate()
         return
-    if command in ('ml-train','ml-status','ml-sim','ml-kit'):
+    if command in ('ml-train','ml-status','ml-sim','ml-kit','ml-engine'):
         import json
         from coach import hybrid_ml, ml_data
         if command=='ml-status':
@@ -172,10 +288,22 @@ def main(argv: list[str]) -> None:
         settings.setdefault('primary_learning','simulation')
         settings.setdefault('simulation_interval_seconds',600)
         if command=='ml-kit':
-            settings.update(kit_simulation_learning=True,primary_learning='kit_simulation')
+            settings.update(kit_simulation_learning=True,engine_simulation_learning=False,primary_learning='kit_simulation')
             settings.setdefault('kit_training_interval_seconds',600)
+        if command=='ml-engine':
+            settings.update(engine_simulation_learning=True,kit_simulation_learning=False,primary_learning='engine_simulation')
+            settings.setdefault('engine_training_interval_seconds',600)
+            settings.setdefault('engine_map_weights',{'mirage':4})
+            if '--collect-maps' in argv[2:]:
+                from coach import fps_engine_maps
+                from coach.agx import Agx
+                cfg=load()
+                refs=json.loads((Path(__file__).resolve().parents[1]/'state/route-learning/fps.json').read_text())['maps']
+                fps_engine_maps.collect(Agx(cfg.base_url,cfg.api_key),refs)
         ml_data.save_json(ml_data.STORE/'config.json',settings)
-        if command=='ml-kit':
+        if command=='ml-engine':
+            result=hybrid_ml.train(force_engine=True)
+        elif command=='ml-kit':
             result=hybrid_ml.train(force_kit=True)
         elif command=='ml-sim':
             result=hybrid_ml.train(force_simulation=True)
@@ -191,7 +319,14 @@ def main(argv: list[str]) -> None:
                 except (OSError,ValueError,KeyError):continue
             result=hybrid_ml.train()
         print(json.dumps(result,indent=2));return
-    cfg = load()
+    if command == "ui":
+        from coach.ui import serve
+        serve()
+        return
+    if command == "run":
+        run_forever(load_service())
+        return
+    cfg = load_service() if command == "status" else load()
     if command == "dry-run":
         dry_run(cfg)
     elif command == "rewrite":
@@ -200,11 +335,6 @@ def main(argv: list[str]) -> None:
         status(cfg)
     elif command == "once":
         tick_all(cfg)
-    elif command == "run":
-        run_forever(cfg)
-    elif command == "ui":
-        from coach.ui import serve
-        serve()
     else:
         raise SystemExit(__doc__)
 

@@ -2,6 +2,7 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -94,5 +95,57 @@ class ManualJobTests(unittest.TestCase):
             loop.tick(cfg,'fps')
         improve.assert_not_called()
         self.assertEqual(upload.call_args.args[4],'selected-snapshot')
+
+    def test_targeted_replacement_preserves_fallback_across_refusal_then_promotes_on_confirmation(self):
+        from coach.strategies import seed
+        from coach.release_preview import selection
+        target=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat()
+        old={'code':'old','strategy':seed('fps'),'ready':True}
+        fresh={'code':'new','strategy':seed('fps'),'ready':True}
+        old['id']=old['uploaded_id']=loop.draft_id(old);fresh['id']=loop.draft_id(fresh)
+        receipt={'stage':'published','outcome':'complete','draft_id':old['id'],'active_from':target,
+            'activation_response':{'version_id':'original'}}
+        state={'phase':'play_B','A':{},'B':{'live_hash':old['id']},'draft':old,'next_draft':fresh,
+            'release_attempt':receipt,'session':{'enabled':True,'status':'uploaded','round_at':target,
+                'selected_id':old['id'],'release_snapshot':dict(old)}}
+        req=manual_jobs.enqueue('fps',action='upload',draft_id=fresh['id'],target_round_at=target)
+        self.assertEqual(req['target_round_at'],target)
+        with self.assertRaises(ValueError):
+            manual_jobs.enqueue('fps',action='upload',draft_id=fresh['id'],target_round_at=(datetime.now(timezone.utc)+timedelta(hours=2)).isoformat())
+        def confirm(cfg,game,work,client,slot,**kwargs):
+            self.assertEqual(kwargs['target_round_at'],target)
+            self.assertEqual(work['draft']['id'],fresh['id'])
+            work['B'].update(active_from=target,live_hash=fresh['id'])
+            return True
+        with patch.object(loop,'validate_release',return_value=('test rejection','FAIL replay')),patch.object(loop,'save_state'),patch.object(loop,'log'):
+            self.assertFalse(loop.upload_replacement(None,'fps',state,None,fresh['id'],'request',target))
+            self.assertEqual(state['draft']['id'],old['id'])
+        with patch.object(loop,'validate_release',return_value=(None,'PASS replay')),patch.object(loop,'save_state'),patch.object(loop,'log'),patch.object(loop,'ensure_live',side_effect=confirm):
+            self.assertTrue(loop.upload_replacement(None,'fps',state,None,fresh['id'],'request',target))
+        self.assertEqual(state['session']['replacement_fallback']['receipt'],receipt)
+        self.assertEqual(state['session']['release_snapshot']['id'],old['id'])
+        self.assertEqual(selection(state)[0]['id'],fresh['id'])
+        self.assertEqual(state['draft']['uploaded_id'],fresh['id'])
+
+    def test_changed_remote_round_after_bundle_admission_cannot_publish(self):
+        from tests.test_release_readiness import admission_client, reviewed_plan
+        target=(datetime.now(timezone.utc)+timedelta(minutes=8)).isoformat()
+        later=(datetime.now(timezone.utc)+timedelta(hours=2)).isoformat()
+        state={'A':{'agent_id':'agent'}}
+        draft,archive=reviewed_plan(state,self.root/'releases')
+        state['B']=dict(draft)
+        state['release_preflight']={'passed':True,'draft_id':draft['id'],
+                                    'runtime_bundle_sha256':draft['fps_plan']['bundle_sha256']}
+        client=admission_client(draft,'admitted')
+        with patch.object(loop,'round_payload',side_effect=[{'next_round':{'start_at':t}} for t in (target,later)]), \
+             patch.object(loop,'register'),patch.object(loop,'quota_open',return_value=True),patch.object(loop,'note_upload'):
+            with self.assertRaises(loop.ReplacementRoundClosed):
+                loop.ensure_live(None,'fps',state,client,'B',True,
+                    release_id='release',persist=lambda *_:None,target_round_at=target)
+        self.assertEqual(client.post_zip.call_args.args[1],archive)
+        client.get.assert_called_once_with('/api/v1/python-submissions/bundles/admitted')
+        client.post_json.assert_not_called()
+        self.assertEqual(state['release_attempt']['submission_id'],'admitted')
+        self.assertNotIn('activation_response',state['release_attempt'])
 
 if __name__=='__main__':unittest.main()

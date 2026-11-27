@@ -1,0 +1,204 @@
+--- agent.py
++++ agent.py
+@@ -96,8 +96,9 @@
+     (1.0, 1.0),
+ ]
+ 
+ PEEK = {"out": 4, "back": 4, "max": 1, "turn": 0.6, "near": 6.0}
++PEEK_LOOKAHEAD = 12.
+ AIM = {"burst_max": 4, "burst_pause": 8, "yaw_gate": 0.12, "pitch_gate": 0.15, "stop_dist": 15.0}
+ 
+ 
+ def clip(value, low, high):
+@@ -492,8 +493,10 @@
+     MEM['burst_pause'] = 0
+     MEM['peek_done'] = False
+     MEM['peek'] = None
+     MEM['peeked'] = set()
++    MEM['side_peek'] = None
++    MEM['side_peek_scan_after'] = 0
+     MEM['departed'] = False
+     MEM['progress_anchor'] = None
+     MEM['progress_tick'] = 0
+     MEM['escape_until'] = 0
+@@ -1026,6 +1029,7 @@
+     MEM['nav_current_pose'] = (me.get('x', 0), me.get('y', 0), me.get('z', 0))
+     MEM['nav_own_grounded'] = bool(me.get('grounded'))
+     MEM['nav_partial_action'] = {}
+     MEM['nav_corner_approach'] = False
++    MEM['side_peek_deadline'] = started + NAV_OPTIONAL_CPU_SECONDS
+     peek = MEM.get('peek')
+     MEM['nav_peek_before'] = (id(peek), peek.get('tick', 0)) if isinstance(peek, dict) else None
+@@ -1169,8 +1173,10 @@
+         MEM['route'] = []
+         MEM['nav_leg'] = None
+         MEM['nav_progress'] = None
+         MEM['escape_until'] = 0
++        MEM['side_peek'] = None
++        MEM['side_peek_scan_after'] = 0
+     if dest and (side == 'attack' and is_carrier and (dist3(pos, dest) < site_radius - 0.5) or (retaking and bomb_located and (dist3(pos, dest) < 2.5))):
+         MEM['escape_until'] = 0
+     if MEM['tick'] < MEM.get('escape_until', 0) and (not holding):
+         action.update(escape_action(me))
+@@ -1203,9 +1209,11 @@
+             action['weapon_slot'] = 0 if _has_primary(me) else 1
+             if _has_primary(me) and (me.get('ammo') or 0) == 0:
+                 action['reload'] = True
+             return action
+-        corner_near = dist3(pos, next_point) < PEEK['near'] and corner_ahead(pos, route)
++        corner_distance = dist3(pos, next_point)
++        corner_approach = corner_distance < PEEK_LOOKAHEAD and corner_ahead(pos, route)
++        corner_near = corner_approach and corner_distance < PEEK['near']
+         peeking = False
+         if not hunting and (not planting) and (not defusing) and (len(route) > 1) and (not MEM.get('peek_done')):
+             key = (round(route[0][0], 1), round(route[0][1], 1))
+             if MEM.get('peek') is None and key not in MEM.setdefault('peeked', set()) and corner_near:
+@@ -1222,18 +1230,25 @@
+             if side == 'defend' and (not defusing) and (not retaking) and entry and (dist_to_dest < site_radius):
+                 look = entry
+             if last_enemy and round_tick - MEM.get('last_enemy_tick', 0) < 90:
+                 look = (last_enemy['x'], last_enemy['y'], last_enemy.get('z', 0))
+-            if (look is None and corner_near and not planting and not defusing
++            if (look is None and not planting and not defusing
+                     and MEM['tick'] >= MEM.get('alert_until', 0)
+                     and not me.get('ladder_id') and me.get('movement_mode') != 'ladder'):
+-                MEM['nav_corner_approach'] = True
+                 eye_height = .95 if me.get('crouch') else 1.62
+                 eye = (pos[0], pos[1], pos[2] + eye_height)
+-                look = _peek_zone_look(eye, eye_height, route, geometry)
+-                aim = look or (next_point[0], next_point[1], next_point[2] + eye_height)
+-                pitch = math.atan2(aim[2] - eye[2], dist2(eye, aim))
+-                action['pitch_rate'] = clip((pitch - me.get('pitch', 0)) / .1, -1, 1)
++                if corner_near:
++                    look = _peek_zone_look(eye, eye_height, route, geometry)
++                elif (corner_approach and me.get('grounded')
++                        and process_time() < MEM.get('side_peek_deadline', math.inf)):
++                    look = _peek_zone_look(eye, eye_height, route, geometry, early=True)
++                elif route and me.get('grounded'):
++                    look = _side_peek_look(eye, eye_height, next_point, geometry)
++                if corner_near or look is not None:
++                    MEM['nav_corner_approach'] = True
++                    aim = look or (next_point[0], next_point[1], next_point[2] + eye_height)
++                    pitch = math.atan2(aim[2] - eye[2], dist2(eye, aim))
++                    action['pitch_rate'] = clip((pitch - me.get('pitch', 0)) / .1, -1, 1)
+             move, _ = steer_to(me, next_point, look=look)
+             action.update(move)
+         if side == 'defend' and (not defusing) and (bomb_state != 'planted') and (dist_to_dest < 0.9):
+             action['move_forward'] = action['move_right'] = 0.0
+@@ -1277,33 +1292,112 @@
+     if _has_primary(me) and (me.get('ammo') or 0) == 0 and ('reload' not in action):
+         action['reload'] = True
+     return action
+ 
+-def _peek_zone_look(eye, eye_height, route, geometry):
++def _peek_zone_look(eye, eye_height, route, geometry, *, early=False):
+     """Look into the outgoing route lane if the view stays clear past it."""
+     if geometry is None or not geometry.ready or len(route) < 2:
+         return None
+     corner, after_corner = route[:2]
+     outgoing_length = dist2(corner, after_corner)
+-    if outgoing_length < .5:
++    # Short waypoint bends can use the existing close approach check.
++    if outgoing_length < (7.5 if early else .5):
+         return None
+     approach_yaw = math.atan2(eye[1] - corner[1], corner[0] - eye[0])
+-    samples = dict.fromkeys(min(outgoing_length, distance) for distance in (4.5, 2.75, 1.25))
++    advances = (12., 7.5, 4.5) if early else (4.5, 2.75, 1.25)
++    samples = dict.fromkeys(min(outgoing_length, advance) for advance in advances)
+     for advance in samples:
+         fraction = advance / outgoing_length
+         target = tuple(corner[i] + fraction * (after_corner[i] - corner[i]) for i in range(3))
+         target = (target[0], target[1], target[2] + eye_height)
+         dx, dy, dz = (target[i] - eye[i] for i in range(3))
+         distance = math.hypot(dx, dy)
+-        if distance < .5 or abs(wrap(math.atan2(-dy, dx) - approach_yaw)) > 1.0:
++        offset = abs(wrap(math.atan2(-dy, dx) - approach_yaw))
++        if distance < .5 or offset > 1.0 or early and offset < .30:
+             continue
+         # A visible point just in front of a wall is not a clear lane. Check
+         # one metre farther along the same ray, including the lane's slope.
+         scale = 1.0 + 1.0 / distance
+         beyond = (eye[0] + dx * scale, eye[1] + dy * scale, eye[2] + dz * scale)
+         if not geometry.raycast(eye, beyond)[0]:
+             return target
+     return None
++
++
++def _side_peek_look(eye, eye_height, point, geometry):
++    """Clear a side sightline as nearby cover ends along a quiet travel leg."""
++    distance = dist2(eye, point)
++    deadline = min(MEM.get('side_peek_deadline', math.inf), process_time() + .002)
++    if (geometry is None or not geometry.ready or distance < .6
++            or abs(point[2] + eye_height - eye[2]) > .45 or process_time() >= deadline):
++        return None
++    tick = MEM['tick']
++    ux, uy = (point[0] - eye[0]) / distance, (point[1] - eye[1]) / distance
++    course = math.atan2(-uy, ux)
++    peek = MEM.get('side_peek')
++    if peek is not None:
++        target, forecast, heading, until = peek
++        remaining = (forecast[0] - eye[0]) * ux + (forecast[1] - eye[1]) * uy
++        if (tick >= until or abs(wrap(heading - course)) > .35 or remaining < -1.1
++                or abs(forecast[2] - eye[2]) > .4):
++            MEM['side_peek'] = peek = None
++    if peek is None:
++        if tick < MEM.get('side_peek_scan_after', 0):
++            return None
++        MEM['side_peek_scan_after'] = tick + 9
++        peek = _side_opening(eye, eye_height, distance, ux, uy, course, geometry, deadline)
++        if peek is None:
++            return None
++        target, forecast = peek
++        MEM['side_peek'] = target, forecast, course, tick + 72
++
++    bearing = math.atan2(eye[1] - target[1], target[0] - eye[0])
++    offset = wrap(bearing - course)
++    if abs(offset) > 1.75 or process_time() >= deadline:
++        return None
++    if not geometry.raycast(eye, target)[0]:
++        return target
++
++    # Aim at the clear side of the occluding edge until the deeper lane opens.
++    # Keep looking down the route if even the straight-ahead reference is shut.
++    reach = 4.5
++    ahead = (eye[0] + reach * ux, eye[1] + reach * uy, eye[2])
++    if process_time() >= deadline or geometry.raycast(eye, ahead)[0]:
++        return None
++    clear, blocked = 0., offset
++    look = None
++    for _ in range(4):
++        if process_time() >= deadline:
++            break
++        middle = (clear + blocked) / 2
++        angle = course + middle
++        sample = (eye[0] + reach * math.cos(angle), eye[1] - reach * math.sin(angle), eye[2])
++        if geometry.raycast(eye, sample)[0]:
++            blocked = middle
++        else:
++            clear, look = middle, sample
++    return look
++
++
++def _side_opening(eye, eye_height, distance, ux, uy, course, geometry, deadline):
++    """Find a deep lateral lane blocked now but open farther along the same leg."""
++    for lead in dict.fromkeys(min(distance, step) for step in (1.8, 3.6)):
++        forecast = (eye[0] + lead * ux, eye[1] + lead * uy, eye[2])
++        for offset in (.95, -.95, 1.35, -1.35):
++            if process_time() >= deadline:
++                return None
++            angle = course + offset
++            target = (forecast[0] + 7.5 * math.cos(angle), forecast[1] - 7.5 * math.sin(angle), eye[2])
++            hit, fraction, _ = geometry.raycast(eye, target)
++            if not hit or fraction * dist2(eye, target) > 4.5 or process_time() >= deadline:
++                continue
++            if geometry.raycast(forecast, target)[0] or process_time() >= deadline:
++                continue
++            if (geometry.floor(target[0], target[1], eye[2] - eye_height, max_up=.4, max_down=.6) is not None
++                    and process_time() < deadline and not geometry.raycast(eye, forecast)[0]):
++                return target, forecast
++    return None
++
+ 
+ def _nav_remaining(pos):
+     route = MEM.get('route') or []
+     if not route:

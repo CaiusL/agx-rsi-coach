@@ -32,18 +32,24 @@ def audit(event, req, **extra):
 def running(game):
     return read(STATE/f'manual_running_{game}.json')
 
-def enqueue(game, upload=False, request_id=None, action="improve", draft_id=None):
+def enqueue(game, upload=False, request_id=None, action="improve", draft_id=None, target_round_at=None):
     if game not in GAMES: raise ValueError('game must be racing or fps')
     if action not in ('improve','upload','session_start','session_stop'): raise ValueError('invalid manual action')
+    if target_round_at is not None:
+        from coach.sessions import timestamp
+        if game!='fps' or action!='upload' or not draft_id:raise ValueError('A targeted replacement needs an exact FPS upload draft.')
+        target_round_at=timestamp(target_round_at).isoformat()
     with guard():
         for name in (f'manual_running_{game}.json', f'manual_improve_{game}.json'):
             existing=read(STATE/name)
             if existing:
-                if existing.get('action','improve') != action or (action == 'upload' and existing.get('draft_id') != draft_id):
+                if existing.get('action','improve') != action or (action == 'upload' and
+                    (existing.get('draft_id') != draft_id or existing.get('target_round_at')!=target_round_at)):
                     raise ValueError('Another action is already queued or running for this game')
                 return {**existing,'duplicate':True}
         req={'game':game,'action':action,'upload':action=='upload','draft_id':draft_id,'request_id':request_id or uuid.uuid4().hex,
              'at':datetime.now(timezone.utc).isoformat()}
+        if target_round_at:req['target_round_at']=target_round_at
         path=STATE/f'manual_improve_{game}.json';tmp=path.with_suffix('.tmp')
         tmp.write_text(json.dumps(req));tmp.replace(path)
         audit('queued',req)

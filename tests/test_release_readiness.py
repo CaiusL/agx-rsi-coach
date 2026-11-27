@@ -6,27 +6,77 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
-from coach import bundle,loop,release,series,sessions
+from coach import bundle,fps_plan,fps_plan_workflow,loop,release,series,sessions
 from coach.agx import AgxError
 from coach.strategies import seed
 from tests.test_draft_upload import state_for
 
 
+def reviewed_plan(state, store):
+    try:
+        reference=fps_plan.reference()
+    except FileNotFoundError as exc:
+        raise unittest.SkipTest(f'Local admitted package inputs unavailable: {exc.filename}') from exc
+    book=fps_plan.apply_proposal(reference.book,{'default_site':'B','name':'selected'})
+    archive=fps_plan.build(book)
+    identity=fps_plan.verify(archive,book=book)
+    draft={'strategy':book,'code':reference.members['agent.py'].decode(),'ready':True,
+           'validation_stage':fps_plan_workflow.STAGE,'fps_plan':{**identity,'lever':'default_site'}}
+    draft['id']=loop.draft_id(draft)
+    with patch.object(release,'STORE',store):
+        draft['release_files']=release.prepare('fps',state,draft,archive=archive)
+    state['draft']=draft
+    return draft,archive
+
+
+def admission_client(draft, submission):
+    identity=draft['fps_plan']
+    client=Mock(api_key='synthetic-test-key')
+    client.post_zip.return_value=201,{},json.dumps({'submission_id':submission,'admission':'passed',
+                                                   'bundle_sha256':identity['bundle_sha256']}).encode()
+    client.get.return_value=200,{},json.dumps({'id':submission,'agent_id':'agent','version_id':'version',
+         'admission':'passed','bundle_sha256':identity['bundle_sha256'],
+         'contract_id':identity['reference']['agx_contract_id']}).encode()
+    return client
+
+
 class ReadinessTests(unittest.TestCase):
+    def publication_inputs(self,state):
+        folder=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        draft,archive=reviewed_plan(state,folder/'releases')
+        self.enterContext(patch.object(fps_plan_workflow,'assess',return_value=(True,'PASS fps_plan_tactics: fixture',{})))
+        self.enterContext(patch.object(fps_plan_workflow,'release_key',return_value='fixture'))
+        self.enterContext(patch.object(loop,'quota_open',return_value=True))
+        self.enterContext(patch.object(loop,'round_payload',return_value={}))
+        self.enterContext(patch.object(loop,'ensure_agent',return_value='agent'))
+        for method in ('register','note_upload','save_state','log'):
+            self.enterContext(patch.object(loop,method))
+        return draft,archive
+
+    def test_no_hold_upload_estimate_does_not_skip_an_unstarted_round(self):
+        start=datetime(2026,11,16,16,tzinfo=timezone.utc)
+        payload={'next_round':{'start_at':start.isoformat(),'interval_seconds':7200}}
+        with patch.object(loop,'datetime',wraps=datetime) as clock:
+            clock.now.return_value=start-timedelta(seconds=30)
+            self.assertEqual(loop.activation_time(payload),start.isoformat())
+            clock.now.return_value=start+timedelta(seconds=1)
+            self.assertEqual(loop.activation_time(payload),(start+timedelta(hours=2)).isoformat())
+
     def test_paused_publication_is_not_reported_as_failed_admission(self):
-        class Client:
-            api_key='synthetic-test-key'
-            def post_zip(self,*args):return 200,{},b'{"submission_id":"accepted","admission":"passed"}'
-            def post_json(self,*args,**kwargs):raise AgxError('competition paused',409)
-        state=state_for();state['draft']={'strategy':{**seed('fps'),'name':'selected'},'code':'candidate','ready':True}
-        before=copy.deepcopy(state['B']);identity=loop.draft_id(state['draft'])
-        with patch.object(loop,'check',return_value=(True,'PASS syntax')),patch.object(loop.training,'check_replay',return_value=(True,'')),patch.object(loop.fps_evaluation,'assess',return_value={'ok':True}),patch.object(loop,'quota_open',return_value=True),patch.object(loop,'round_payload',return_value={}),patch.object(loop,'ensure_agent',return_value='agent'),patch.object(loop,'register'),patch.object(loop,'note_upload'),patch.object(loop,'save_state'),patch.object(loop,'log'):
-            self.assertFalse(loop.upload_draft(None,'fps',state,Client(),identity))
+        state=state_for();before=copy.deepcopy(state['B'])
+        draft,archive=self.publication_inputs(state)
+        client=admission_client(draft,'accepted')
+        client.post_json.side_effect=AgxError('competition paused',409)
+        self.assertFalse(loop.upload_draft(None,'fps',state,client,draft['id']))
+        self.assertEqual(client.post_zip.call_args.args[1],archive)
+        client.get.assert_called_once();client.post_json.assert_called_once()
         self.assertEqual(state['B'],before)
         self.assertIn('Bundle passed admission',state['manual_result']['error'])
         self.assertEqual(state['release_attempt']['http_status'],409)
+        self.assertEqual(state['release_attempt']['admitted_version_id'],'version')
+        self.assertNotIn('activation_response',state['release_attempt'])
 
     def test_racing_generation_baseline_never_replaces_selected_release(self):
         state=state_for('racing');selected={'strategy':{**seed('racing'),'name':'reviewed-v1','preview':.15},
@@ -49,19 +99,18 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(sessions.stage(session,target-timedelta(minutes=12)),'upload')
 
     def test_progress_retains_bundle_id_when_publication_times_out(self):
-        class Client:
-            api_key='synthetic-test-key'
-            def post_zip(self,*args):return 200,{},b'{"submission_id":"accepted-bundle","admission":"passed"}'
-            def post_json(self,*args,**kwargs):raise AgxError('publication timeout')
-        state=state_for();state['draft']={'strategy':{**seed('fps'),'name':'selected'},'code':'candidate','ready':True}
+        state=state_for();before=copy.deepcopy(state['B'])
+        draft,archive=self.publication_inputs(state)
+        client=admission_client(draft,'accepted-bundle')
+        client.post_json.side_effect=AgxError('publication timeout')
         state['release_attempt']={'submission_id':'stale-id','activation_response':{'old':True}}
-        before=copy.deepcopy(state['B']);identity=loop.draft_id(state['draft'])
-        with patch.object(loop,'check',return_value=(True,'PASS syntax')),patch.object(loop.training,'check_replay',return_value=(True,'')),patch.object(loop.fps_evaluation,'assess',return_value={'ok':True}),patch.object(loop,'quota_open',return_value=True),patch.object(loop,'round_payload',return_value={}),patch.object(loop,'ensure_agent',return_value='agent'),patch.object(loop,'register'),patch.object(loop,'note_upload'),patch.object(loop,'save_state'):
-            with self.assertRaises(AgxError):loop.upload_draft(None,'fps',state,Client(),identity)
+        with self.assertRaises(AgxError):loop.upload_draft(None,'fps',state,client,draft['id'])
+        self.assertEqual(client.post_zip.call_args.args[1],archive)
         self.assertEqual(state['B'],before)
         self.assertEqual(state['manual_result']['status'],'confirmation_required')
         self.assertEqual(state['release_attempt']['stage'],'publishing')
         self.assertEqual(state['release_attempt']['submission_id'],'accepted-bundle')
+        self.assertEqual(state['release_attempt']['admitted_version_id'],'version')
         self.assertNotIn('activation_response',state['release_attempt'])
 
     def test_second_coach_cannot_take_same_state_directory(self):
@@ -122,12 +171,16 @@ class ReadinessTests(unittest.TestCase):
             with self.assertRaises(ValueError):release.prepare('fps',state,draft)
 
     def test_deadline_restores_live_slot_and_marks_confirmation_unknown(self):
-        state=state_for();state['draft']={'strategy':{**seed('fps'),'name':'selected'},'code':'candidate','ready':True}
-        before=copy.deepcopy(state['B']);identity=loop.draft_id(state['draft'])
-        with patch.object(loop,'check',return_value=(True,'PASS syntax')),patch.object(loop.training,'check_replay',return_value=(True,'')),patch.object(loop.fps_evaluation,'assess',return_value={'ok':True}),patch.object(loop,'ensure_live',side_effect=sessions.Deadline()),patch.object(loop,'save_state'):
-            with self.assertRaises(sessions.Deadline):loop.upload_draft(None,'fps',state,None,identity)
+        state=state_for();before=copy.deepcopy(state['B'])
+        draft,archive=self.publication_inputs(state)
+        client=admission_client(draft,'not-reached')
+        client.post_zip.side_effect=sessions.Deadline()
+        with self.assertRaises(sessions.Deadline):loop.upload_draft(None,'fps',state,client,draft['id'])
+        self.assertEqual(client.post_zip.call_args.args[1],archive)
+        client.get.assert_not_called();client.post_json.assert_not_called()
         self.assertEqual(state['B'],before)
         self.assertEqual(state['manual_result']['status'],'confirmation_required')
+        self.assertEqual(state['release_attempt']['stage'],'uploading_bundle')
 
     def test_due_release_precedes_unrelated_manual_job(self):
         now=datetime.now(timezone.utc)

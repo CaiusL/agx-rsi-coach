@@ -13,10 +13,11 @@ TRANSIENT = {429, 502, 503, 504}
 
 
 class AgxError(RuntimeError):
-    def __init__(self, message: str, status: int | None = None, body: str = ""):
+    def __init__(self, message: str, status: int | None = None, body: str = "", retry_after: int | None = None):
         super().__init__(message)
         self.status = status
         self.body = body
+        self.retry_after = retry_after
 
 
 class Agx:
@@ -39,7 +40,8 @@ class Agx:
                     while chunk := response.read(1024*1024): output.write(chunk)
                 return response.status,response.headers
         except urllib.error.HTTPError as exc:
-            raise AgxError(f'GET {path} -> HTTP {exc.code}',exc.code) from exc
+            payload=exc.read(16384).decode('utf-8','replace')
+            raise AgxError(f'GET {path} -> HTTP {exc.code}',exc.code,payload,_retry_after(exc.headers,60)) from exc
         except (urllib.error.URLError,OSError) as exc:
             raise AgxError(f'GET {path} download failed: {getattr(exc,"reason",str(exc))}') from exc
 
@@ -89,7 +91,7 @@ class Agx:
                     return response.status, response.headers, response.read()
             except urllib.error.HTTPError as exc:
                 payload = exc.read()
-                last = AgxError(f"{method} {path} -> HTTP {exc.code}: {payload[:300].decode('utf-8', 'replace')}", exc.code, payload.decode("utf-8", "replace"))
+                last = AgxError(f"{method} {path} -> HTTP {exc.code}: {payload[:300].decode('utf-8', 'replace')}", exc.code, payload.decode("utf-8", "replace"),_retry_after(exc.headers,0) or None)
                 if exc.code not in TRANSIENT:
                     raise last
                 time.sleep(_retry_after(exc.headers, delay))

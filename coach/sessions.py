@@ -6,6 +6,7 @@ import uuid
 
 LEAD_SECONDS = 12 * 60
 MODEL_BUFFER = 60
+MATCHES_PER_UPLOAD = 2
 
 
 class Deadline(BaseException):
@@ -16,6 +17,38 @@ def timestamp(value):
     dt = datetime.fromisoformat(value)
     if dt.tzinfo is None: raise ValueError('Round time requires a timezone')
     return dt
+
+
+def matches_until_upload(state):
+    """Count completed competition matches since the last bundle request."""
+    slot = 'B' if state.get('phase') == 'play_B' else 'A'
+    record = state.get(slot) or {}
+    attempt = state.get('release_attempt') or {}
+    # Admission can be retried under the daily cap if the account has no live agent.
+    if not (record.get('active_from') or record.get('live_hash') or attempt.get('stage') == 'published'):
+        return 0
+    for value in (attempt.get('started_at'), record.get('active_from')):
+        try:
+            after = timestamp(value)
+            break
+        except (TypeError, ValueError):
+            continue
+    else:
+        # A first submission can enter the competition without prior games.
+        return 0
+    completed = set()
+    for result in state.get('match_outcomes', []):
+        match_id = result.get('match_id')
+        if not match_id or result.get('status') != 'succeeded':
+            continue
+        try:
+            if timestamp(result.get('created_at') or result.get('finished_at')) >= after:
+                completed.add(match_id)
+        except (TypeError, ValueError):
+            continue
+        if len(completed) == MATCHES_PER_UPLOAD:
+            return 0
+    return MATCHES_PER_UPLOAD - len(completed)
 
 
 def new(round_info, now=None):
@@ -33,7 +66,7 @@ def new(round_info, now=None):
 def stage(session, now=None):
     now = now or datetime.now(timezone.utc)
     if not session.get('enabled'): return 'off'
-    if session.get('upload_started') or session.get('status') in ('uploaded','upload_failed','no_candidate','missed_window'):
+    if session.get('upload_started') or session.get('status') in ('uploaded','upload_failed','confirmation_required','no_candidate','missed_window','cadence_skipped'):
         return 'complete'
     if now >= timestamp(session['round_at'])-timedelta(minutes=10): return 'missed'
     if now >= timestamp(session['upload_at']): return 'upload'

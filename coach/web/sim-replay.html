@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mac sim replay · Pit Wall</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/sim-replay.css?v=2">
+  <script src="/race-gap-map.js?v=3" defer></script>
+  <script src="/sim-replay.js?v=4" defer></script>
+</head>
+<body class="sim-replay">
+  <main class="replay-layout">
+    <header class="replay-header">
+      <a href="/">← Racing dashboard</a>
+      <h1 id="replay-title">Mac sim replay</h1>
+      <p id="replay-weather" role="status">Loading the latest captured run…</p>
+      <p id="replay-proposal-note" hidden></p>
+      <a id="replay-source" hidden>Open AGX result</a>
+      <a id="replay-overlay" hidden></a>
+    </header>
+    <div class="replay-gap-picker" id="replay-ghost-picker" hidden>
+      <label for="replay-ghost-select">Race replay</label>
+      <select id="replay-ghost-select"></select>
+    </div>
+    <section id="winner-comparison" aria-label="Four-lap winner comparison" hidden>
+      <section class="gap-inspector" id="gap-inspector" hidden aria-labelledby="gap-title">
+        <h2 id="gap-title">Where we lose time</h2>
+        <p class="replay-note" id="gap-target"></p>
+        <div class="gap-cases" id="gap-cases" role="group" aria-label="Conditions outside the target"></div>
+        <div class="panel gap-detail" id="gap-detail" aria-busy="false">
+          <div class="gap-heading">
+            <h3 id="gap-map-title"></h3>
+            <p id="gap-status" role="status"></p>
+          </div>
+          <p class="replay-note" id="gap-coverage"></p>
+          <div class="gap-grid" id="gap-grid" hidden>
+            <canvas id="gap-map" role="img" aria-label="Circuit map with numbered time-loss sections.">Circuit map with numbered time-loss sections.</canvas>
+            <div class="gap-sectors">
+              <h4>Measured sector gaps</h4>
+              <div id="gap-sectors" role="group" aria-label="Measured sector gaps, largest loss first"></div>
+              <div class="gap-actions">
+                <label for="gap-lap">Lap</label>
+                <select id="gap-lap"></select>
+                <a class="view-btn" id="gap-watch">Compare both cars ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="replay-note">Section gaps add up the measured passes at the same track positions. Check wetness and traffic in the replay before attributing a gap to driving.</p>
+      </section>
+      <div class="replay-gap-picker">
+        <label for="comparison-track">Circuit</label>
+        <select id="comparison-track">
+          <option value="">All circuits</option><option value="crossover">Crossover</option>
+          <option value="highland">Highland</option><option value="parkland">Parkland</option>
+        </select>
+      </div>
+      <p class="replay-note" id="comparison-live-status" hidden></p>
+      <p class="replay-note" id="comparison-official" hidden><a id="comparison-official-link"></a></p>
+      <p class="replay-note" id="comparison-note">The Mac sim runs v53 solo with the AGX winner’s recorded weather. If the weather recording ends first, the sim holds the last observed conditions.</p>
+      <div class="panel comparison-scroll">
+        <table class="winner-comparison-table">
+          <thead><tr><th scope="col">Circuit</th><th scope="col">Weather</th><th scope="col" id="comparison-result-label">v53 sim</th>
+            <th scope="col">AGX winner</th><th scope="col">Time gap</th><th scope="col" id="comparison-gain-label" hidden>Gain vs v54</th>
+            <th scope="col">Sim outcome</th><th scope="col" id="comparison-replay-label" hidden>Replay</th></tr></thead>
+          <tbody id="comparison-cases"></tbody>
+        </table>
+      </div>
+    </section>
+    <div id="replay-player" hidden>
+      <div class="replay-stat-grid">
+        <section class="panel replay-stat" data-sim-only><h2>Lap four starts</h2><p id="replay-crossings"></p></section>
+        <section class="panel replay-stat" id="replay-margin-card" data-sim-only><h2 id="replay-margin-label">Estimated margin to the AGX flag</h2><p id="replay-margin"></p></section>
+        <section class="panel replay-stat"><h2 id="replay-finish-label">Mac sim finish</h2><p id="replay-finish"></p><p id="replay-winner-pace" hidden></p><p id="replay-finish-target" hidden></p></section>
+      </div>
+      <section class="panel replay-map">
+        <div class="replay-legend">
+          <span data-sim-only id="replay-baseline-legend"><i class="baseline-marker"></i><b id="legend-baseline">v52</b></span>
+          <span data-sim-only><i class="candidate-marker"></i><b id="legend-candidate">Candidate</b></span>
+          <span id="replay-ghost-legend" hidden><i class="ghost-marker"></i><b id="legend-ghost"></b></span>
+          <span data-sim-only><i class="sector-marker"></i><b id="legend-sector">Chicane exit</b></span>
+        </div>
+        <label class="replay-baseline-toggle" id="replay-baseline-toggle" hidden><input type="checkbox" id="replay-show-baseline"> Show previous build</label>
+        <div class="replay-gap-picker" id="replay-gap-picker" hidden>
+          <label for="replay-gap-section">Track section · four-lap gap to the winner</label>
+          <select id="replay-gap-section"></select>
+        </div>
+        <canvas id="replay-track" role="img" aria-label="Track map with current positions of the baseline and candidate.">Track map.</canvas>
+        <div class="replay-controls">
+          <button class="view-btn" type="button" id="replay-play">Play</button>
+          <label>Speed <select id="replay-rate"><option value="1">1×</option><option value="4" selected>4×</option><option value="12">12×</option></select></label>
+          <button class="view-btn" type="button" id="replay-sector" data-sim-only>Jump to change</button>
+          <button class="view-btn" type="button" id="replay-lap" data-sim-only>Jump to lap 4</button>
+          <button class="view-btn" type="button" id="replay-flag" hidden>Jump to winner’s flag</button>
+          <button class="view-btn" type="button" id="replay-align" aria-pressed="false" hidden>Compare corner exits</button>
+          <output id="replay-clock" for="replay-position"></output>
+          <label class="sr" for="replay-position">Replay time</label>
+          <input id="replay-position" type="range" min="0" step=".1" value="0">
+        </div>
+      </section>
+      <div class="replay-telemetry" id="replay-telemetry">
+        <p class="panel" id="telemetry-baseline" data-sim-only></p>
+        <p class="panel" id="telemetry-candidate" data-sim-only></p>
+        <p class="panel" id="telemetry-ghost" hidden></p>
+      </div>
+      <p class="replay-note" id="replay-aligned-note" hidden></p>
+      <p class="replay-note" data-sim-only>Both sim cars ran solo using recorded race weather.<span id="replay-margin-note"> The flag margin applies the measured lap-four gain to v52’s AGX crossing time.</span></p>
+      <p class="replay-note" id="replay-ghost-note" hidden>The winner’s ghost follows the positions recorded in the AGX race.</p>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,94 @@
+{
+  "rules_version": "rsi-fps-5.5",
+  "source_url": "https://agx.cool/docs/agent/fps.zh.md",
+  "retrieved_at": "2026-11-17",
+  "source_sha256": "63df75aef7cb1afd4803aef4fc7ebf015e54e51d488212913ddba45b10a1c1b1",
+  "weapons": {
+    "ak47": {
+      "damage": 36,
+      "fire_interval": 0.1,
+      "magazine": 30,
+      "spread": 0.00701,
+      "crouching_spread": 0.00541,
+      "moving_spread": 0.17506,
+      "recoil": 0.021,
+      "automatic": true
+    },
+    "m4a1": {
+      "damage": 38,
+      "fire_interval": 0.1,
+      "magazine": 20,
+      "spread": 0.0055,
+      "crouching_spread": 0.0047,
+      "moving_spread": 0.09288,
+      "recoil": 0.017499999999999998,
+      "automatic": true
+    },
+    "usp": {
+      "damage": 35,
+      "fire_interval": 0.17,
+      "magazine": 12,
+      "spread": 0.0074,
+      "crouching_spread": 0.00618,
+      "moving_spread": 0.01387,
+      "recoil": 0.0203,
+      "automatic": false
+    },
+    "mp9": {
+      "damage": 26,
+      "fire_interval": 0.07,
+      "magazine": 30,
+      "spread": 0.0096,
+      "crouching_spread": 0.0086,
+      "moving_spread": 0.02904,
+      "recoil": 0.0147,
+      "automatic": true
+    },
+    "galilar": {
+      "damage": 30,
+      "fire_interval": 0.09,
+      "magazine": 35,
+      "spread": 0.00937,
+      "crouching_spread": 0.00718,
+      "moving_spread": 0.12356,
+      "recoil": 0.0147,
+      "automatic": true
+    }
+  },
+  "utilities": {
+    "flashbang": {
+      "price": 200,
+      "fuse_ticks": 90,
+      "radius": 30.0,
+      "duration_ticks": 270
+    },
+    "smokegrenade": {
+      "price": 300,
+      "fuse_ticks": 120,
+      "radius": 4.5,
+      "duration_ticks": 1080,
+      "airborne_clear_ticks": 720
+    }
+  },
+  "throw_kinds": [
+    "none",
+    "hegrenade",
+    "flashbang",
+    "smokegrenade",
+    "molotov",
+    "incgrenade",
+    "decoy"
+  ],
+  "throw_states": [
+    "idle",
+    "prime",
+    "release",
+    "cancel"
+  ],
+  "throw_modes": [
+    "full",
+    "lob",
+    "drop"
+  ],
+  "limits": "Published catalogue values only; native movement, grenade trajectories, flash exposure curves, smoke bloom/holes and weapon spread/recoil distributions remain approximations."
+}

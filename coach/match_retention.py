@@ -42,7 +42,7 @@ def _created(game,mid):
     return (log.get('result') or {}).get('created_at') or log.get('created_at') or ''
 
 
-def prune(game):
+def prune(game, *, protected=()):
     if game not in ('fps','racing'):raise ValueError('Invalid game')
     if not latest_only():return {'status':'off'}
     candidates=[]
@@ -66,6 +66,7 @@ def prune(game):
     if (RECORDINGS/game).exists():
         older_ids.update(p.name for p in (RECORDINGS/game).iterdir() if p.is_dir() and p.name!=keep and
                          _created(game,p.name) and newest[0] and _created(game,p.name)<newest[0])
+    older_ids.difference_update(protected)
     for mid in sorted(older_ids):
         mid=str(uuid.UUID(mid))
         if game=='fps':
@@ -78,9 +79,26 @@ def prune(game):
                 if pending:
                     pending_capture+=1
                     continue  # Preserve raw inputs until compact training data is durable.
+        elif game=='racing':
+            from coach import racing_evaluation, training
+            if TRAINING==training.STORE:
+                pending=False
+                for row in candidates:
+                    if row[2]==mid and racing_evaluation.capture_export(row[4],row[5]) is None:
+                        pending=True
+                if pending:
+                    pending_capture+=1
+                    continue  # Derive dynamics before the raw match is removed.
         training_summaries=[row[5] for row in candidates if row[2]==mid]
         folder=RECORDINGS/game/mid
-        public=[_read(p) for p in folder.glob('seat*.summary.json')]
+        public_paths=list(folder.glob('seat*.summary.json'))
+        public=[_read(p) for p in public_paths]
+        if game == 'racing':
+            from coach import racing_winner_ghosts
+            for path, summary in zip(public_paths, public):
+                if summary.get('status') == 'verified':
+                    racing_winner_ghosts.capture_recording(RECORDINGS.parent, path)
+                    break
         log=_read(LOGS/game/(mid+'.json')); result=log.get('result') or {}
         record={'match_id':mid,'game':game,'created_at':_created(game,mid),
                 'result':{k:result.get(k) for k in ('seat','team','rank','round_wins','status')},

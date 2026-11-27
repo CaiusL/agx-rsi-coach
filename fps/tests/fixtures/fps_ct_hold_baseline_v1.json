@@ -1,0 +1,182 @@
+{
+  "schema": 1,
+  "reference_bundle_sha256": "381047c6419b14173c7c5eed00c275b03176ae075bf23500d1a641b41cc6e7f1",
+  "held_out_reset_seed": 731391,
+  "maps": {
+    "mirage-cs2-v54": {
+      "sha256": "cd356bd50897dc0625c311a4a2728f4a995d2611e11e87ffb950f729f24c00eb",
+      "sites": {
+        "A": {
+          "point": [
+            39.0,
+            77.0,
+            15.7328
+          ],
+          "watch": [
+            41.73616114660535,
+            84.51754096628727,
+            16.1728
+          ],
+          "reviewed_setup_seconds": 11.6,
+          "setup_deadline_seconds": 17.02,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        },
+        "B": {
+          "point": [
+            102.54437,
+            44.3213,
+            15.936
+          ],
+          "watch": [
+            104.0973,
+            50.1169,
+            16.376
+          ],
+          "reviewed_setup_seconds": 16.65,
+          "setup_deadline_seconds": 22.78,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        }
+      }
+    },
+    "dust2-cs2-v54": {
+      "sha256": "6ccd57e93783487eb18712a22b70eaf0770f7de618db90bdaab8e68208eafc3c",
+      "sites": {
+        "A": {
+          "point": [
+            165.2424,
+            131.09308,
+            22.48518
+          ],
+          "watch": [
+            172.1706,
+            135.0931,
+            22.9252
+          ],
+          "reviewed_setup_seconds": 17.65,
+          "setup_deadline_seconds": 28.25,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        },
+        "B": {
+          "point": [
+            168.90462,
+            60.76406,
+            20.15563
+          ],
+          "watch": [
+            161.6541577037068,
+            64.1450060939256,
+            20.59563
+          ],
+          "reviewed_setup_seconds": 14.2,
+          "setup_deadline_seconds": 20.02,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        }
+      }
+    },
+    "borgo-r3-v54": {
+      "sha256": "13b1b731bc98d42b6f3d3c63d223d91c6a8a445ebfc9246f126bff59b6394571",
+      "sites": {
+        "A": {
+          "point": [
+            112.04905,
+            97.97949,
+            0.6
+          ],
+          "watch": [
+            109.2206,
+            95.1511,
+            1.04
+          ],
+          "reviewed_setup_seconds": 15.05,
+          "setup_deadline_seconds": 17.03,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        },
+        "B": {
+          "point": [
+            36.5,
+            89.5,
+            0.0
+          ],
+          "watch": [
+            35.11081457866456,
+            81.62153797590234,
+            0.44
+          ],
+          "reviewed_setup_seconds": 12.9,
+          "setup_deadline_seconds": 21.0,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        }
+      }
+    },
+    "nevaio-r3-v54": {
+      "sha256": "3baf67d178b516b30fc11a6415d068d028451be5c1780eaca728546ec5f1b9af",
+      "sites": {
+        "A": {
+          "point": [
+            119.22161,
+            68.46131,
+            0.0
+          ],
+          "watch": [
+            113.56475575050762,
+            74.11816424949238,
+            0.44
+          ],
+          "reviewed_setup_seconds": 10.25,
+          "setup_deadline_seconds": 19.77,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        },
+        "B": {
+          "point": [
+            78.05662,
+            22.27893,
+            0.0
+          ],
+          "watch": [
+            70.8061577037068,
+            18.8979839060744,
+            0.44
+          ],
+          "reviewed_setup_seconds": 8.7,
+          "setup_deadline_seconds": 17.0,
+          "deadline_basis": "Replay sightline time with half-second margin"
+        }
+      }
+    },
+    "molo-r3-v54": {
+      "sha256": "7d51ac370964601a281dcb4f130b83df0cffdd417dacc37129410f28e1a1343e",
+      "sites": {
+        "A": {
+          "point": [
+            86.2,
+            96.85,
+            1.2
+          ],
+          "watch": [
+            80.6109,
+            92.6855,
+            1.64
+          ],
+          "reviewed_setup_seconds": 12.2,
+          "setup_deadline_seconds": 14.7,
+          "deadline_basis": "Slowest reviewed quiet opening with a 2.5-second allowance"
+        },
+        "B": {
+          "point": [
+            109.6,
+            85.1,
+            0.6
+          ],
+          "watch": [
+            113.6,
+            78.1718,
+            1.04
+          ],
+          "reviewed_setup_seconds": 8.15,
+          "setup_deadline_seconds": 12.55,
+          "deadline_basis": "First damaging hit on the uploaded approach with half-second margin"
+        }
+      }
+    }
+  }
+}

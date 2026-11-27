@@ -1,0 +1,580 @@
+{
+  "schema": 1,
+  "parent_sha256": "002aef38283e979fc2c12feb4587155fad6bf65dad0bde626b8ce0eebfa57dd1",
+  "entries": [
+    {
+      "map_id": "molo-r3-v54",
+      "map_sha256": "7d51ac370964601a281dcb4f130b83df0cffdd417dacc37129410f28e1a1343e",
+      "site": "B",
+      "entry_lane": "Warehouse south",
+      "smoke_lane": "Office north",
+      "alternate_lane": "Customs west",
+      "crossing_samples": [
+        [
+          110.0,
+          29.0,
+          0.0
+        ],
+        [
+          110.0,
+          34.0,
+          0.0
+        ],
+        [
+          110.0,
+          38.0,
+          0.0
+        ]
+      ],
+      "threat_samples": [
+        [
+          110.0,
+          59.0,
+          0.0
+        ],
+        [
+          110.0,
+          54.0,
+          0.0
+        ],
+        [
+          110.0,
+          50.0,
+          0.0
+        ]
+      ],
+      "alternate_samples": [
+        [
+          95.0,
+          44.0,
+          0.0
+        ],
+        [
+          100.0,
+          44.0,
+          0.0
+        ],
+        [
+          104.0,
+          44.0,
+          0.0
+        ]
+      ],
+      "target": [
+        110.0,
+        53.25,
+        0.06
+      ],
+      "crossing": [
+        98.65,
+        18,
+        0
+      ],
+      "crossing_direction": [
+        1,
+        0
+      ],
+      "crossing_width_m": 2,
+      "minimum_threat_fraction": 0.67,
+      "minimum_alternate_fraction": 0.67,
+      "max_landing_error_m": 2.0,
+      "spawn_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "lineup": {
+        "trigger": [
+          97.62,
+          18,
+          0
+        ],
+        "launch": [
+          98.28,
+          18,
+          -0.00189
+        ],
+        "yaw": -1.2405,
+        "pitch": 0.24,
+        "mode": "full",
+        "trigger_radius": 0.19,
+        "launch_radius": 0.13
+      }
+    },
+    {
+      "map_id": "mirage-cs2-v54",
+      "map_sha256": "cd356bd50897dc0625c311a4a2728f4a995d2611e11e87ffb950f729f24c00eb",
+      "site": "B",
+      "entry_lane": "Apartments far side",
+      "smoke_lane": "Market door-side",
+      "alternate_lane": "Short / catwalk",
+      "crossing_samples": [
+        [
+          104.4,
+          62.65,
+          15.735
+        ],
+        [
+          104.1,
+          63.5,
+          15.74
+        ],
+        [
+          108.5,
+          52,
+          15.93
+        ],
+        [
+          107.8,
+          49.3,
+          15.936
+        ]
+      ],
+      "threat_samples": [
+        [
+          95.545,
+          41.4235,
+          15.77853
+        ],
+        [
+          99.0596,
+          44.104,
+          15.73387
+        ],
+        [
+          101.5451,
+          46.6646,
+          15.936
+        ]
+      ],
+      "alternate_samples": [
+        [
+          100.5081,
+          55.1049,
+          15.7743
+        ],
+        [
+          99.7545,
+          50.5711,
+          15.7328
+        ],
+        [
+          101.7645,
+          47.1724,
+          15.936
+        ]
+      ],
+      "target": [
+        95.55,
+        41.42,
+        15.839
+      ],
+      "crossing": [
+        104.4,
+        62.65,
+        15.735
+      ],
+      "crossing_direction": [
+        0.56,
+        -0.828
+      ],
+      "crossing_width_m": 2,
+      "minimum_threat_fraction": 0.66,
+      "minimum_alternate_fraction": 0.67,
+      "max_landing_error_m": 2.0,
+      "spawn_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "lineup": {
+        "trigger": [
+          103.31,
+          64.48,
+          15.84
+        ],
+        "launch": [
+          103.62,
+          63.743,
+          15.7375
+        ],
+        "yaw": 1.831,
+        "pitch": 0.22,
+        "mode": "full",
+        "trigger_radius": 0.202,
+        "launch_radius": 0.13
+      }
+    },
+    {
+      "map_id": "dust2-cs2-v54",
+      "map_sha256": "6ccd57e93783487eb18712a22b70eaf0770f7de618db90bdaab8e68208eafc3c",
+      "site": "B",
+      "entry_lane": "Tunnels inner",
+      "smoke_lane": "Mid double doors",
+      "alternate_lane": "B window / drop",
+      "crossing_samples": [
+        [
+          153.5656,
+          57.1516,
+          19.82292
+        ],
+        [
+          158.5309,
+          57.2578,
+          19.95942
+        ],
+        [
+          161.836,
+          59.2825,
+          19.99612
+        ]
+      ],
+      "threat_samples": [
+        [
+          155.7582,
+          65.9867,
+          20.03262
+        ],
+        [
+          159.0823,
+          64.5763,
+          20.00043
+        ],
+        [
+          161.9889,
+          62.4832,
+          19.98426
+        ]
+      ],
+      "alternate_samples": [
+        [
+          167.9196,
+          65.6338,
+          23.18224
+        ],
+        [
+          168.8657,
+          64.7226,
+          23.18446
+        ],
+        [
+          168.18,
+          62.7,
+          20.23721
+        ]
+      ],
+      "target": [
+        155.76,
+        65.99,
+        20.093
+      ],
+      "crossing": [
+        146.52,
+        50.53,
+        20.55
+      ],
+      "crossing_direction": [
+        1,
+        0
+      ],
+      "crossing_width_m": 2,
+      "minimum_threat_fraction": 0.6,
+      "minimum_alternate_fraction": 0.67,
+      "max_landing_error_m": 2.0,
+      "spawn_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "lineup": {
+        "trigger": [
+          145.07,
+          50.2,
+          20.813
+        ],
+        "launch": [
+          145.72,
+          50.25,
+          20.813
+        ],
+        "yaw": -0.985,
+        "pitch": 0.18,
+        "mode": "lob",
+        "trigger_radius": 0.19,
+        "launch_radius": 0.25
+      }
+    },
+    {
+      "map_id": "borgo-r3-v54",
+      "map_sha256": "13b1b731bc98d42b6f3d3c63d223d91c6a8a445ebfc9246f126bff59b6394571",
+      "site": "A",
+      "entry_lane": "Kiln rise",
+      "smoke_lane": "Pump gate north",
+      "alternate_lane": "Kiln hall west",
+      "crossing_samples": [
+        [
+          113.0,
+          76.0064,
+          2.4
+        ],
+        [
+          110.0,
+          78.0,
+          2.4
+        ],
+        [
+          110.0,
+          82.0,
+          2.4
+        ]
+      ],
+      "threat_samples": [
+        [
+          104.179,
+          104.0,
+          0.0
+        ],
+        [
+          110.0,
+          102.834,
+          0.0
+        ],
+        [
+          110.0,
+          97.8894,
+          0.6
+        ]
+      ],
+      "alternate_samples": [
+        [
+          95.0,
+          88.0,
+          2.4
+        ],
+        [
+          100.0,
+          88.0,
+          2.4
+        ],
+        [
+          104.0,
+          88.0,
+          2.4
+        ]
+      ],
+      "target": [
+        110,
+        100.94,
+        0.06
+      ],
+      "crossing": [
+        113.19,
+        74.75,
+        2.4
+      ],
+      "crossing_direction": [
+        0,
+        1
+      ],
+      "crossing_width_m": 2,
+      "minimum_threat_fraction": 0.67,
+      "minimum_alternate_fraction": 0.67,
+      "max_landing_error_m": 2.0,
+      "spawn_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "lineup": {
+        "trigger": [
+          113.53,
+          61.67,
+          1.08
+        ],
+        "launch": [
+          113.512,
+          62.3,
+          1.08
+        ],
+        "yaw": -1.662642,
+        "pitch": 0.26,
+        "mode": "full",
+        "trigger_radius": 0.2,
+        "launch_radius": 0.25
+      }
+    },
+    {
+      "map_id": "nevaio-r3-v54",
+      "map_sha256": "3baf67d178b516b30fc11a6415d068d028451be5c1780eaca728546ec5f1b9af",
+      "site": "B",
+      "entry_lane": "Ice shelter west",
+      "smoke_lane": "Rear door east",
+      "alternate_lane": "Drill entry north",
+      "crossing_samples": [
+        [
+          37.0,
+          26.0,
+          0.0
+        ],
+        [
+          42.0,
+          26.0,
+          0.0
+        ],
+        [
+          46.0,
+          26.0,
+          0.0
+        ]
+      ],
+      "threat_samples": [
+        [
+          63.0,
+          22.0,
+          0.0
+        ],
+        [
+          58.0,
+          22.0,
+          0.0
+        ],
+        [
+          54.0,
+          22.0,
+          0.0
+        ]
+      ],
+      "alternate_samples": [
+        [
+          59.0,
+          34.0,
+          0.0
+        ],
+        [
+          54.0,
+          34.0,
+          0.0
+        ],
+        [
+          52.0,
+          32.0,
+          0.0
+        ]
+      ],
+      "target": [
+        57.25,
+        22.0,
+        0.06
+      ],
+      "crossing": [
+        37,
+        25.5,
+        0
+      ],
+      "crossing_direction": [
+        1,
+        0
+      ],
+      "crossing_width_m": 2,
+      "minimum_threat_fraction": 0.67,
+      "minimum_alternate_fraction": 0.67,
+      "max_landing_error_m": 2.0,
+      "spawn_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "lineup": {
+        "trigger": [
+          34.3,
+          25.32,
+          0
+        ],
+        "launch": [
+          34.94,
+          25.36,
+          -0.00189
+        ],
+        "yaw": 0.14987878,
+        "pitch": -0.04,
+        "mode": "full",
+        "trigger_radius": 0.2,
+        "launch_radius": 0.26
+      }
+    }
+  ],
+  "pilot": {
+    "match_id": "d257c3ba-c7ca-4bb8-aa56-81521a879bf2",
+    "seat": 9,
+    "own_trace_sha256": "3f2c0282c8f97f919824a80fdd11db2695e03df281b86d9984fc7cfa8fa06b0a",
+    "played_bundle_sha256": "2d2e9ae5837b5cfebb35e28a34190c1fa834d926b5a55a3264480dd436b85966",
+    "public_sha256": {
+      "events": "8d6aee10f2c10c09e147a94a53dc461b1461f3aec22fe782e4ae78da5093054c",
+      "frames": "f4cf11b9f819ec42f8f2cac8d92e1a7a022231c4d9dce3123d6f9930a3b760a1",
+      "static": "d8ce573ea7cdc915d6cb297843c0f60984e671c8d17358301009ff93d387e9a9"
+    },
+    "rounds": [
+      {
+        "round": 7,
+        "carried_bomb": false,
+        "own_position": [
+          98.873,
+          17.984,
+          -0.002
+        ],
+        "attacker_position": [
+          112.423,
+          67.078,
+          -0.002
+        ],
+        "frame_age_ticks": 1,
+        "first_hit_tick": 17224,
+        "expected_screen": true
+      },
+      {
+        "round": 10,
+        "carried_bomb": false,
+        "own_position": [
+          94.554,
+          12.599,
+          -0.002
+        ],
+        "attacker_position": [
+          110.017,
+          46.385,
+          -0.002
+        ],
+        "frame_age_ticks": 0,
+        "first_hit_tick": 26458,
+        "expected_screen": false
+      },
+      {
+        "round": 11,
+        "carried_bomb": true,
+        "own_position": [
+          99.569,
+          17.964,
+          -0.002
+        ],
+        "attacker_position": [
+          109.897,
+          75.922,
+          -0.002
+        ],
+        "frame_age_ticks": 1,
+        "first_hit_tick": 28696,
+        "expected_screen": true
+      }
+    ]
+  }
+}

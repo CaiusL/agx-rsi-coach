@@ -1,0 +1,273 @@
+{
+  "schema": 1,
+  "reference_bundle_sha256": "4127d748807c0aa20990f0db83a04520b68bd62b61bca0847086e0f1ae13ff0c",
+  "agent_sha256": "1df7bc83698aa1557268c7581cee2a3ec4d63bf6987759159508871ac2534975",
+  "opening_atlas_sha256": "c79992b6b3d9ec34020501d883e3a5cf2c1eb01140abeebe11b97ffb741a538a",
+  "maps": {
+    "borgo-r3-v54": {
+      "map_sha256": "13b1b731bc98d42b6f3d3c63d223d91c6a8a445ebfc9246f126bff59b6394571",
+      "T_openings": {
+        "A": [
+          {
+            "angle": "Destination CT hold",
+            "source_site": "A",
+            "first_clear_s_range": [
+              22.95,
+              23.6
+            ],
+            "overlay": true
+          }
+        ],
+        "B": [
+          {
+            "angle": "A-side ramp west",
+            "source_site": "A",
+            "first_clear_s_range": [
+              19.6,
+              20.25
+            ],
+            "overlay": true
+          },
+          {
+            "angle": "Destination CT hold",
+            "source_site": "B",
+            "first_clear_s_range": [
+              21.95,
+              25.9
+            ],
+            "overlay": true
+          }
+        ]
+      }
+    },
+    "dust2-cs2-v54": {
+      "map_sha256": "6ccd57e93783487eb18712a22b70eaf0770f7de618db90bdaab8e68208eafc3c",
+      "T_openings": {
+        "A": [
+          {
+            "angle": "Destination CT hold",
+            "source_site": "A",
+            "first_clear_s_range": [
+              19.0,
+              19.1
+            ],
+            "overlay": true
+          }
+        ],
+        "B": [
+          {
+            "angle": "Destination CT hold",
+            "source_site": "B",
+            "first_clear_s_range": [
+              21.55,
+              22.0
+            ],
+            "overlay": false
+          }
+        ]
+      }
+    },
+    "mirage-cs2-v54": {
+      "map_sha256": "cd356bd50897dc0625c311a4a2728f4a995d2611e11e87ffb950f729f24c00eb",
+      "T_openings": {
+        "A": [
+          {
+            "angle": "Destination CT hold",
+            "source_site": "A",
+            "first_clear_s_range": [
+              12.0,
+              19.5
+            ],
+            "overlay": false
+          }
+        ],
+        "B": [
+          {
+            "angle": "Configured A hold",
+            "source_site": "A",
+            "first_clear_s_range": [
+              16.9,
+              18.05
+            ],
+            "overlay": true
+          },
+          {
+            "angle": "Destination CT hold",
+            "source_site": "B",
+            "first_clear_s_range": [
+              19.75,
+              20.7
+            ],
+            "overlay": true
+          }
+        ]
+      }
+    },
+    "molo-r3-v54": {
+      "map_sha256": "7d51ac370964601a281dcb4f130b83df0cffdd417dacc37129410f28e1a1343e",
+      "T_openings": {
+        "A": [
+          {
+            "angle": "B site center",
+            "source_site": "B",
+            "first_clear_s_range": [
+              23.55,
+              23.6
+            ],
+            "overlay": true
+          },
+          {
+            "angle": "Destination CT hold",
+            "source_site": "A",
+            "first_clear_s_range": [
+              16.1,
+              16.15
+            ],
+            "overlay": true
+          }
+        ],
+        "B": [
+          {
+            "angle": "A-side East Service flank",
+            "source_site": "A",
+            "first_clear_s_range": [
+              18.25,
+              18.35
+            ],
+            "overlay": true
+          },
+          {
+            "angle": "Destination CT hold",
+            "source_site": "B",
+            "first_clear_s_range": [
+              15.55,
+              16.45
+            ],
+            "overlay": true
+          }
+        ]
+      }
+    },
+    "nevaio-r3-v54": {
+      "map_sha256": "3baf67d178b516b30fc11a6415d068d028451be5c1780eaca728546ec5f1b9af",
+      "T_openings": {
+        "A": [
+          {
+            "angle": "Destination CT hold",
+            "source_site": "A",
+            "first_clear_s_range": [
+              24.1,
+              24.1
+            ],
+            "overlay": true
+          }
+        ],
+        "B": [
+          {
+            "angle": "Destination CT hold",
+            "source_site": "B",
+            "first_clear_s_range": [
+              14.25,
+              14.9
+            ],
+            "overlay": true
+          }
+        ]
+      }
+    }
+  },
+  "recorded_contact": {
+    "match_id": "4b5f246e-899e-4dff-b623-87316f5e1c78",
+    "round": 1,
+    "seat": 2,
+    "map_id": "molo-r3-v54",
+    "trace_sha256": "37f59218d4a332107100db47625f5d92ecde1ee812e98d7afb0b5ff9a6c3879e",
+    "physics_hz": 60,
+    "decision_ticks": 3,
+    "baseline_first_fire_request_tick": 3234,
+    "max_latency_s": 0.4,
+    "initial_me": {
+      "x": 109.60099436539684,
+      "y": 85.16368881675226,
+      "z": 0.600110023841858,
+      "yaw": 1.051257781527703,
+      "pitch": 0.003337478326871514,
+      "vx": 0.0,
+      "vy": 0.0,
+      "crouch": false,
+      "grounded": true,
+      "blind_ticks": 0,
+      "active_slot": 1,
+      "ammo": 12,
+      "switch_until": 0,
+      "reload": 0.0,
+      "zoom_level": 0,
+      "weapons": [
+        null,
+        {
+          "id": "usp",
+          "ammo": 12,
+          "reserve": 24,
+          "shot_ready": 0,
+          "reload_until": null,
+          "item_id": "item:4",
+          "inaccuracy": 0.0
+        }
+      ]
+    },
+    "target_fields": [
+      "seat",
+      "x",
+      "y",
+      "z",
+      "crouch",
+      "parts"
+    ],
+    "frames": [
+      [3105,9,99.74364053541373,17.998884707742803,-0.0018900000949948665,false,["abdomen","chest","head"]],
+      [3108,9,99.97224053406215,17.99890956605722,-0.0018900000949948548,false,["abdomen","chest","head"]],
+      [3111,9,100.20084053271057,17.998934424371665,-0.0018900000949949541,false,["abdomen","chest","head"]],
+      [3114,9,100.42944053135899,17.998959282686112,-0.0018900000949949424,false,["abdomen","chest","head"]],
+      [3117,9,100.65804053000741,17.998984141000538,-0.0018900000949949307,false,["abdomen","chest","head"]],
+      [3120,9,100.88664052865583,17.999008999314952,-0.001890000094994919,false,["abdomen","chest","head"]],
+      [3123,9,101.11524052730425,17.999033857629378,-0.0018900000949949073,false,["abdomen","chest","head"]],
+      [3126,9,101.34384052595267,17.999058715943825,-0.0018900000949948956,false,["abdomen","chest","head"]],
+      [3129,9,101.57244052460109,17.99908357425827,-0.0018900000949948839,false,["abdomen","chest","head"]],
+      [3132,9,101.80104052324951,17.999108432572687,-0.0018900000949948722,false,["abdomen","chest","head"]],
+      [3135,9,102.02964052189793,17.9991332908871,-0.0018900000949948605,false,["abdomen","chest","head"]],
+      [3138,9,102.25824052054635,17.99915814920155,-0.0018900000949948488,false,["abdomen","chest","head"]],
+      [3141,9,102.48684051919477,17.999183007515995,-0.001890000094994948,false,["abdomen","chest","head"]],
+      [3144,9,102.71544051784319,17.99920786583041,-0.0018900000949949364,false,["abdomen","chest","head"]],
+      [3147,9,102.94404051649161,17.999232724144825,-0.0018900000949949247,false,["abdomen","chest","head"]],
+      [3150,9,103.17264051514003,17.999257582459272,-0.001890000094994913,false,["abdomen","chest","head"]],
+      [3153,9,103.40124051378845,17.99928244077372,-0.0018900000949949012,false,["abdomen","chest","head"]],
+      [3156,9,103.62984051243687,17.999307299088134,-0.0018900000949948895,false,["abdomen","chest","head"]],
+      [3159,9,103.85844051108529,17.99933215740255,-0.0018900000949948778,false,["abdomen","chest","head"]],
+      [3162,9,104.08704050973371,17.999357015716985,-0.0018900000949948661,false,["abdomen","chest","head"]],
+      [3165,9,104.31564050838213,17.99938187403143,-0.0018900000949948544,false,["abdomen","chest","head"]],
+      [3168,9,104.54424050703055,17.999406732345868,-0.0018900000949949537,false,["abdomen","chest","head"]],
+      [3171,9,104.77284050567897,17.999431590660283,-0.001890000094994942,false,["abdomen","chest","head"]],
+      [3174,9,105.00144050432739,17.99945644897471,-0.0018900000949949303,false,["abdomen","chest","head"]],
+      [3177,9,105.23004050297581,17.999481307289155,-0.0018900000949949186,false,["abdomen","chest","head"]],
+      [3180,9,105.45864050162423,17.99950616560359,-0.0018900000949949069,false,["abdomen","chest","head"]],
+      [3183,9,105.68724050027265,17.999531023918006,-0.0018900000949948952,false,["abdomen","chest","head"]],
+      [3186,9,105.91584049892107,17.99955588223242,-0.0018900000949948835,false,["abdomen","chest","head"]],
+      [3189,9,106.14444049756949,17.999580740546868,-0.0018900000949948717,false,["abdomen","chest","head"]],
+      [3192,9,106.37304049621791,17.999605598861315,-0.00189000009499486,false,["abdomen","chest","head"]],
+      [3195,9,106.60164049486633,17.99963045717574,-0.0018900000949948483,false,["abdomen","chest","head"]],
+      [3198,9,106.83024049351475,17.999655315490156,-0.0018900000949949476,false,["abdomen","chest","head"]],
+      [3201,9,107.05884049216317,17.99968017380459,-0.001890000094994936,false,["abdomen","chest","head"]],
+      [3204,9,107.28744049081159,17.99970503211904,-0.0018900000949949242,false,["abdomen","chest","head"]],
+      [3207,9,107.51604048946001,17.999729890433464,-0.0018900000949949125,false,["abdomen","chest","head"]],
+      [3210,9,107.74464048810843,17.99975474874788,-0.0018900000949949008,false,["abdomen","chest","head"]],
+      [3213,9,107.97324048675685,17.999779607062305,-0.001890000094994889,false,["abdomen","chest","head"]],
+      [3216,9,108.20184048540527,17.99980446537675,-0.0018900000949948774,false,["abdomen","chest","head"]],
+      [3219,9,108.43044048405369,17.9998293236912,-0.0018900000949948657,false,["abdomen","chest","head"]],
+      [3222,9,108.65904048270211,17.999854182005613,-0.001890000094994854,false,["abdomen","chest","head"]],
+      [3225,9,108.88764048135053,17.999879040320028,-0.0018900000949949533,false,["abdomen","chest","head"]],
+      [3228,9,109.11624047999895,17.999903898634475,-0.0018900000949949416,false,["abdomen","chest","head"]],
+      [3231,9,109.30479252274307,18.05254130124603,-0.0018900000949949299,false,["abdomen","chest","head"]],
+      [3234,9,109.44300835955613,18.16915868863917,-0.0018900000949949182,false,["abdomen","chest","head"]]
+    ]
+  }
+}

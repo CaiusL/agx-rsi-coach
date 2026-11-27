@@ -9,6 +9,7 @@ import numpy as np
 
 from coach.config import ROOT
 from coach.fps_geometry import aim_errors
+from coach.strategies import effective_racing_book
 
 STORE=ROOT/'state/ml'
 SCHEMA=2
@@ -19,7 +20,7 @@ RACING_BOUNDS={
     'radiator_opening':(.55,.85),'ers_harvest_level':(4,6),'pressure_front_psi':(27,30),'pressure_rear_psi':(26,30),
     'qual_margin':(.97,1),'race_margin':(.97,1),'preview':(.12,.4),'latency':(.02,.1),
     'ld_min':(6,10),'ld_time':(.25,.45),'yaw_gain':(.5,1.2),'kv':(1,2.2),'brake_gain':(.95,1.15)}
-RACING_FEATURES=tuple(RACING_BOUNDS)+('stop_lap','stop_hard','stop_medium','stop_soft','start_soft','start_medium','start_hard')
+RACING_FEATURES=tuple(RACING_BOUNDS)+('stop_lap','stop_hard','stop_medium','stop_soft','start_soft','start_medium','start_hard','stop_request_ahead')
 
 
 def save_json(path,data):
@@ -120,7 +121,8 @@ def extract_fps(raw,summary):
     save_json(meta_path,meta);return meta
 
 
-def racing_features(book):
+def racing_features(book, track=None):
+    book = effective_racing_book(book, track)
     values=[]
     for key,(low,high) in RACING_BOUNDS.items():
         value=book.get(key,40 if key=='ballast_kg' else None)
@@ -131,19 +133,27 @@ def racing_features(book):
     values.append(lap/4)
     values.extend(float(stop.get('compound')==c) for c in ('hard','medium','soft'))
     values.extend(float(book.get('start_compound')==c) for c in ('soft','medium','hard'))
+    ahead = stop.get('request_ahead_m', 160)
+    if type(ahead) not in (int, float) or not math.isfinite(ahead):
+        raise ValueError('Invalid stop request distance')
+    values.append((ahead - 120) / 80)
     return np.asarray(values,dtype=float)
 
 
 def racing_records(folder):
+    from coach import racing_rules
     found={}
     for path in folder.glob('*.json'):
         try:
-            data=json.loads(path.read_text());result=data.get('result') or {};facts=(result.get('recording') or {}).get('facts') or {}
+            data=json.loads(path.read_text());result=data.get('result') or {};facts=racing_rules.facts_for(result)
             if result.get('status')!='succeeded' or type(facts.get('finished')) is not bool:continue
-            mid=str(uuid.UUID(result.get('match_id') or path.stem));book=data.get('played_strategy') or {};vector=racing_features(book)
             if not facts.get('track_id'):continue
+            mid=str(uuid.UUID(result.get('match_id') or path.stem));book=data.get('played_strategy') or {}
+            vector=racing_features(book, facts['track_id'])
             found[mid]={'match_id':mid,'created_at':result.get('created_at',''),'track':facts['track_id'],
-                'features':vector.tolist(),'finished':int(facts['finished']),'finish_laps':facts.get('finish_laps'),
+                'features':vector.tolist(),'finished':int(facts['classified'] if type(facts.get('classified')) is bool else facts['finished']),
+                'label_basis':'final_classification' if type(facts.get('classified')) is bool else 'historical_finish_event_proxy',
+                'finish_laps':facts.get('completed_laps'),
                 'reported_retirements':facts.get('retirements') or [],'source':'own_played_strategy_and_recorded_result',
                 'weather_note':'Realized weather is retained as diagnostics, not an available next-round input.',
                 'observed_wet_race':facts.get('wet_race')}

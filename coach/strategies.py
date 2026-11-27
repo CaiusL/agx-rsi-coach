@@ -84,8 +84,31 @@ def clamp(game: str, raw: dict, base: dict) -> dict:
     merged["name"] = _text(raw.get("name", merged["name"]), 48)
     merged["thesis"] = _text(raw.get("thesis", merged["thesis"]), 600)
     if game == "racing":
-        return _clamp_racing(merged, raw)
-    return _clamp_fps(merged, raw)
+        merged=_clamp_racing(merged, raw)
+    else:merged=_clamp_fps(merged, raw)
+    profiles=raw.get('map_profiles',merged.get('map_profiles'))
+    if isinstance(profiles,dict):
+        from coach.map_catalog import family
+        allowed=(_RACING_GROUPS['pace']+('stops',)) if game=='racing' else _FPS_FIELDS
+        safe={}
+        for name,profile in list(profiles.items())[:12]:
+            if not isinstance(name,str) or not family(name,game) or not isinstance(profile,dict):continue
+            if game=='racing' and name not in ('parkland','highland','crossover'):continue
+            values={k:v for k,v in profile.items() if k in allowed}
+            clamped=(_clamp_racing if game=='racing' else _clamp_fps)(json.loads(json.dumps(merged)),values)
+            safe[name]={k:clamped[k] for k in values}
+        merged['map_profiles']=safe
+    return merged
+
+
+def effective_racing_book(book: dict, track: str | None) -> dict:
+    """The sealed car uses global values; the driver overlays controls and stops."""
+    resolved = {key: value for key, value in book.items() if key != 'map_profiles'}
+    overrides = (book.get('map_profiles') or {}).get(track) or {}
+    for key in (*_RACING_GROUPS['pace'], 'stops'):
+        if key in overrides:
+            resolved[key] = overrides[key]
+    return resolved
 
 
 def _num(raw, key, default, low, high, places=3):
@@ -172,6 +195,10 @@ def design_document(base: dict, strategy: dict) -> dict:
     design["power_unit"]["fuel_load_kg"] = strategy["fuel_load_kg"]
     if "ballast_kg" in strategy:
         design["mass"]["ballast_kg"] = strategy["ballast_kg"]
+    if "gear_ratios" in strategy:
+        design["gearbox"]["ratios"] = list(strategy["gear_ratios"])
+    if "brake_bias_front_pct" in strategy:
+        design["brakes"]["bias_front_pct"] = strategy["brake_bias_front_pct"]
     design["power_unit"]["ers_harvest_level"] = strategy["ers_harvest_level"]
     design["cooling"]["radiator_opening"] = strategy["radiator_opening"]
     design["tyres"]["start_compound"] = strategy["start_compound"]
@@ -181,6 +208,7 @@ def design_document(base: dict, strategy: dict) -> dict:
 
 
 _RACING_GROUPS = {
+    "maps": ("map_profiles",),
     "stop": ("start_compound", "stops"),
     "pace": (
         "qual_margin", "race_margin", "preview", "latency", "ld_min", "ld_time",
@@ -193,6 +221,7 @@ _RACING_GROUPS = {
 }
 
 _FPS_GROUPS = {
+    "maps": ("map_profiles",),
     "site": ("default_site", "expect_site"),
     "setup": ("ct_setup",),
     "buy": ("buy_style",),
@@ -201,6 +230,7 @@ _FPS_GROUPS = {
 }
 
 _GROUP_WORDS = {
+    "maps": ("map", "track", "profile"),
     "stop": ("pit", "undercut", "overcut", "compound", "soft", "medium", "hard", "lap"),
     "pace": ("margin", "preview", "latency", "pace", "brake"),
     "car": ("wing", "fuel", "ballast", "pressure", "radiator", "ers"),

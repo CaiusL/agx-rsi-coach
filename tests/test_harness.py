@@ -3,7 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from coach import loop
+from coach import fps_plan_workflow, loop, validation_policy
 from coach.config import load
 from tests.support import fps_state
 from coach.strategies import seed
@@ -41,10 +41,17 @@ class HarnessRegressionTests(unittest.TestCase):
         state=fps_state()
         state['refine']={'deadline':None,'iters':0,'focus':state['A']['last']}
         state['code_best']['context']='old-fixture-or-match'
-        with patch.object(loop,'evidence',return_value='facts'),patch.object(loop,'gate_best',return_value=(False,'FAIL expanded fixture')),patch.object(loop,'improve_code') as improve,patch.object(loop,'stage_plan_b') as upload,patch.object(loop,'save_state'):
+        with (patch.object(fps_plan_workflow, 'propose', return_value=(
+                None, 'FAIL fps_plan_tactics: no emitted decision', {}, 'rejected')) as propose,
+              patch.object(loop, 'improve_code') as repair,
+              patch.object(loop, 'stage_plan_b') as upload,
+              patch.object(loop, 'save_state')):
             loop.refine_step(load(),'fps',state,None)
-            improve.assert_called_once()
+            propose.assert_called_once()
+            repair.assert_not_called()
             upload.assert_not_called()
+        self.assertEqual(state['refine']['iters'], 1)
+        self.assertFalse(state['plan_ready'])
 
     def test_failed_refinement_does_not_upload(self):
         state=fps_state()
@@ -55,8 +62,9 @@ class HarnessRegressionTests(unittest.TestCase):
 
     def test_gate_rejects_previously_passing_stagger_bug(self):
         state=fps_state()
-        code=Path('tests/fixtures/fps_departure_bug.py').read_text()
-        ok,report=check('fps',code,state['A']['strategy'])
+        code=Path('fps/tests/fixtures/fps_departure_bug.py').read_text()
+        with patch.object(validation_policy, 'mode', return_value='strict'):
+            ok,report=check('fps',code,state['A']['strategy'])
         self.assertFalse(ok)
         self.assertIn('PASS departure_seat_0',report)
         self.assertIn('FAIL carrier_seat_4',report)
@@ -76,13 +84,17 @@ class RepairWorkflowTests(unittest.TestCase):
         with self.assertRaises(loop.OmlxError):
             loop.apply_code_edits("x = 1\n", {"edits": [{"old": "x = 1", "new": "if ("}]})
 
-    def test_failed_manual_repair_preserves_candidate_and_never_uploads(self):
+    def test_failed_manual_plan_preserves_candidate_and_never_uploads(self):
         state=fps_state()
         state['code_best']={'code':'retained partial repair','stalls':1}
         previous=copy.deepcopy(state['B'])
-        def failed(*args, **kwargs): args[2]['plan_ready']=False
-        with patch.object(loop,'write_plan',side_effect=failed),patch.object(loop,'stage_plan_b') as upload,patch.object(loop,'save_state'),patch.object(loop,'log'):
+        with (patch.object(fps_plan_workflow, 'propose', return_value=(
+                None, 'FAIL fps_plan_scope: rejected protected edit', {}, 'rejected')),
+              patch.object(loop, 'improve_code') as repair,
+              patch.object(loop, 'stage_plan_b') as upload,
+              patch.object(loop, 'save_state')):
             self.assertFalse(loop.manual_improve(load(),'fps',state,None,upload=True))
+        repair.assert_not_called()
         upload.assert_not_called()
         self.assertEqual(state['B'],previous)
         self.assertEqual(state['code_best']['code'],'retained partial repair')
@@ -105,11 +117,27 @@ class RepairWorkflowTests(unittest.TestCase):
                             'book':state['A']['strategy'],'report':report,'score':0.5,'ok':False,'stalls':0}
         state['repair_diagnosis']={'context':context,'signature':loop.repair_signature(context,report),'text':'cached diagnosis'}
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(loop,'ROOT',Path(tmp)),patch.object(loop,'STATE',Path(tmp)),patch.object(loop,'save_state'),patch.object(loop,'log'),patch.object(loop,'diagnose') as diagnose,patch.object(loop,'chat_json',return_value={'edits':[{'old':'return 1','new':'return 2'}]}) as function_call,patch.object(loop,'check',return_value=(False,report)):
+            with (patch.object(loop,'ROOT',Path(tmp)), patch.object(loop,'STATE',Path(tmp)),
+                  patch.object(loop,'candidate_context',return_value=context),
+                  patch.object(loop,'save_state'),patch.object(loop,'log'),patch.object(loop,'diagnose') as diagnose,
+                  patch.object(loop,'chat_json',return_value={'edits':[{'old':'return 1','new':'return 2'}]}) as function_call,
+                  patch.object(loop,'check',return_value=(False,report))):
                 loop.improve_code(load(),'fps',state,'facts','FAIL navigation: stuck\nFAIL aiming: missed',force=True,max_attempts=1)
                 diagnose.assert_not_called()
                 self.assertEqual(function_call.call_args.kwargs['max_tokens'],4000)
-                self.assertIn('return 2',state['code_best']['code'])
+                self.assertIn('return 1',state['code_best']['code'])
                 self.assertIn('UNCHANGED = 7',state['code_best']['code'])
+                self.assertIn('return 2',(Path(tmp)/state['code_log'][-1]['source']).read_text())
+
+    def test_equal_score_unvalidated_partial_does_not_replace_played_repair_baseline(self):
+        import tempfile
+        state=fps_state();state['A']['code']='def act(obs):\n    return {"move_forward":1}\n'
+        report='PASS runtime: valid\nFAIL navigation_masked_connectivity: disconnected'
+        state['code_best']={'context':'current','code':'UNVALIDATED_NEUTRAL = True','ok':False,'report':report}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(loop,'STATE',Path(tmp)),patch.object(loop,'candidate_context',return_value='current'),patch.object(loop,'save_state'),patch.object(loop,'log'),patch.object(loop,'diagnose',side_effect=loop.OmlxError('stop before generation')) as diagnose:
+                loop.improve_code(load(),'fps',state,'facts',report,force=True,max_attempts=1)
+        self.assertNotIn('UNVALIDATED_NEUTRAL',str(diagnose.call_args.args[2]))
+        self.assertIn('move_forward',str(diagnose.call_args.args[2]))
 
 if __name__=='__main__': unittest.main()
