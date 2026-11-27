@@ -18,6 +18,7 @@ sim/out/
 /racing/sim/*_measured.json
 # Local operator notes and private run history are not project documentation.
 HANDOFF.md
+handoffs/
 BRIEF.md
 ARCHITECTURE.md
 *.log

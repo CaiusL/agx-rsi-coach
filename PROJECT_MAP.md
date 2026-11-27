@@ -30,7 +30,7 @@ Run `python -m coach` from this directory. Game modules on disk under `fps/coach
 | [`fps/agx-fps-kit/`](fps/agx-fps-kit/) | Public starter agent, map data, calibration, simulator, and packaging tools. See its [README](fps/agx-fps-kit/README.md). |
 | [`fps/sim/`](fps/sim/) | FPS simulation settings in [`params.json`](fps/sim/params.json). |
 | [`fps/tests/`](fps/tests/) | FPS regression tests and [replay fixtures](fps/tests/fixtures/). |
-| [`fps/docs/`](fps/docs/) | FPS contract notes, movement reviews, and [handoffs](fps/docs/handoffs/). |
+| [`fps/docs/`](fps/docs/) | FPS contract notes and movement reviews. |
 
 ## Racing
 
@@ -189,10 +189,6 @@ This index lists tracked files and non-ignored working-tree files present when t
 **`fps/docs/`**
 
 - [`AGX_FPS_IMPORTANT_NOTES.md`](fps/docs/AGX_FPS_IMPORTANT_NOTES.md) · [`FPS_MOVEMENT_REVIEW_2026-11-17.md`](fps/docs/FPS_MOVEMENT_REVIEW_2026-11-17.md)
-
-**`fps/docs/handoffs/`**
-
-- [`2026-11-18-fps-plan-only.md`](fps/docs/handoffs/2026-11-18-fps-plan-only.md)
 
 **`fps/runtime/`**
 

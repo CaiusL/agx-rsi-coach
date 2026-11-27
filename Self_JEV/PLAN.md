@@ -6,8 +6,6 @@ Confirmed choices carried forward: Self_JEV is our model; a pretrained text enco
 
 ## Verified local facts
 
-These replace the older counts in `HANDOFF.md` wherever they differ.
-
 - Machine packages used here: PyTorch 2.13.0 with MPS available, Transformers 5.15.0, NumPy 2.5.2, MLX 0.32.2. Hardware assumption carried from the handoff: Apple M5 Pro, 64 GB RAM.
 - Retention mode in `state/retention.json` is `latest_per_game`. `coach/match_retention.py` keeps one verified raw match per game, writes a Markdown summary, and deletes older raw files only after that summary is on disk. For FPS, if hybrid ML is enabled, deletion also waits until the damage-risk shard in `state/ml` is durable. That shard is a different dataset and does not satisfy this plan.
 - The only complete FPS raw export still on disk is `state/training/fps/2df4b71e-08bb-41a0-b899-ff4de556fb74-seat6.jsonl`. Its verified summary records schema 5, 33,773 decision rows, 523 rows with a visible enemy, and 13,618 live rows where this seat is alive. The file is about 98 MB. The handoff’s 25,686 / 542 figures are not this file.
