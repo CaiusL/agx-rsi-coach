@@ -152,8 +152,11 @@ def test_repacking_retries_distinct_requests_and_reports_irreducible_context():
     with patch.object(racing_experiment, 'chat_json', side_effect=[failure, {'decision': 'no_change'}]) as provider:
         racing_experiment._ask(cfg, 'racing · test', 'Rules', {'champion': 'exact'}, optional, {}, 3000)
     first, second = (packet(call) for call in provider.call_args_list)
-    assert len(first['history']) > len(second['history'])
+    # History is optional: a smaller budget may remove the section entirely.
+    assert len(first['history']) > len(second.get('history', {}))
     assert first['champion'] == second['champion'] == 'exact'
+    assert all(racing_prompt.prompt_usage(cfg, call.args[2], 3000)['wire_bytes'] <= 1600
+               for call in provider.call_args_list)
     with patch.object(racing_experiment, 'chat_json', side_effect=failure) as provider:
         with pytest.raises(omlx.OmlxPromptBudgetError, match='distinct usable prompt'):
             racing_experiment._ask(cfg, 'racing · test', 'Rules', {'champion': 'exact'}, [], {}, 3000)
