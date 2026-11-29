@@ -57,8 +57,27 @@ class AnalysisMatchFocusTests(unittest.TestCase):
              patch.object(loop.fps_evaluation,'corpus',return_value=[]):
             loop.session_step(cfg,'fps',state,object())
             loop.session_step(cfg,'fps',state,object())
+        self.assertEqual(session['status'],'waiting_no_change')
+        watch.assert_called_once();improve.assert_not_called()
+        self.assertTrue(session['enabled'])
+        self.assertEqual(sessions.stage(session,datetime.fromisoformat(session['upload_at'])),'upload')
+
+    def test_need_evidence_deferral_polls_once_and_reports_waiting_evidence(self):
+        cfg=load()
+        session=sessions.new({'start_at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})
+        state={'phase':'play_B','A':{},'B':{'code':'def act(o): return {}','strategy':{},
+               'live_hash':'live','last':{}},'session':session,
+               'fps_planning':{'decision':'need_evidence','reason':'Need a new recorded example.'}}
+        state['fps_planning']['context']=fps_plan_workflow.planning_context(cfg,state)
+        with patch.object(loop,'watch_manual_game') as watch,patch.object(loop,'save_state'),\
+             patch.object(loop,'manual_improve') as improve,patch.object(hybrid_ml,'enabled',return_value=False),\
+             patch.object(loop.fps_evaluation,'corpus',return_value=[]):
+            loop.session_step(cfg,'fps',state,object())
+            loop.session_step(cfg,'fps',state,object())
         self.assertEqual(session['status'],'waiting_evidence')
         watch.assert_called_once();improve.assert_not_called()
+        self.assertTrue(session['enabled'])
+        self.assertEqual(sessions.stage(session,datetime.fromisoformat(session['upload_at'])),'upload')
 
     def test_analysis_observes_completed_match_before_future_publication_without_rewinding(self):
         match={'id':'latest','created_at':'2026-11-16T02:10:00Z','status':'succeeded',

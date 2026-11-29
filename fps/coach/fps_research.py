@@ -84,8 +84,12 @@ def _value(profile, fields):
     return values[0] if len(values) == 1 else values
 
 
-def generation_order(reference, map_id, *, levers=None, hypotheses=None):
-    """Deterministic legal order, optionally prioritizing diagnosed levers."""
+def generation_order(reference, map_id, *, levers=None, hypotheses=None, pairs=None):
+    """Deterministic legal order, optionally prioritizing diagnosed levers.
+
+    ``pairs`` narrows or widens the allowlisted site/departure combinations a
+    hypothesis may own; the default keeps the enumeration-only behavior.
+    """
     choices = fps_plan.plan_choices(fps_plan.TACTICAL_SCHEMA)
     profile = fps_plan.map_fields(reference.book, map_id)
     order = [lever for lever in choices if levers is None or lever in levers]
@@ -99,27 +103,30 @@ def generation_order(reference, map_id, *, levers=None, hypotheses=None):
             singles.append({"map_id": map_id, "lever": lever, "fields": (lever,),
                             "value": value, "proposal": {"map_id": map_id, lever: value},
                             "hypothesis": next((row for row in (hypotheses or []) if row.get("lever") == lever), None)})
-    pairs = []
-    if levers is None:
-        for site, delay in (("default_site", "t_departure_delay_ticks"),
-                            ("expect_site", "ct_departure_delay_ticks")):
-            if site not in choices or delay not in choices or site not in order:
+    if pairs is None:
+        planned = (("default_site", "t_departure_delay_ticks"),
+                   ("expect_site", "ct_departure_delay_ticks")) if levers is None else ()
+    else:
+        planned = tuple(tuple(pair) for pair in pairs)
+    combined = []
+    for site, delay in planned:
+        if site not in choices or delay not in choices or site not in order:
+            continue
+        for site_value in choices[site]:
+            if site_value == profile[site]:
                 continue
-            for site_value in choices[site]:
-                if site_value == profile[site]:
+            for delay_value in choices[delay]:
+                if delay_value == profile[delay]:
                     continue
-                for delay_value in choices[delay]:
-                    if delay_value == profile[delay]:
-                        continue
-                    pairs.append({"map_id": map_id, "lever": site, "fields": (site, delay),
-                                  "value": [site_value, delay_value],
-                                  "proposal": {"map_id": map_id, site: site_value, delay: delay_value},
-                                  "hypothesis": next((row for row in (hypotheses or [])
-                                                      if row.get("lever") == site), None)})
-    return singles + pairs
+                combined.append({"map_id": map_id, "lever": site, "fields": (site, delay),
+                                 "value": [site_value, delay_value],
+                                 "proposal": {"map_id": map_id, site: site_value, delay: delay_value},
+                                 "hypothesis": next((row for row in (hypotheses or [])
+                                                     if row.get("lever") == site), None)})
+    return singles + combined
 
 
-def generate(reference, map_id, *, levers=None, hypotheses=None, budget=DEFAULT_BUDGET):
+def generate(reference, map_id, *, levers=None, hypotheses=None, budget=DEFAULT_BUDGET, pairs=None):
     """Enumerate legal candidates deterministically, normalize, dedupe and budget.
 
     ``budget=None`` means full enumeration. Contextual filtering happens by
@@ -129,7 +136,7 @@ def generate(reference, map_id, *, levers=None, hypotheses=None, budget=DEFAULT_
         raise ValueError("Measured FPS research requires the approved map schema")
     if map_id not in reference.book["map_profiles"]:
         raise ValueError("Measured FPS research requires an approved public map_id")
-    rows = generation_order(reference, map_id, levers=levers, hypotheses=hypotheses)
+    rows = generation_order(reference, map_id, levers=levers, hypotheses=hypotheses, pairs=pairs)
     seen, candidates, skipped = set(), [], []
     for row in rows:
         if budget is not None and len(candidates) >= int(budget):

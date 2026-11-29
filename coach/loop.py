@@ -813,11 +813,15 @@ def session_step(cfg, game, state, client):
             session['status'] = 'improving'
         plan=state.get('fps_planning') or {}
         if plan.get('decision') in fps_plan_workflow.DEFERRED and plan.get('context')==fps_plan_workflow.planning_context(cfg,state):
-            hosted = plan.get('hosted_context') or {}
+            hosted = dict(plan.get('hosted_context') or {})
             if hosted.get('status') == fps_plan_workflow.RUNTIME_HOLD:
                 session['status'] = fps_plan_workflow.RUNTIME_HOLD
                 save_state(game, state)
                 return plan['report']
+            if not hosted.get('reason') and plan.get('reason'):
+                hosted['reason'] = plan['reason']
+            if not hosted.get('next_recheck') and plan.get('next_recheck'):
+                hosted['next_recheck'] = plan['next_recheck']
             wait = hosted.get('research_status') or fps_plan_workflow.fps_plan_lifecycle.wait_state(
                 plan.get('decision'), hosted)
             session['status'] = wait['state']

@@ -3,12 +3,9 @@ import functools
 import unittest
 from unittest.mock import Mock, patch
 
-import pytest
-
-from coach import fps_engine_maps, fps_harness_study, fps_plan, fps_plan_workflow, fps_research
+from coach import fps_plan, fps_plan_workflow, fps_research
 from coach.omlx import OmlxError, OmlxTransportError
-
-pytestmark = pytest.mark.fps_archive
+from fps.tests import schema4_fixture
 
 MAP = 'dust2-cs2-v54'
 BOOK = {'map_profiles': {MAP: {'default_site': 'A'}}}
@@ -26,11 +23,11 @@ def study_reference(**overrides):
 
 @functools.lru_cache(maxsize=1)
 def released_reference():
-    return fps_harness_study.reference()
+    return schema4_fixture.reference()
 
 
 def map_record(map_id=MAP):
-    return next(record for record in fps_engine_maps.maps() if record['map']['id'] == map_id)
+    return schema4_fixture.map_record(map_id)
 
 
 def outcome(gain=True):

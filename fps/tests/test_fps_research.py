@@ -2,21 +2,18 @@ import copy
 import unittest
 from unittest.mock import patch
 
-import pytest
-
-from coach import fps_engine_maps, fps_harness_study, fps_plan, fps_plan_evidence, fps_research
-
-pytestmark = pytest.mark.fps_archive
+from coach import fps_plan, fps_plan_evidence, fps_research
+from fps.tests import schema4_fixture
 
 MAP = "dust2-cs2-v54"
 
 
 def reference():
-    return fps_harness_study.reference()
+    return schema4_fixture.reference()
 
 
 def map_record(map_id=MAP):
-    return next(record for record in fps_engine_maps.maps() if record["map"]["id"] == map_id)
+    return schema4_fixture.map_record(map_id)
 
 
 def result(gain=True, ok=True, **summary_overrides):
@@ -107,7 +104,7 @@ class MeasurementProvenanceTests(unittest.TestCase):
         with patch.object(fps_plan_evidence, "evaluate",
                           return_value={**result(), "summary": {**result()["summary"], "added_completions": []}}):
             with self.assertRaisesRegex(fps_research.MeasurementError, "stale"):
-                fps_research.reassess(item, study)
+                fps_research.reassess(item, study, map_record=map_record())
 
 
 class SelectionTests(unittest.TestCase):

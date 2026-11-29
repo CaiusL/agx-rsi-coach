@@ -136,11 +136,60 @@ class PlanningTests(unittest.TestCase):
              patch.object(loop,'manual_improve') as improve,patch.object(loop,'watch_manual_game'),\
              patch.object(hybrid_ml,'enabled',return_value=False):
             message=loop.session_step(cfg,'fps',state,None)
-        self.assertIn('waits for a new experiment',message);improve.assert_not_called()
+        self.assertIn('waiting_no_change',message)
+        self.assertIn('Need a new paired hypothesis.',message)
+        improve.assert_not_called()
         self.assertTrue(session['enabled'])
         self.assertEqual(sessions.stage(session,datetime.fromisoformat(session['upload_at'])),'upload')
         changed=copy.deepcopy(state);changed['B']['last']={'match_id':'new-evidence'}
         self.assertNotEqual(fps_plan_workflow.planning_context(cfg,changed),state['fps_planning']['context'])
+
+    def deferred_session(self, plan):
+        from coach import fps_plan_workflow
+
+        cfg=load()
+        session=sessions.new({'start_at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()})
+        state={'phase':'play_B','A':{},'B':{'code':SOURCE,'strategy':{},'live_hash':'live','last':{}},
+               'session':session}
+        plan=copy.deepcopy(plan)
+        plan['context']=fps_plan_workflow.planning_context(cfg,state)
+        state['fps_planning']=plan
+        session['corpus_version']=hashlib.sha256(b'[]').hexdigest()[:16]
+        session['prompt_version']=hashlib.sha256(Path(loop.__file__).with_name('prompts.py').read_bytes()).hexdigest()[:16]
+        with patch.object(loop,'save_state'),patch.object(loop.fps_evaluation,'corpus',return_value=[]),\
+             patch.object(loop,'manual_improve') as improve,patch.object(loop,'watch_manual_game'),\
+             patch.object(hybrid_ml,'enabled',return_value=False):
+            message=loop.session_step(cfg,'fps',state,None)
+        improve.assert_not_called()
+        return message,session
+
+    def test_deferred_status_keeps_structured_authority_and_distinct_explanations(self):
+        message,session=self.deferred_session({
+            'decision':'budget_exhausted','reason':'Fallback budget reason.','next_recheck':'fallback recheck',
+            'hosted_context':{'status':'measured_research','reason':'Authoritative budget reason.',
+                'research_status':{'state':'research_budget_exhausted','decision':'budget_exhausted',
+                    'reason':'Authoritative budget reason.','retry':'new_evidence','operator_required':False,
+                    'another_hypothesis':False,
+                    'next_recheck':'when official evidence or the planning context changes'}}})
+        self.assertIn('research_budget_exhausted',message)
+        self.assertIn('Authoritative budget reason.',message)
+        self.assertIn('next recheck when official evidence or the planning context changes',message)
+        self.assertNotIn('Fallback budget reason.',message)
+        self.assertEqual(session['status'],'research_budget_exhausted')
+
+        dependency,session=self.deferred_session({
+            'decision':'need_evidence','reason':'Need a healthy export.',
+            'hosted_context':{'status':'evidence_hold','trace_status':'unattributed_export'}})
+        self.assertIn('waiting_evidence',dependency)
+        self.assertIn('blocking dependency unattributed_export',dependency)
+        self.assertEqual(session['status'],'waiting_evidence')
+
+        operator,session=self.deferred_session({
+            'decision':'manual_review','reason':'The runtime export faulted.',
+            'hosted_context':{'status':'faulted_export'}})
+        self.assertIn('manual_review_required',operator)
+        self.assertIn('operator action required',operator)
+        self.assertEqual(session['status'],'manual_review_required')
 
     def test_invalid_plan_gets_one_compact_correction_before_source_generation(self):
         state={'phase':'play_B','A':{'code':SOURCE,'strategy':{}},

@@ -22,7 +22,7 @@ def _map_id(state, focus):
     return None
 
 
-def _measured(cfg, state, focus, map_id):
+def _measured(cfg, state, focus, map_id, store=None):
     from coach import fps_plan, fps_plan_workflow, fps_research
 
     reference = fps_plan.active_reference(fps_plan_workflow.shared_agent_id(state))
@@ -32,6 +32,10 @@ def _measured(cfg, state, focus, map_id):
     run = fps_research.run(reference, map_id, budget=MEASURED_BUDGET)
     if run.get('status') != 'selected':
         return None
+    if store is not None:
+        from coach import fps_experiment_memory
+        fps_experiment_memory.record_run(reference, run, memory_path=store / 'fps-local-rsi/experiments.jsonl',
+                                         source='local-rsi', sequence=focus.get('match_id'))
     measured = {'source_hash': reference.identity['bundle_sha256'], 'evidence_id': focus.get('match_id'),
                 'candidates': run['measurements']}
     return fps_plan_workflow.research_measured(cfg, state, focus, measured, map_id, selection='greedy')
@@ -45,7 +49,7 @@ def evaluate(cfg, state, focus, store, folder, check_enabled):
         if key in previous:
             state[key] = previous[key]
     map_id = _map_id(state, focus)
-    result = _measured(cfg, state, focus, map_id) if map_id else None
+    result = _measured(cfg, state, focus, map_id, store) if map_id else None
     candidate, report, hosted, decision = result or fps_plan_workflow.propose(
         cfg, state, None, focus, local_review=True)
     (folder / 'validation.log').write_text(report + '\n')
