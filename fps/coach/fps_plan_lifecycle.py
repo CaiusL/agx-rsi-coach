@@ -11,7 +11,7 @@ two validation retries inside a round and at most six candidate evaluations
 import hashlib
 import json
 
-POLICY_VERSION = 'fps-plan-lifecycle-1'
+POLICY_VERSION = 'fps-plan-lifecycle-2'
 RESEARCH_BUDGET = {'hypotheses': 3, 'llm_attempts': 6, 'evaluations': 6, 'validation_retries': 2}
 MAX_PROPOSAL_ROUNDS = 2
 
@@ -60,31 +60,51 @@ def epoch_attempts(state, hosted, reference_sha):
     return current, stale, epoch
 
 
-def budget_status(rows, *, duplicates=0):
+def budget_status(rows, *, duplicates=0, resources=None):
     used = len({hypothesis_id(row) for row in rows if row.get('lever')})
     allowance = dict(RESEARCH_BUDGET)
+    calls = sum(max(1, (row.get('inference') or {}).get('calls', 1)) for row in rows) + duplicates
+    evaluations = sum(row.get('evaluation_reservation', 1 + len(row['fields']) if len(row.get('fields') or []) > 1 else 1)
+                      for row in rows)
+    if resources is not None:
+        calls = max(calls, resources.get('llm_attempts', 0))
+        evaluations = max(evaluations, resources.get('evaluations', 0))
     return {
         'policy': POLICY_VERSION, 'allowance': allowance,
-        'used': {'hypotheses': used, 'attempts': len(rows), 'duplicates': duplicates},
+        'used': {'hypotheses': used, 'attempts': calls, 'duplicates': duplicates, 'evaluations': evaluations},
         'remaining': {'hypotheses': max(0, allowance['hypotheses'] - used),
-                      'attempts': max(0, allowance['llm_attempts'] - len(rows) - duplicates)},
-        'exhausted': used >= allowance['hypotheses'] or len(rows) + duplicates >= allowance['llm_attempts'],
+                      'attempts': max(0, allowance['llm_attempts'] - calls),
+                      'evaluations': max(0, allowance['evaluations'] - evaluations)},
+        'exhausted': (used >= allowance['hypotheses'] or calls >= allowance['llm_attempts']
+                      or evaluations >= allowance['evaluations']),
     }
+
+
+def retryable_deferral(plan):
+    """A retryable hypothesis outcome is not a terminal cached evidence hold."""
+    plan = plan or {}
+    if plan.get('decision') not in ('duplicate', 'rejected'):
+        return False
+    wait = (plan.get('hosted_context') or {}).get('research_status') or {}
+    budget = wait.get('budget') or {}
+    return bool(wait.get('another_hypothesis') and not budget.get('exhausted'))
 
 
 def alternatives(choices, rows, duplicates=()):
     """Legal fields with supported signals that this epoch has not tried yet."""
-    blocked = {field_key(row.get('fields') or [row['lever']]) for row in rows if row.get('lever')}
-    blocked |= {field_key(item) for item in duplicates}
-    return sorted(field for field in choices if (field,) not in blocked)
+    blocked = {field for row in rows if row.get('lever') for field in (row.get('fields') or [row['lever']])}
+    blocked.update(field for item in duplicates for field in field_key(item))
+    return sorted(field for field in choices if field not in blocked)
 
 
-def wait_state(decision, hosted=None, *, budget=None, choices=None, rows=(), stale=0):
+def wait_state(decision, hosted=None, *, budget=None, choices=None, rows=(), stale=0, duplicates=()):
     """Compact reason-aware status for a deferred research decision."""
     spec = WAIT_STATES.get(decision, {'session': 'waiting_evidence', 'retry': 'context', 'operator': False})
     hosted = hosted or {}
     last = rows[-1] if rows else {}
-    available = alternatives(choices or {}, rows) if choices is not None else []
+    available = alternatives(choices or {}, rows, duplicates) if choices is not None else []
+    if budget and budget.get('exhausted'):
+        available = []
     reason = hosted.get('reason') or last.get('result') or ''
     if decision == 'duplicate':
         reason = hosted.get('duplicate', {}).get('reason') or 'This effective plan was already evaluated.'

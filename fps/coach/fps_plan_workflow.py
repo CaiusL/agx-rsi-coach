@@ -25,6 +25,13 @@ EVIDENCE_HOLD = 'awaiting_played_evidence'
 DEFERRED = {'no_change', 'manual_review', 'need_evidence', 'duplicate', 'rejected', 'budget_exhausted',
             'monitoring_only', 'inference_blocked'}
 PROMPT_BYTE_LIMIT = 60_000
+
+
+def should_defer(plan, context=None):
+    return (plan.get('decision') in DEFERRED
+            and (context is None or plan.get('context') == context)
+            and not fps_plan_lifecycle.retryable_deferral(plan))
+
 PROPOSAL_MAX_TOKENS = 1000
 RECOVERY_MAX_TOKENS = 3000
 DETAILED_EVIDENCE = ('round_situation', 'peek_preaim_plan')
@@ -305,6 +312,13 @@ def _proposal_call(cfg, messages, max_tokens, stage, inference):
 
     record = {'stage': stage, 'max_tokens': max_tokens,
               **prompt_usage(cfg, cfg.omlx_model, messages)}
+    if record['prompt_bytes'] > PROMPT_BYTE_LIMIT:
+        raise _InferenceBlocked('FPS prompt exceeds the hard input byte limit after compaction', kinds=['input_overflow'])
+    resources = inference.get('epoch_resources')
+    if resources is not None:
+        if resources.get('llm_attempts', 0) >= fps_plan_lifecycle.RESEARCH_BUDGET['llm_attempts']:
+            raise _InferenceBlocked('The evidence epoch exhausted its model request allowance', kinds=['budget_exhausted'])
+        resources['llm_attempts'] = resources.get('llm_attempts', 0) + 1
     started = time.monotonic()
     try:
         raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model, messages, cfg.omlx_key,
@@ -322,57 +336,39 @@ def _proposal_call(cfg, messages, max_tokens, stage, inference):
 
 
 def _bounded_raw(cfg, plan, choices, hosted, history, qualification, feedback, inference):
-    """Normal request, then bounded compaction or reduced-contract recovery.
-
-    The model stays the configured model; only the contract and, for input
-    overflow, the optional detailed artifacts change between attempts.
-    """
+    """At most one recovery request for any transport failure sequence."""
     messages = fps_plan_messages(plan, choices, hosted, history, qualification, feedback)
     measured = prompt_usage(cfg, cfg.omlx_model, messages)
-    if measured['prompt_bytes'] > PROMPT_BYTE_LIMIT:
-        evidence, omitted = _compact_prompt_evidence(hosted)
-        compact = fps_plan_messages(plan, choices, evidence, history, qualification, feedback)
-        compact_bytes = prompt_usage(cfg, cfg.omlx_model, compact)['prompt_bytes']
-        if omitted and compact_bytes < measured['prompt_bytes']:
-            messages = compact
-            inference['prompt_compaction'] = {
-                'omitted': omitted, 'bytes_before': measured['prompt_bytes'],
-                'bytes_after': compact_bytes,
-            }
+    evidence, omitted = _compact_prompt_evidence(hosted)
+    compact = fps_plan_messages(plan, choices, evidence, history, qualification, feedback)
+    compact_bytes = prompt_usage(cfg, cfg.omlx_model, compact)['prompt_bytes']
+    can_compact = bool(omitted and compact_bytes < measured['prompt_bytes'])
+    if measured['prompt_bytes'] > PROMPT_BYTE_LIMIT and can_compact:
+        messages = compact
+        inference['prompt_compaction'] = {'omitted': omitted, 'bytes_before': measured['prompt_bytes'],
+                                          'bytes_after': compact_bytes}
     try:
         return _proposal_call(cfg, messages, PROPOSAL_MAX_TOKENS, 'normal', inference)
-    except OmlxPromptBudgetError:
-        evidence, omitted = _compact_prompt_evidence(hosted)
-        compact = fps_plan_messages(plan, choices, evidence, history, qualification, feedback)
-        compact_bytes = prompt_usage(cfg, cfg.omlx_model, compact)['prompt_bytes']
-        if not omitted or compact_bytes >= measured['prompt_bytes']:
-            raise _InferenceBlocked(
-                'the model rejected the input budget and no optional artifact could be removed',
-                kinds=['input_overflow'])
-        inference.setdefault('prompt_compaction', {'omitted': omitted,
-                                                   'bytes_before': measured['prompt_bytes'],
-                                                   'bytes_after': compact_bytes})
-        try:
-            return _proposal_call(cfg, compact, PROPOSAL_MAX_TOKENS, 'input_recovery', inference)
-        except OmlxPromptBudgetError as again:
-            raise _InferenceBlocked('the model rejected the input budget after compaction',
-                                    kinds=['input_overflow']) from again
-    except (OmlxOutputBudgetError, OmlxOutputExhaustedError) as exc:
-        try:
-            return _proposal_call(cfg, messages + [{'role': 'user', 'content': RECOVERY_CONTRACT}],
-                                  RECOVERY_MAX_TOKENS, 'reduced_contract', inference)
-        except (OmlxOutputBudgetError, OmlxOutputExhaustedError) as again:
-            raise _InferenceBlocked('the reduced contract exhausted its output budget too',
-                                    kinds=[exc.kind, again.kind]) from again
     except OmlxTransportError as exc:
-        if not getattr(exc, 'retryable', True):
+        if isinstance(exc, OmlxPromptBudgetError):
+            if not can_compact or messages == compact:
+                raise _InferenceBlocked('the model rejected the input budget and no further compaction is possible',
+                                        kinds=['input_overflow']) from exc
+            recovery, tokens, stage = compact, PROPOSAL_MAX_TOKENS, 'input_recovery'
+            inference.setdefault('prompt_compaction', {'omitted': omitted, 'bytes_before': measured['prompt_bytes'],
+                                                       'bytes_after': compact_bytes})
+        elif isinstance(exc, (OmlxOutputBudgetError, OmlxOutputExhaustedError)):
+            recovery = messages + [{'role': 'user', 'content': RECOVERY_CONTRACT}]
+            tokens, stage = RECOVERY_MAX_TOKENS, 'reduced_contract'
+        elif getattr(exc, 'retryable', True):
+            recovery, tokens, stage = messages, PROPOSAL_MAX_TOKENS, 'transient_retry'
+        else:
             raise _InferenceBlocked(str(exc)[:300], kinds=[exc.kind]) from exc
         try:
-            return _proposal_call(cfg, messages, PROPOSAL_MAX_TOKENS, 'transient_retry', inference)
+            return _proposal_call(cfg, recovery, tokens, stage, inference)
         except OmlxTransportError as again:
-            raise _InferenceBlocked(
-                f'{exc.kind} persisted after one bounded retry: {str(again)[:200]}',
-                kinds=[exc.kind, again.kind]) from again
+            raise _InferenceBlocked('bounded recovery failed: ' + str(again)[:200],
+                                    kinds=[exc.kind, again.kind]) from again
 
 
 def _fallback_target(choices, plan, map_id, review):
@@ -796,6 +792,8 @@ def propose(cfg, state, client, focus, *, local_review=False):
     choices = fps_plan.plan_choices(schema)
     epoch_rows, stale_rows, epoch = [], [], fps_plan_lifecycle.evidence_epoch(hosted)
     budget = None
+    resources = None
+    duplicate_rows = []
     if guided:
         map_id = review['map_id']
         plan = {'map_profiles': {map_id: plan['map_profiles'][map_id]}}
@@ -836,7 +834,10 @@ def propose(cfg, state, client, focus, *, local_review=False):
         epoch_rows, stale_rows, epoch = fps_plan_lifecycle.epoch_attempts(state, hosted, reference_sha)
         duplicate_rows = [row for row in state.get('fps_plan_duplicates') or []
                           if row.get('evidence_epoch') == epoch and row.get('match_id') == hosted['match_id']]
-        budget = fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows))
+        initial = fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows))
+        resources = state.setdefault('fps_plan_resources', {}).setdefault(reference_sha + ':' + epoch, {
+            'llm_attempts': initial['used']['attempts'], 'evaluations': initial['used']['evaluations']})
+        budget = fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows), resources=resources)
         hosted['research_budget'] = budget
         hosted['stale_attempts'] = len(stale_rows)
         if budget['exhausted']:
@@ -845,6 +846,14 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 stale=len(stale_rows))
             return None, ('NOTE fps_plan_tactics: This evidence epoch exhausted its bounded research budget; '
                           'it reopens when new official evidence arrives.'), hosted, 'budget_exhausted'
+        if (state.get('fps_planning') or {}).get('decision') in ('duplicate', 'rejected'):
+            allowed = fps_plan_lifecycle.alternatives(choices, epoch_rows, [row.get('fields') for row in duplicate_rows])
+            choices = {field: choices[field] for field in allowed}
+            if not choices:
+                hosted['reason'] = 'No untried supported hypothesis family remains in this evidence epoch.'
+                hosted['research_status'] = fps_plan_lifecycle.wait_state('no_change', hosted, budget=budget,
+                                                                           choices=choices, rows=epoch_rows)
+                return None, 'NOTE fps_plan_tactics: ' + hosted['reason'], hosted, 'no_change'
     feedback = None
     cited = None
     experiment = {}
@@ -852,7 +861,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
                                           'accepted', 'selection', 'gain', 'result') if key in row}
                for row in previous[-6:]]
     inference = {'calls': 0, 'prompt_bytes': 0, 'input_tokens': 0, 'max_tokens': 0,
-                 'seconds': 0.0, 'retry_tokens': 0, 'attempts': []}
+                 'seconds': 0.0, 'retry_tokens': 0, 'attempts': [], 'epoch_resources': resources}
     for round_index in range(fps_plan_lifecycle.MAX_PROPOSAL_ROUNDS):
         cited = None
         experiment = {}
@@ -864,6 +873,11 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 inference['blocked'] = {'reason': str(exc), 'kinds': exc.kinds}
                 hosted['inference'] = inference
                 hosted['reason'] = 'inference blocked: ' + str(exc)
+                if 'budget_exhausted' in exc.kinds:
+                    budget = fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows), resources=resources)
+                    hosted['research_status'] = fps_plan_lifecycle.wait_state('budget_exhausted', hosted, budget=budget,
+                                                                             choices=choices, rows=epoch_rows)
+                    return None, 'NOTE fps_plan_tactics: ' + hosted['reason'], hosted, 'budget_exhausted'
                 fallback = _fallback_target(choices, plan, map_id, review) if guided else None
                 if fallback is None:
                     hosted['research_status'] = fps_plan_lifecycle.wait_state(
@@ -876,7 +890,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 inference['fallback'] = {'reason': str(exc), 'kinds': exc.kinds, 'lever': lever}
                 raw = fallback
             except OmlxError as exc:
-                if not str(exc).startswith('oMLX JSON failed:'):
+                if not isinstance(exc, (OmlxMalformedJsonError, OmlxJsonConflict)) and not str(exc).startswith('oMLX JSON failed:'):
                     raise
                 feedback = 'Return one valid JSON object containing the plan delta.'
                 continue
@@ -926,6 +940,12 @@ def propose(cfg, state, client, focus, *, local_review=False):
             except (ValueError, TypeError, KeyError) as exc:
                 feedback = str(exc)
         else:
+            if guided:
+                hosted['reason'] = 'FPS plan proposal failed validation: ' + str(feedback)
+                hosted['research_status'] = fps_plan_lifecycle.wait_state('inference_blocked', hosted,
+                    budget=fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows), resources=resources),
+                    choices=choices, rows=epoch_rows)
+                return None, 'NOTE fps_plan_tactics: ' + hosted['reason'], hosted, 'inference_blocked'
             raise OmlxError('FPS plan proposal failed validation: ' + str(feedback))
         target = _target(schema, base_book, book)
         lever = target['lever']
@@ -950,21 +970,20 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 {**target, 'value': value}, identity, hosted, epoch,
                 'This effective plan was already evaluated on the foundation.')
             state.setdefault('fps_plan_duplicates', []).append(entry)
+            duplicate_rows.append(entry)
             hosted['duplicate'] = entry
-            tried = [row.get('fields') for row in duplicate_rows] + [entry.get('fields')]
+            tried = [row.get('fields') for row in duplicate_rows]
             allowed = fps_plan_lifecycle.alternatives(choices, epoch_rows, tried) if guided else []
-            budget = fps_plan_lifecycle.budget_status(
-                epoch_rows, duplicates=len([row for row in state.get('fps_plan_duplicates') or []
-                                            if row.get('evidence_epoch') == epoch
-                                            and row.get('match_id') == hosted['match_id']]))
+            budget = fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows), resources=resources)
             hosted['research_budget'] = budget
             if guided and allowed and not budget['exhausted'] and round_index + 1 < fps_plan_lifecycle.MAX_PROPOSAL_ROUNDS:
+                choices = {field: choices[field] for field in allowed}
                 feedback = ('That effective plan was already evaluated this epoch. Choose a different supported '
                             f'hypothesis among {allowed}, or return no_change.')
                 continue
             hosted['research_status'] = fps_plan_lifecycle.wait_state(
                 'duplicate', hosted, budget=budget, choices=choices, rows=epoch_rows,
-                stale=len(stale_rows))
+                stale=len(stale_rows), duplicates=tried)
             return None, 'NOTE fps_plan_tactics: This effective plan was already evaluated on the foundation.', hosted, 'duplicate'
         if guided and not repeated and any(row.get('baseline_plan_sha256') == identity['plan_sha256'] for row in previous):
             hosted['research_status'] = fps_plan_lifecycle.wait_state(
@@ -989,6 +1008,15 @@ def propose(cfg, state, client, focus, *, local_review=False):
             evidence_rounds=cited, round_evidence=[row for row in review['own_live_rounds'] if row['round'] in cited], played_evidence={
             key: hosted[key] for key in ('match_id', 'seat', 'version_id', 'source_hash', 'sha256')})
     snapshot['id'] = loop.draft_id(snapshot)
+    reservation = 1 + len(fields) if len(fields) > 1 else 1
+    if resources is not None:
+        if resources.get('evaluations', 0) + reservation > fps_plan_lifecycle.RESEARCH_BUDGET['evaluations']:
+            hosted['reason'] = 'Insufficient remaining evaluation allowance for this experiment and its constituents.'
+            hosted['research_status'] = fps_plan_lifecycle.wait_state('budget_exhausted', hosted,
+                budget=fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows), resources=resources),
+                choices=choices, rows=epoch_rows)
+            return None, 'NOTE fps_plan_tactics: ' + hosted['reason'], hosted, 'budget_exhausted'
+        resources['evaluations'] = resources.get('evaluations', 0) + reservation
     passed, report, tactical = assess(snapshot, focus_for_runtime, archive=archive)
     snapshot.update(ready=passed, report=report, assessment=tactical)
     if guided:
@@ -996,7 +1024,9 @@ def propose(cfg, state, client, focus, *, local_review=False):
                        or benchmark.get('team_leading_damage') and benchmark.get('team_leading_kills'))
         eligible = not local_review and passed and (not caution or (repeated and tactical.get('gain') is True))
         snapshot['publication'] = {'eligible': eligible, 'source_match_id': hosted['match_id'],
-                                   'outcome': outcome, 'corroborated': repeated, 'caution': caution}
+                                   'outcome': outcome, 'corroborated': repeated, 'caution': caution,
+                                   'evidence_qualified': bool(tactical.get('qualified_improvement')),
+                                   'trial_only': bool(passed and not tactical.get('qualified_improvement'))}
     if passed and not local_review:
         snapshot['release_files'] = release.prepare('fps', state, snapshot, archive=archive)
     blockers = sorted(loop.failed_checks(report))
@@ -1011,15 +1041,16 @@ def propose(cfg, state, client, focus, *, local_review=False):
            }, 'publication': snapshot.get('publication'), 'evidence_epoch': epoch,
            'gain': tactical.get('gain'), 'summary': tactical.get('summary'),
            'result': tactical.get('reason') or report.splitlines()[-1][:500]}
+    row['evaluation_reservation'] = reservation
     row['inference'] = {key: inference[key] for key in
                         ('calls', 'prompt_bytes', 'input_tokens', 'max_tokens', 'seconds',
                          'retry_tokens', 'prompt_compaction', 'blocked', 'fallback') if key in inference}
     if guided:
-        row['research_budget'] = fps_plan_lifecycle.budget_status(epoch_rows + [row])
+        row['research_budget'] = fps_plan_lifecycle.budget_status(epoch_rows + [row], duplicates=len(duplicate_rows), resources=resources)
         if not passed:
             hosted['research_status'] = fps_plan_lifecycle.wait_state(
                 'rejected', hosted, budget=row['research_budget'], choices=choices,
-                rows=epoch_rows + [row], stale=len(stale_rows))
+                rows=epoch_rows + [row], stale=len(stale_rows), duplicates=[item.get('fields') for item in duplicate_rows])
     state['fps_plan_attempts'] = attempts + [row]
     fixed = {'fps_mirage_seat2_obstruction', 'fps_ct_hold_baseline', 'fps_plan_preservation',
              fps_peek_preaim_baseline.CHECK}

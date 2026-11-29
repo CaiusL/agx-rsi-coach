@@ -48,3 +48,45 @@ class CoverageTests(unittest.TestCase):
         summary = metrics.summarize_pairs([{"id": "m", "reference": before, "candidate": after}])
         self.assertFalse(metrics.gain(summary))
         self.assertEqual(summary["material_retake_regressions"], ["m:plant-A"])
+
+
+
+class LifecycleIntegrationTests(unittest.TestCase):
+    def test_duplicate_and_rejection_with_alternative_do_not_cache_hold(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from coach import continuous, fps_plan_lifecycle as lifecycle, fps_plan_workflow as workflow
+        for decision in ("duplicate", "rejected"):
+            with self.subTest(decision=decision):
+                plan = {"decision": decision, "context": ["same"], "hosted_context": {
+                    "research_status": lifecycle.wait_state(decision, {}, budget=lifecycle.budget_status([]),
+                                                            choices={"expect_site": ("A", "B")})}}
+                self.assertFalse(workflow.should_defer(plan, ["same"]))
+                with patch.object(workflow, "planning_context", return_value=["same"]):
+                    self.assertFalse(continuous.cached_deferral(SimpleNamespace(), "fps", {"fps_planning": plan}))
+                plan["hosted_context"]["research_status"]["another_hypothesis"] = False
+                self.assertTrue(workflow.should_defer(plan, ["same"]))
+
+    def test_worker_merges_duplicate_and_resource_history(self):
+        from coach import continuous
+        self.assertIn("fps_plan_duplicates", continuous.SCIENCE)
+        self.assertIn("fps_plan_resources", continuous.SCIENCE)
+
+    def test_resource_budget_counts_calls_and_reservations(self):
+        from coach import fps_plan_lifecycle as lifecycle
+        budget = lifecycle.budget_status([], resources={"llm_attempts": 6, "evaluations": 3})
+        self.assertTrue(budget["exhausted"])
+        self.assertEqual(budget["remaining"]["attempts"], 0)
+        self.assertEqual(budget["remaining"]["evaluations"], 3)
+
+    def test_hard_prompt_limit_does_not_send_request(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from coach import fps_plan_workflow as workflow
+        cfg = SimpleNamespace(omlx_url="local", omlx_model="m", omlx_key="")
+        meter = {"calls": 0}
+        with patch.object(workflow, "prompt_usage", return_value={"prompt_bytes": 60001}), \
+             patch("coach.loop.chat_json") as call:
+            with self.assertRaises(workflow._InferenceBlocked):
+                workflow._proposal_call(cfg, [], 1000, "normal", meter)
+            call.assert_not_called()

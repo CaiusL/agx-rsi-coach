@@ -23,7 +23,7 @@ SCIENCE=('code_best','code_log','gate','repair_diagnosis','repair_blockers','rep
          'racing_pit_witness_failures','racing_experiments','racing_assessment','racing_experiment','racing_planning',
          'racing_evaluations','racing_selection','racing_rsi','racing_rsi_upload','racing_mac_result',
          'racing_sim_baseline','racing_sim_attempts','racing_ghost_attempts','fps_code_quality',
-         'fps_planning','fps_plan_attempts','fps_plan_reviews','fps_baseline_evidence','fps_experiments','behavior_feedback','latest_behavior_rejection',
+         'fps_planning','fps_plan_attempts','fps_plan_reviews','fps_plan_duplicates','fps_plan_resources','fps_baseline_evidence','fps_experiments','behavior_feedback','latest_behavior_rejection',
          'fps_retry_generation','fps_contract_base','replay_feedback','improvement_plan','improvement_plan_history')
 
 
@@ -474,7 +474,7 @@ def cached_deferral(cfg,game,state):
     from coach import loop, improvement_plan
     if game=='fps':
         plan=state.get('fps_planning') or {}
-        return plan.get('decision') in fps_plan_workflow.DEFERRED and plan.get('context')==fps_plan_workflow.planning_context(cfg,state)
+        return plan.get('decision') in fps_plan_workflow.DEFERRED and fps_plan_workflow.should_defer(plan, fps_plan_workflow.planning_context(cfg,state))
     from coach import racing_experiment
     research = state.get('research') or {}
     if research.get('prompt_budget_block') and research['prompt_budget_block'] == prompt_budget_key(cfg, state):

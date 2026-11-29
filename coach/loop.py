@@ -812,7 +812,7 @@ def session_step(cfg, game, state, client):
         if session.get('status') == fps_plan_workflow.WIN_HOLD:
             session['status'] = 'improving'
         plan=state.get('fps_planning') or {}
-        if plan.get('decision') in fps_plan_workflow.DEFERRED and plan.get('context')==fps_plan_workflow.planning_context(cfg,state):
+        if plan.get('decision') in fps_plan_workflow.DEFERRED and fps_plan_workflow.should_defer(plan, fps_plan_workflow.planning_context(cfg,state)):
             hosted = dict(plan.get('hosted_context') or {})
             if hosted.get('status') == fps_plan_workflow.RUNTIME_HOLD:
                 session['status'] = fps_plan_workflow.RUNTIME_HOLD
@@ -2735,7 +2735,7 @@ def refine_step(cfg, game, state, client) -> str:
     now = datetime.now(timezone.utc)
     iters = int(refine.get("iters") or 0)
     ready = state.get('plan_ready') is True and fps_plan_workflow.is_plan(state['B'])
-    stopped = (state.get('fps_planning') or {}).get('decision') in fps_plan_workflow.DEFERRED
+    stopped = fps_plan_workflow.should_defer(state.get('fps_planning') or {})
     expired = (deadline is not None and now >= deadline) or iters >= REFINE_MAX_ITERS
     if not ready and (expired or stopped or not refine):
         state.update(refine=None, phase='play_A', plan_ready=False)
