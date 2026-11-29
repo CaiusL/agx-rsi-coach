@@ -1,5 +1,7 @@
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -47,7 +49,7 @@ class MeasuredBranchTests(unittest.TestCase):
             self.assertEqual(fps_local_rsi._measured(Mock(), {}, {'match_id': 'm-1'}, MAP), expected)
         execute.assert_called_once_with(study, MAP, budget=fps_local_rsi.MEASURED_BUDGET)
         measured.assert_called_once_with(
-            unittest.mock.ANY, {}, {'match_id': 'm-1'},
+            ANY, {}, {'match_id': 'm-1'},
             {'source_hash': 'c' * 64, 'evidence_id': 'm-1', 'candidates': [{'id': 'm'}]}, MAP,
             selection='greedy')
 
@@ -62,12 +64,12 @@ class MeasuredBranchTests(unittest.TestCase):
     def test_evaluate_falls_back_when_no_map_or_measurement_exists(self):
         previous = {}
         expected = (None, 'NOTE fps_plan_tactics: waiting', {'reason': 'waiting'}, 'need_evidence')
-        folder = Mock()
+        store, folder = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         with patch.object(fps_local_rsi, '_map_id', return_value=None), \
                 patch('coach.continuous.read', return_value=previous), \
                 patch('coach.continuous.write') as write, \
                 patch('coach.fps_plan_workflow.propose', return_value=expected) as propose:
-            status, verdict = fps_local_rsi.evaluate(Mock(), {}, {'match_id': 'm-1'}, Mock(), folder, Mock())
+            status, verdict = fps_local_rsi.evaluate(Mock(), {}, {'match_id': 'm-1'}, store, folder, Mock())
         self.assertEqual(status, 'need_evidence')
         self.assertEqual(verdict['reason'], 'waiting')
         propose.assert_called_once()
