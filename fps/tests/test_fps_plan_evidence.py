@@ -17,11 +17,13 @@ class PlanEvidenceTests(unittest.TestCase):
         except FileNotFoundError as exc:
             raise unittest.SkipTest("The local admitted FPS package is unavailable") from exc
 
-    def evaluate(self, lever, value, *, reference=None, **options):
+    def evaluate(self, lever, value, *, reference=None, expected_ok=True, **options):
         reference = reference or self.reference
         candidate = fps_plan.build(fps_plan.apply_proposal(reference.book, {lever: value}))
         result = fps_plan_evidence.evaluate(reference.bundle, candidate, lever=lever, **options)
-        self.assertTrue(result["ok"], result.get("reason"))
+        self.assertEqual(result["status"], "measured", result.get("reason"))
+        self.assertEqual(result["ok"], expected_ok, result.get("reason"))
+        self.assertEqual(result["errors"], [])
         self.assertEqual(result["identity"]["packages"]["candidate"]["bundle_sha256"],
                          fps_plan.verify(candidate)["bundle_sha256"])
         self.assertTrue(result["identity"]["fixture_sha256"])
@@ -107,7 +109,14 @@ class PlanEvidenceTests(unittest.TestCase):
             ("ct_rotate_support_seconds", 7, "support_contact_release"),
         ):
             with self.subTest(field=field):
-                verdict = self.evaluate(field, value, reference=reference, records=self.borgo())
+                # Both settings change legal decisions, but the longer support
+                # window loses a defuse in the corrected objective simulation.
+                verdict = self.evaluate(field, value, reference=reference, records=self.borgo(),
+                                        expected_ok=(field != "ct_rotate_support_seconds"))
+                if field == "ct_rotate_support_seconds":
+                    self.assertFalse(verdict["gain"])
+                    self.assertFalse(verdict["admissible"])
+                    self.assertTrue(verdict["summary"]["lost_defuses_after_setup"])
                 probe = next(row for row in verdict["rotations"] if row["scenario"] == scenario)
                 self.assertTrue(probe["decision_changed"])
                 self.assertEqual(probe["candidate"]["commitment"]["target"], "B")
@@ -142,7 +151,11 @@ class PlanEvidenceTests(unittest.TestCase):
         self.assertEqual(verdict["evidence"]["level"], "L3")
         self.assertTrue(verdict["evidence"]["levels"]["L4_contextual"].startswith("blocked"))
 
-        support = self.evaluate("ct_rotate_support_seconds", 7, reference=reference, records=self.borgo())
+        support = self.evaluate("ct_rotate_support_seconds", 7, reference=reference, records=self.borgo(),
+                                expected_ok=False)
+        self.assertFalse(support["gain"])
+        self.assertFalse(support["admissible"])
+        self.assertEqual(support["summary"]["rotation_guard_failures"], [])
         support_rows = {row["scenario"]: row for row in support["rotations"]}
         released = support_rows["support_contact_release"]
         self.assertTrue(released["decision_changed"])
@@ -155,7 +168,16 @@ class PlanEvidenceTests(unittest.TestCase):
         self.assertIsNone(candidate["first_near_after_reveal_s"])
         self.assertEqual(support["summary"]["rotation_outcomes"]["failed"],
                          [f"{released['map_id']}:support_contact_release"])
-        self.assertEqual(support["summary"]["rotation_outcomes"]["lost_defuses"], [])
+        # The reference is no longer frozen in place when the bomb is
+        # revealed without a pre-plant rotation commitment. Compare the raw
+        # paired outcomes, rather than assuming that both arms failed.
+        lost = [f"{row['map_id']}:{row['scenario']}" for row in support["rotations"]
+                if (row["reference"].get("objective") or {}).get("objective_completed") is True
+                and (row["candidate"].get("objective") or {}).get("objective_completed") is False]
+        self.assertTrue(lost, "The native support fixture must exercise a lost defuse")
+        self.assertEqual(support["summary"]["rotation_outcomes"]["lost_defuses"], lost)
+        self.assertEqual(support["summary"]["lost_defuses_after_setup"], lost)
+        self.assertIn("lost completion", support["reason"])
 
     def test_tight_fuse_expires_retakes_after_the_declared_deadline(self):
         reference = fps_plan.plan_reference()
