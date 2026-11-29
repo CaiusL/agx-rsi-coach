@@ -185,15 +185,14 @@ def _setup(state, focus):
                 wrapper = bundle.read('agent.py').decode()
                 driver = bundle.read('formula_driver.py').decode()
                 packaged = {name: bundle.read(name).decode() for name in bundle.namelist()
-                            if name.endswith('.py') and name not in ('agent.py', 'strategy.py', 'formula_driver.py')}
+                            if name.endswith('.py') and name not in ('agent.py', 'strategy.py')}
             for code in (wrapper, racing_driver.snapshot(wrapper, driver), manifest.get('racing_source')):
                 if code is not None and loop.digest(book, code) == manifest['draft_id']:
                     # Older releases referenced the then-current default
                     # driver by wrapper alone. Recover that driver from ZIP.
                     source_wrapper, source_driver = racing_driver.unpack(code)
                     if source_wrapper != wrapper or (racing_driver.is_snapshot(code) and
-                            {name: text for name, text in racing_driver.packaged_sources(source_driver, code=code).items()
-                             if name != 'formula_driver.py'} != packaged):
+                            racing_driver.packaged_sources(source_driver, code=code) != packaged):
                         continue
                     if source_driver != driver and not racing_driver.is_snapshot(code):
                         code = racing_driver.snapshot(wrapper, driver)

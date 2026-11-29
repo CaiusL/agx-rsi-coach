@@ -73,13 +73,13 @@ class KitLearningTests(unittest.TestCase):
                 self.assertTrue((archive['map_index']==0).all())
             self.assertEqual(hybrid_ml.train_fps()['matches'],0)
 
-    def test_generation_continues_without_new_real_matches(self):
+    def test_historical_kit_training_runs_only_when_requested(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(ml_data,'STORE',Path(tmp)),patch.object(hybrid_ml,'train_fps',return_value={'status':'collecting_matches'}),patch.object(hybrid_ml,'train_racing',return_value={'status':'collecting_matches'}),patch.object(kit_learning,'train',return_value={'status':'kit_navigation_model_trained'}) as trainer:
             ml_data.save_json(Path(tmp)/'config.json',{'enabled':True,'simulation_learning':False,'kit_simulation_learning':True})
             hybrid_ml.train(force_kit=True);hybrid_ml.train()
-            self.assertEqual(trainer.call_count,2)
+            trainer.assert_called_once()
             ml_data.save_json(Path(tmp)/'fps/kit_policy/report.json',{'trained_at':'2999-01-01T00:00:00+00:00'})
-            hybrid_ml.train();self.assertEqual(trainer.call_count,2)
+            hybrid_ml.train();trainer.assert_called_once()
 
 
 if __name__=='__main__':unittest.main()

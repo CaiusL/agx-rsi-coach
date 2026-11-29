@@ -17,7 +17,7 @@ def _cached(path):
 
 def traffic_assignment(focus, target=None, *, store=None):
     """Find a measured close encounter and an independently verified holdout."""
-    from coach import public_match_data, racing_field_gate
+    from coach import public_match_data, racing_field_gate, racing_distance_runner
     root = Path(store) if store else training.STORE.parent
     primary_id = focus.get('match_id')
     track = ((focus.get('public_analysis') or {}).get('track') or {}).get('id')
@@ -27,6 +27,8 @@ def traffic_assignment(focus, target=None, *, store=None):
     stations = target.get('station_m')
     laps = target.get('laps')
     wetness = target.get('wetness')
+    course = racing_distance_runner.Track(track)
+    lines = sorted(float(row['end_s']) for row in course.raw['sectors'] if float(row['end_s']) < course.L - .01)
 
     def encounter(mid, *, primary=False):
         try:
@@ -35,12 +37,25 @@ def traffic_assignment(focus, target=None, *, store=None):
             if (summary.get('track') or {}).get('id') != track:
                 return None
             trace = source/'training/racing'/f'{mid}-seat{seat}.jsonl'
+            from collections import deque
+            prior = deque()
+            pending = None
             for row in public_match_data.rows(trace):
                 o = row.get('observation') or {}
                 c = o.get('self') or {}
+                if o.get('phase') == 'race' and type(o.get('tick')) is int:
+                    prior.append((o['tick'], c.get('s'), c.get('lap')))
+                    while len(prior) > 1 and prior[1][0] <= o['tick'] - 300:
+                        prior.popleft()
                 water = (o.get('weather') or {}).get('track_wetness')
                 if (o.get('phase') != 'race' or c.get('status') != 'racing' or c.get('pit_state')
                         or type(water) not in (int, float) or type(c.get('s')) not in (int, float)):
+                    continue
+                if pending:
+                    if c.get('lap') != pending['lap']:
+                        return None
+                    if c['s'] >= pending['post'] + 5.:
+                        return pending
                     continue
                 if stations and not stations[0] <= c['s'] <= stations[1]:
                     continue
@@ -48,10 +63,18 @@ def traffic_assignment(focus, target=None, *, store=None):
                     continue
                 if wetness and not wetness[0] <= water <= wetness[1]:
                     continue
-                if any(0 < r.get('gap_m', -1) < 65 and abs(r.get('dn', 100)) < 3.5
-                       and c.get('speed_mps', 0) > r.get('speed_mps', 100) + 2
+                if any(abs(r.get('dn', 100)) < 3.5 and
+                       ((0 < r.get('gap_m', -1000) < 65 and c.get('speed_mps', 0) > r.get('speed_mps', 100) + 2)
+                        or (-65 < r.get('gap_m', 1000) < 0 and r.get('speed_mps', 0) > c.get('speed_mps', 100) + 2))
                        for r in o.get('rivals', [])):
-                    return {'tick': o['tick'], 'wetness': water}
+                    start = prior[0]
+                    if (type(start[1]) not in (int, float) or start[2] != c.get('lap')
+                            or c['s'] - start[1] < 20):
+                        continue
+                    following = next((line for line in lines if line > c['s'] + 20), course.L)
+                    post = min(c['s'] + 100., following - 10.)
+                    pending = {'tick': o['tick'], 'checkpoint_tick': start[0], 'pre': start[1] + 5,
+                               'station': c['s'], 'post': post, 'lap': c['lap'], 'wetness': water}
         except (OSError, ValueError, KeyError, TypeError, StopIteration):
             return None
         return None
@@ -62,13 +85,35 @@ def traffic_assignment(focus, target=None, *, store=None):
     roots = (root/'recordings/racing', root/'training/racing-pace-trials/podium-all-maps/post-reactivation/recordings/racing',
              root/'training/racing-pace-trials/podium-all-maps/inputs/recordings/racing')
     candidates = sorted({p.parent.name for folder in roots for p in folder.glob('*/seat*.summary.json')} - {primary_id})
+    def descriptor(mid, event, primary=False):
+        post = event['post']
+        if post <= event['station'] or event['pre'] >= event['station']:
+            return None
+        window = {'station_m': [event['pre'], post], 'laps': [event['lap']], 'wetness': [0., 1.]}
+        if primary and target:
+            lo, hi = target['station_m']
+            window['station_m'] = [max(event['pre'], lo), min(post, hi)]
+            window['laps'] = [event['lap']] if event['lap'] in target['laps'] else []
+            window['wetness'] = target['wetness']
+        item = {'match_id': mid, 'checkpoint_tick': event['checkpoint_tick'], 'encounter': window}
+        if primary:
+            line = next((v for v in lines if v > post + .001), None)
+            item['timing'] = {'lap': event['lap'] + 1, 'pre_station_m': event['pre'], 'post_station_m': post,
+                              'next_lap': event['lap'] + (1 if line is None else 0) + 1,
+                              'next_station_m': line if line is not None else 0,
+                              'next_line_kind': 'control_line' if line is not None else 'lap_line',
+                              'control_line_description': 'First published sector line after the encounter.',
+                              'calibration_stations_m': [event['pre'], post]}
+        return item
+    primary = descriptor(primary_id, observed, True)
     holdout = None
     for mid in candidates:
         other = encounter(mid)
         if other and abs(other['wetness']-observed['wetness']) <= .15:
-            holdout = {'match_id': mid}
-            break
-    return {'primary': {'match_id': primary_id}, 'holdout': holdout,
+            holdout = descriptor(mid, other)
+            if holdout:
+                break
+    return {'primary': primary, 'holdout': holdout,
             **({'missing_holdout': True} if holdout is None else {})}
 
 

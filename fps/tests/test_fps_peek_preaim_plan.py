@@ -23,7 +23,8 @@ def test_first_contact_stops_when_target_is_lost():
                                        'weapon_ready_on_first_visible': True, 'continuous_visible_s': .05}
 
 
-def test_fixed_contact_and_side_specific_planning_context_use_the_pinned_package():
+@pytest.mark.fps_archive
+def test_fixed_contact_and_side_specific_planning_context_use_the_retained_trial_66_package():
     try:
         reference = fps_plan.plan_reference(fps_plan.MAP_SCHEMA)
     except FileNotFoundError as exc:

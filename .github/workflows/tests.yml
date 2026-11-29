@@ -1,16 +1,31 @@
 name: Tests
+
 on: [push, pull_request]
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python: ['3.11', '3.13']
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s . -t . -q
-      - run: python -m coach self-check
+
+      - name: Install dependencies
+        id: install
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+
+      - name: Run regression tests
+        run: python -m pytest -q -rs
+
+      - name: Run coach self-check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python -m coach self-check

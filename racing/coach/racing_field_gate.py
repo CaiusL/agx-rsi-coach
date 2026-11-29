@@ -11,12 +11,37 @@ from coach import public_match_data as pub, racing_coverage as cov, racing_dista
 from coach import racing_ghost_tasks as ghosts, racing_incident as inc, racing_traffic as tr, racing_sector_screen, training
 
 
+def field_fingerprint():
+    from coach import racing_field_timing
+    return hashlib.sha256((cov.fingerprint() + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+                           + hashlib.sha256(Path(racing_field_timing.__file__).read_bytes()).hexdigest()).encode()).hexdigest()
+
+
+def observation_sample(obs):
+    car = obs['self']
+    return {'time_s': obs['phase_tick']/60, 'x_m': car['x'], 'y_m': car['y'],
+            'speed_mps': car['speed_mps'], 'station_m': car['s'], 'n_m': car['n'],
+            'lap': car['lap']+1,
+            'peers': {str(r['seat']): {'gap_m': r['gap_m'], 'dn_m': r['dn']}
+                      for r in obs.get('rivals', ())}}
+
+
 def traffic_witness(observation, start_tick, target=None):
     """Count traffic controls only within the simulated race horizon."""
     return (observation.get('phase') == 'race'
             and observation.get('tick', -1) >= start_tick
             and (target is None or racing_sector_screen.matches(observation, target))
-            and any(-25. < peer['gap_m'] < 100. for peer in observation.get('rivals', ())))
+            and any(-25. < peer.get('gap_m', -1000.) < 65. and abs(peer.get('dn', 1000.)) < 8.
+                    for peer in observation.get('rivals', ())))
+
+
+
+TRAFFIC_CONTROLS = ('steer', 'throttle', 'brake', 'gear', 'aero_mode', 'ers_mode',
+                    'pit_request', 'pit_compound')
+
+
+def traffic_controls_changed(parent, candidate):
+    return any(parent.get(key) != candidate.get(key) for key in TRAFFIC_CONTROLS)
 
 
 def run(match, seat, package, source, checkpoint=None, compare=None, target=None):
@@ -79,24 +104,44 @@ def run(match, seat, package, source, checkpoint=None, compare=None, target=None
         first=road.weather(start)['track_wetness']
         profile='saturated' if first>=.5 else 'dry'
         exposure = {'eligible_calls': 0, 'changed_calls': 0}
+        captured = []
         native = rr.cpu._agent
         with TemporaryDirectory(prefix='racing-field-shadow-') as tmp:
             def paired(*args, **kwargs):
                 agent, errors = native(*args, **kwargs)
-                if compare is None:
-                    return agent, errors
-                shadow, shadow_errors = native(compare, Path(tmp)/'shadow', 'field_shadow', metadata)
+                shadow, shadow_errors = (native(compare, Path(tmp)/'shadow', 'field_shadow', metadata)
+                                         if compare is not None else (None, []))
                 act = agent.act
                 def measured(obs):
-                    other = shadow.act(deepcopy(obs))
+                    if (obs.get('phase') == 'race' and obs['tick'] >= grid['tick']
+                            and (obs['tick'] - grid['tick']) % 6 == 0
+                            and (not captured or captured[-1]['time_s'] < obs['phase_tick']/60)):
+                        captured.append(observation_sample(obs))
+                    other = shadow.act(deepcopy(obs)) if shadow is not None else None
                     command = act(obs)
-                    if shadow_errors or rr.action_error(other):
+                    if shadow is not None and (shadow_errors or rr.action_error(other)):
                         raise ValueError('Paired traffic driver returned an invalid action.')
                     if traffic_witness(obs, grid['tick'], target):
                         exposure['eligible_calls'] += 1
-                        if any(command.get(key) != other.get(key) for key in
-                               ('steer', 'throttle', 'brake', 'gear', 'aero_mode', 'ers_mode')):
+                        if 'first_encounter' not in exposure:
+                            car = obs['self']
+                            exposure['first_encounter'] = {'phase': obs['phase'], 'tick': obs['tick'],
+                                'self': {k: car[k] for k in ('status', 'pit_state', 'lap', 's')},
+                                'weather': {'track_wetness': obs['weather']['track_wetness']},
+                                'rivals': [{'seat': r['seat'], 'gap_m': r['gap_m'], 'dn': r['dn']} for r in obs['rivals']]}
+                        if shadow is not None and traffic_controls_changed(command, other):
                             exposure['changed_calls'] += 1
+                            if 'first_change' not in exposure:
+                                car = obs['self']
+                                keys = TRAFFIC_CONTROLS
+                                exposure['first_change'] = {
+                                    'observation': {'phase': obs['phase'], 'tick': obs['tick'],
+                                        'self': {k: car[k] for k in ('status', 'pit_state', 'lap', 's')},
+                                        'weather': {'track_wetness': obs['weather']['track_wetness']},
+                                        'rivals': [{'seat': r['seat'], 'gap_m': r['gap_m'], 'dn': r['dn']}
+                                                   for r in obs['rivals']]},
+                                    'parent': {k: command.get(k) for k in keys},
+                                    'candidate': {k: other.get(k) for k in keys}}
                     return command
                 agent.act = measured
                 return agent, errors
@@ -126,21 +171,21 @@ def run(match, seat, package, source, checkpoint=None, compare=None, target=None
                 p3_lap_delta=simulated_laps-final_laps,
                 p3_timed_finish_gap_s=result['elapsed_s']-p3['control_line_crossing_s']
                 if result['end']=='finished' and p3['race_status']=='finished' and simulated_laps==final_laps else None,
-                evaluator=cov.fingerprint(),bundle_sha256=pub.sha(package),raced_sha256=verified['source_hash'],
+                evaluator=field_fingerprint(),bundle_sha256=pub.sha(package),raced_sha256=verified['source_hash'],
                 effective_design_sha256=design_sha,
                 trace_sha256=verified['sha256'],
                 frame_sha256=official['source_files']['frames']['sha256'],
                 events_sha256=official['source_files']['events']['sha256'],
                 checkpoint_prior_wet=prior_wet,checkpoint_prior_compounds=sorted(prior_compounds),tyres_legal=tyres_legal,
                 weather_sha256=pub.sha(path) if path.is_file() else official['source_files']['frames']['sha256'],
-                result=result|road.evidence(), exposure=exposure)
+                result=result|road.evidence(), exposure=exposure, timing_samples=captured)
 
 def scenario(descriptor, *, store=None):
     """Resolve a match from the harness store and validate its own-seat export."""
     import re
     from coach.config import ROOT
 
-    if not isinstance(descriptor, dict) or set(descriptor) - {'match_id', 'checkpoint_tick'}:
+    if not isinstance(descriptor, dict) or set(descriptor) - {'match_id', 'checkpoint_tick', 'timing', 'encounter'}:
         raise ValueError('Traffic scenario must contain a match ID and optional checkpoint tick.')
     match = descriptor.get('match_id')
     if not isinstance(match, str) or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', match):
@@ -174,6 +219,83 @@ def scenario(descriptor, *, store=None):
     raise ValueError(f'No verified field and own-seat trace for {match}.')
 
 
+def _bound_timing_spec(spec, track_id, parent_sha, raced_sha, before=None, after=None):
+    track = rr.Track(track_id)
+    post = spec['post_station_m']
+    sector_ends = sorted(float(row['end_s']) for row in track.raw['sectors']
+                         if float(row['end_s']) < track.L - 0.01)
+    next_sector = next((end for end in sector_ends if end > post + 0.001), None)
+    if next_sector is None:
+        if (spec.get('next_line_kind') != 'lap_line' or spec.get('next_station_m') != 0
+                or spec.get('next_lap') != spec.get('lap') + 1):
+            raise ValueError('The next marker must be the published start/finish line.')
+    elif (spec.get('next_line_kind') != 'control_line' or spec.get('next_lap') != spec.get('lap')
+          or abs(spec.get('next_station_m', -1) - next_sector) > 0.001):
+        raise ValueError('The next marker must be the first published sector line after the maneuver.')
+    bound = dict(spec)
+    bound.pop('trusted_finish_crossings', None)
+    bound.update(parent_sha256=parent_sha, raced_sha256=raced_sha, track_length_m=track.L,
+                 max_sample_interval_s=.25, caps={'clock_s': .5, 'position_m': 3., 'speed_mps': 3.,
+                 'lateral_m': 1.5, 'peer_gap_m': 5., 'peer_lateral_m': 1.5},
+                 rationale='Fixed conservative replay-fidelity caps; empirical clock residual plus sampling defines timing uncertainty.')
+    if spec.get('lap') == 4 and spec.get('next_line_kind') == 'lap_line' and before and after:
+        events = {}
+        for name, run in (('parent', before), ('candidate', after)):
+            result = run['result']
+            crossings = result.get('lap_crossings_s') or []
+            if len(crossings) >= 4:
+                events[name] = {'time_s': crossings[3], 'completed_laps': result['completed_laps'], 'end': result['end']}
+        if len(events) == 2:
+            bound['trusted_finish_crossings'] = events
+    return bound
+
+
+def _marker_samples(samples, spec):
+    """Keep every bracketing pair at the measured markers, including repeats."""
+    length = spec['track_length_m']
+    markers = {(spec['lap'], s) for s in spec['calibration_stations_m']}
+    markers.update({(spec['lap'], spec['pre_station_m']), (spec['lap'], spec['post_station_m']),
+                    (spec['next_lap'], spec['next_station_m'])})
+    targets = {(lap - 1) * length + station for lap, station in markers}
+    keep = set()
+    for i, (a, b) in enumerate(zip(samples, samples[1:])):
+        start = (a['lap'] - 1) * length + a['station_m']
+        end = (b['lap'] - 1) * length + b['station_m']
+        if any(start <= marker < end for marker in targets):
+            keep.update((i, i + 1))
+    if spec.get('trusted_finish_crossings') and samples:
+        keep.add(len(samples) - 1)
+    return [samples[i] for i in sorted(keep)]
+
+
+def _official_samples(source, match, seat, checkpoint):
+    trace = Path(source)/'training/racing'/f'{match}-seat{seat}.jsonl'
+    samples = []
+    for row in inc.rows(trace):
+        obs = row.get('observation') or {}
+        if obs.get('phase') == 'race' and (checkpoint is None or obs.get('tick', -1) >= checkpoint):
+            samples.append(observation_sample(obs))
+    return samples
+
+
+def _witness_in_target(witness, target):
+    if not target:
+        return True
+    return (target['station_m'][0] <= witness['station_m'][0] <= witness['station_m'][1] <= target['station_m'][1]
+            and set(witness['laps']) and set(witness['laps']).issubset(target['laps'])
+            and target['wetness'][0] <= witness['wetness'][0] <= witness['wetness'][1] <= target['wetness'][1])
+
+
+def _clean_finish(run):
+    result = run.get('result') or {}
+    gaps = result.get('min_peer_clearance_m') or {}
+    return (result.get('clean') is True and result.get('completed_laps') == 4
+            and result.get('end') == 'finished' and run.get('tyres_legal') is True
+            and not result.get('events') and not result.get('contact')
+            and isinstance(result.get('min_road_m'), (int, float)) and result['min_road_m'] >= 0
+            and all(isinstance(v, (int, float)) and v >= 0 for v in gaps.values()))
+
+
 def screen(parent, candidate, assignment, target=None, setup=False):
     """Require two exercised clean paired field results before the solo matrix."""
     if not isinstance(assignment, dict) or set(assignment) - {'primary', 'holdout', 'missing_holdout'} or 'primary' not in assignment:
@@ -197,9 +319,18 @@ def screen(parent, candidate, assignment, target=None, setup=False):
             setup_changed = json.loads(old.read('design.json')) != json.loads(new.read('design.json'))
     cases = []
     for index, (source, seat, match, checkpoint) in enumerate((primary, holdout)):
-        witness = target if index == 0 else None
+        spec = assignment['primary'].get('timing') if index == 0 else None
+        descriptor = assignment['primary' if index == 0 else 'holdout']
+        witness = descriptor.get('encounter')
+        if not witness:
+            raise ValueError('Each traffic replay requires its recorded encounter window.')
+        if index == 0 and not _witness_in_target(witness, target):
+            raise ValueError('The traffic witness does not match the assigned lap, station and wetness.')
+        if index == 0 and spec and (witness.get('laps') != [spec['lap'] - 1]
+                or witness['station_m'][0] < spec['pre_station_m'] or witness['station_m'][1] > spec['post_station_m']):
+            raise ValueError('The primary changed-control witness must lie inside the calibrated encounter.')
         before = run(match, seat, parent, source, checkpoint=checkpoint, compare=candidate, target=witness)
-        after = run(match, seat, candidate, source, checkpoint=checkpoint)
+        after = run(match, seat, candidate, source, checkpoint=checkpoint, target=witness)
         if before['evaluator'] != after['evaluator'] or before['weather_sha256'] != after['weather_sha256']:
             raise ValueError('Traffic comparison inputs changed between paired runs.')
         if (before['bundle_sha256'] != parent_sha or after['bundle_sha256'] != candidate_sha
@@ -207,58 +338,92 @@ def screen(parent, candidate, assignment, target=None, setup=False):
             raise ValueError('Traffic package changed during paired runs.')
         a, b = before['result'], after['result']
         changed = before['exposure']['changed_calls'] > 0
-        clean = b['clean'] and b['completed_laps'] == 4 and b['end'] == 'finished' and after['tyres_legal']
-        baseline_safe = a['clean'] and not a.get('events')
-        before_finished = a['clean'] and a['completed_laps'] == 4 and a['end'] == 'finished' and before['tyres_legal']
-        improved = baseline_safe and clean and (not before_finished or b['elapsed_s'] < a['elapsed_s'] - .05)
-        preserved = baseline_safe and clean and (not before_finished or b['elapsed_s'] <= a['elapsed_s'])
+        clean = _clean_finish(after)
+        timing = {'status': 'inconclusive', 'ok': False, 'reason': 'No calibrated timing specification supplied.'}
+        if index == 0 and (spec := assignment['primary'].get('timing')):
+            from coach import racing_field_timing
+            recorded = _official_samples(source, match, seat, checkpoint)
+            try:
+                bound_spec = _bound_timing_spec(spec, before['track'], parent_sha, before['raced_sha256'], before, after)
+                before['timing_samples'] = _marker_samples(before['timing_samples'], bound_spec)
+                after['timing_samples'] = _marker_samples(after['timing_samples'], bound_spec)
+                timing = racing_field_timing.evaluate_timing_case(before['timing_samples'], after['timing_samples'], recorded, bound_spec)
+            except (KeyError, TypeError, ValueError) as exc:
+                bound_spec = None
+                timing = {'status': 'inconclusive', 'ok': False, 'reason': str(exc)}
+        else:
+            bound_spec = None
+            before.pop('timing_samples', None)
+            after.pop('timing_samples', None)
         cases.append({'match_id': match, 'checkpoint_tick': checkpoint,
                       'parent': before, 'candidate': after, 'controls_changed': changed,
-                      'effective_setup_changed': setup_changed and
-                          before.get('effective_design_sha256') != after.get('effective_design_sha256'),
-                      'traffic_exercised': before['exposure']['eligible_calls'] > 0,
-                      'improved': improved, 'preserved': preserved,
-                      'rank_fidelity': 'fixed recorded opponents; projected only',
-                      'timing_uncertainty': 'No verified local replay-error bound supplied; timing resolution is 0.05 s.'})
-    passed = (cases[0]['improved'] and cases[1]['preserved']
-              and all((c['controls_changed'] or c['effective_setup_changed']) and c['traffic_exercised'] for c in cases))
+                      'traffic_exercised': before['exposure']['eligible_calls'] > 0 and after['exposure']['eligible_calls'] > 0,
+                      'timing': timing, 'timing_spec': bound_spec,
+                      'rank_fidelity': 'fixed recorded opponents; projected only'})
+    passed = (cases[0]['controls_changed'] and cases[0]['timing'].get('ok')
+              and all(c['traffic_exercised'] and _clean_finish(c['candidate']) for c in cases))
     return {'ok': passed, 'status': 'field_passed' if passed else 'field_not_validated',
-            'assignment': assignment, 'parent_sha256': parent_sha,
-            'candidate_sha256': candidate_sha, 'evaluator': cov.fingerprint(),
+            'assignment': assignment, 'test_target': target, 'parent_sha256': parent_sha,
+            'candidate_sha256': candidate_sha, 'evaluator': field_fingerprint(),
             'setup_changed': setup_changed,
-            'reason': ('Primary field improved and the independent holdout stayed clean without a regression.' if passed else
-                       'Both field scenarios need exercised controls, traffic, and a clean four-lap improvement.'),
+            'reason': ('Primary gain persisted above calibrated error; independent traffic holdout finished clean.' if passed else
+                       'Traffic evidence is inconclusive or lacks a persistent gain: ' + cases[0]['timing'].get('reason', 'verify both clean traffic runs.')),
             'cases': cases}
 
 
 def release_valid(field, assignment, candidate_sha, parent_sha):
-    """Recheck the reviewed package and recorded field before publication."""
-    if (not field.get('ok') or field.get('assignment') != assignment
-            or field.get('candidate_sha256') != candidate_sha
-            or field.get('parent_sha256') != parent_sha
-            or field.get('evaluator') != cov.fingerprint()
-            or len(field.get('cases', [])) != 2):
+    """Recompute the evidence for the current bytes and verified official inputs."""
+    from coach import racing_field_timing
+    if (not isinstance(assignment, dict) or not assignment.get('primary') or not assignment.get('holdout')
+            or not field.get('ok') or field.get('assignment') != assignment
+            or field.get('candidate_sha256') != candidate_sha or field.get('parent_sha256') != parent_sha
+            or field.get('evaluator') != field_fingerprint() or len(field.get('cases', [])) != 2):
         return False
-    for index, (descriptor, case) in enumerate(zip((assignment['primary'], assignment['holdout']), field['cases'])):
-        root, seat, match, checkpoint = scenario(descriptor)
-        before = case['parent']
+    if (not assignment['primary'].get('encounter') or not assignment['holdout'].get('encounter')
+            or not _witness_in_target(assignment['primary']['encounter'], field.get('test_target'))):
+        return False
+    resolved = [scenario(assignment[k]) for k in ('primary', 'holdout')]
+    if resolved[0][2] == resolved[1][2]:
+        return False
+    for index, ((root, seat, match, checkpoint), case) in enumerate(zip(resolved, field['cases'])):
+        before, after = case['parent'], case['candidate']
         if (case.get('match_id') != match or case.get('checkpoint_tick') != checkpoint
-                or not (case.get('controls_changed') or case.get('effective_setup_changed'))
-                or not case.get('traffic_exercised')
-                or not case.get('improved' if index == 0 else 'preserved')
-                or before.get('bundle_sha256') != parent_sha
-                or case['candidate'].get('bundle_sha256') != candidate_sha
-                or before.get('evaluator') != field['evaluator']
-                or case['candidate'].get('evaluator') != field['evaluator']):
+                or not case.get('traffic_exercised') or before.get('exposure', {}).get('eligible_calls', 0) <= 0
+                or after.get('exposure', {}).get('eligible_calls', 0) <= 0
+                or (index == 0 and before.get('exposure', {}).get('changed_calls', 0) <= 0)
+                or not _clean_finish(after)):
             return False
         official = json.loads((root/'recordings/racing'/match/f'seat{seat}.summary.json').read_text())
         trace = json.loads((root/'training/racing'/f'{match}-seat{seat}.summary.json').read_text())
-        if (before.get('trace_sha256') != trace['sha256']
-                or before.get('frame_sha256') != official['source_files']['frames']['sha256']
-                or before.get('events_sha256') != official['source_files']['events']['sha256']):
-            return False
         weather = ghosts.weather_path(root, match)
-        digest = pub.sha(weather) if weather.is_file() else official['source_files']['frames']['sha256']
-        if before.get('weather_sha256') != digest:
-            return False
+        weather_sha = pub.sha(weather) if weather.is_file() else official['source_files']['frames']['sha256']
+        for run, sha in ((before, parent_sha), (after, candidate_sha)):
+            if (run.get('bundle_sha256') != sha or run.get('evaluator') != field['evaluator']
+                    or run.get('trace_sha256') != trace['sha256'] or run.get('raced_sha256') != trace['source_hash']
+                    or run.get('frame_sha256') != official['source_files']['frames']['sha256']
+                    or run.get('events_sha256') != official['source_files']['events']['sha256']
+                    or run.get('weather_sha256') != weather_sha):
+                return False
+        for run in (before, after):
+            observed = (run.get('exposure') or {}).get('first_encounter')
+            if not isinstance(observed, dict) or not traffic_witness(observed, checkpoint or 0, assignment['primary' if index == 0 else 'holdout']['encounter']):
+                return False
+        if index == 0:
+            witness = (before.get('exposure') or {}).get('first_change') or {}
+            observed, parent_action, candidate_action = (witness.get(k) for k in ('observation', 'parent', 'candidate'))
+            if (not isinstance(observed, dict) or not isinstance(parent_action, dict) or not isinstance(candidate_action, dict)
+                    or not traffic_witness(observed, checkpoint or 0, assignment['primary']['encounter'])
+                    or not any(parent_action.get(k) != candidate_action.get(k) for k in
+                               ('steer', 'throttle', 'brake', 'gear', 'aero_mode', 'ers_mode'))):
+                return False
+            spec = assignment['primary'].get('timing')
+            if not spec:
+                return False
+            bound = _bound_timing_spec(spec, before['track'], parent_sha, trace['source_hash'], before, after)
+            recorded = _official_samples(root, match, seat, checkpoint)
+            if case.get('timing_spec') != bound:
+                return False
+            timing = racing_field_timing.evaluate_timing_case(before['timing_samples'], after['timing_samples'], recorded, bound)
+            if not timing.get('ok') or timing != case.get('timing'):
+                return False
     return True

@@ -24,10 +24,18 @@ def matches_until_upload(state):
     slot = 'B' if state.get('phase') == 'play_B' else 'A'
     record = state.get(slot) or {}
     attempt = state.get('release_attempt') or {}
-    # Admission can be retried under the daily cap if the account has no live agent.
-    if not (record.get('active_from') or record.get('live_hash') or attempt.get('stage') == 'published'):
-        return 0
-    for value in (attempt.get('started_at'), record.get('active_from')):
+    # Keep the existing two-match cadence after a different account receives a
+    # submission, using the same observed match stream as the current harness.
+    from coach import upload_control
+    target_receipt = (state.get('target_uploads') or {}).get(upload_control.target()) or {}
+    if target_receipt.get('started_at'):
+        values = (target_receipt['started_at'],)
+    else:
+        # Admission can be retried under the daily cap if no agent is live.
+        if not (record.get('active_from') or record.get('live_hash') or attempt.get('stage') == 'published'):
+            return 0
+        values = (attempt.get('started_at'), record.get('active_from'))
+    for value in values:
         try:
             after = timestamp(value)
             break

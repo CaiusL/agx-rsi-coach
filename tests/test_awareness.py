@@ -80,8 +80,9 @@ class AwarenessTests(unittest.TestCase):
         current=focus()
         source={**diagnosis(),'measurement':{'id':'utility:protected_entries','baseline':0,'expected':1}}
         awareness.plan('fps',source,current,'test',self.store)
-        record=awareness.validated('fps',True,{'gains':['navigation_recovery'],
-            'utility_comparison':{'gain':False,'baseline':0,'candidate':0}},store=self.store)
+        with patch('coach.validation_policy.experimental', return_value=False):
+            record=awareness.validated('fps',True,{'gains':['navigation_recovery'],
+                'utility_comparison':{'gain':False,'baseline':0,'candidate':0}},store=self.store)
         self.assertEqual(record['phase'],'selected')
         self.assertFalse(record['validation']['utility']['gain'])
         self.assertEqual(record['priorities'][0]['status'],'not_supported')
@@ -129,7 +130,7 @@ class AwarenessTests(unittest.TestCase):
         self.assertIsNone(racing['latest_metrics']['finish_time_s'])
         self.assertIsNone(awareness.metrics('fps',{})['kills'])
         self.assertIsNone(awareness.metrics('fps',{'recording':{'facts':{'our_kills':3,'our_deaths':0}}})['kd'])
-        self.assertIn('Maximize completed laps',racing['objective'])
+        self.assertIn('Completed laps come first',racing['objective'])
         self.assertIn('floor(0.9',racing['objective'])
         self.assertNotIn('four-lap finish first',racing['objective'])
         self.assertIn('K/D',awareness.prompt('fps',self.store))

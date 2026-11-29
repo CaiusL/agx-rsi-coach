@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>PIT WALL · model reasoning console</title>
 <meta name="description" content="Live model reasoning from the RSI coach, plus a direct chat lane to the configured model.">
-<link rel="stylesheet" href="app.css?v=spacious-overview">
+<link rel="stylesheet" href="app.css?v=upload-controls-1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23151e19'/%3E%3Cpath d='M7 22V10h4l5 8 5-8h4v12h-4v-6l-5 7-5-7v6z' fill='%23b8ddc8'/%3E%3C/svg%3E">
 </head>
 <body>
@@ -48,6 +48,14 @@
 
   <!-- ─────────────── telemetry rail ─────────────── -->
   <aside class="rail" id="telemetry" aria-label="Overview and controls">
+    <section class="panel upload-controls" aria-labelledby="uploadControlsHeading">
+      <div class="panel-head"><h2 id="uploadControlsHeading">Uploads</h2><span class="tag" id="uploadControlBadge">Checking</span></div>
+      <label class="upload-account-label" for="uploadAccount">Submission account</label>
+      <div class="upload-account-row"><select id="uploadAccount" disabled></select><button class="view-btn" id="uploadAccountApply" type="button" disabled>Use account</button></div>
+      <p class="queue-note">Research continues to use the coach’s observed account.</p>
+      <p id="uploadControlMessage" class="queue-note">Checking upload controls…</p>
+      <button class="view-btn upload-pause" id="uploadPauseBtn" type="button" disabled>Pause all uploads</button>
+    </section>
     <div class="rail-toggles">
       <button class="view-btn" id="providerBtn" type="button" aria-expanded="false" aria-controls="providerPanel">Show model</button>
       <button class="view-btn" id="queueBtn" type="button" aria-expanded="false" aria-controls="queuePanel">Show queue</button>
@@ -82,6 +90,7 @@
         <div class="draft-status" id="racingSessionStatus" hidden></div>
         <div class="draft-status" id="racingDraftStatus" hidden></div>
         <div class="draft-status" id="racingMlStatus" hidden></div>
+        <section class="awareness-panel" id="racingResearch" aria-label="Racing research" hidden></section>
       <div class="game-summary" id="racingSummary"></div>
       <section class="awareness-panel" id="racingAwareness" aria-label="Racing awareness" aria-live="polite"></section>
         <div class="improve-row secondary-actions">
@@ -113,7 +122,6 @@
         <summary>Details &amp; more actions</summary>
         <div class="draft-status" id="fpsSessionStatus" hidden></div>
         <div class="draft-status" id="fpsDraftStatus" hidden></div>
-        <div class="draft-status" id="fpsMlStatus" hidden></div>
         <div class="draft-status" id="fpsQualityStatus" hidden></div>
       <div class="game-summary" id="fpsSummary"></div>
       <section class="awareness-panel" id="fpsAwareness" aria-label="FPS awareness" aria-live="polite"></section>
@@ -185,14 +193,6 @@
         </button>
       </div>
     </div>
-
-    <details class="ml-results" id="mlResults">
-      <summary>
-        <span><b>Local ML results</b><small id="mlResultsSubtitle">Waiting for the first model report</small></span>
-        <span class="tag" id="mlResultsGeneration">—</span>
-      </summary>
-      <div class="ml-results-body" id="mlResultsBody"><p class="ml-note">Loading training results…</p></div>
-    </details>
 
     <div class="feed" id="feed" tabindex="0" aria-live="polite" aria-label="Reasoning feed"></div>
 
@@ -324,10 +324,9 @@
   </form>
 </dialog>
 <div class="toasts" id="toasts" aria-live="assertive"></div>
-<script src="ml-results.js?v=whole-map-4"></script>
 <script src="queue-results.js?v=upload-cadence"></script>
 <script src="awareness-results.js?v=whole-map-7"></script>
 <script src="submission-files.js?v=upload-cadence"></script>
-<script src="app.js?v=spacious-overview"></script>
+<script src="app.js?v=local-rsi-loop-1"></script>
 </body>
 </html>

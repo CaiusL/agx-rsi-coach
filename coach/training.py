@@ -227,9 +227,7 @@ def _read_export(client, game, summary):
         stat = raw.stat(); result.update(file_size=stat.st_size,file_mtime_ns=stat.st_mtime_ns)
         _save(cache,result)
         if game=='fps':
-            from coach import hybrid_ml
             result['created_at']=summary.get('created_at','')
-            hybrid_ml.queue_capture(raw,result)
         elif game=='racing':
             from coach.racing_evaluation import capture_export
             capture_export(raw,result)

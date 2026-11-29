@@ -9,11 +9,15 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import pytest
+
 from coach.bundle import write_fps_candidate
 from coach.fps_compare import load
 from coach.fps_engine_maps import fingerprint
 from coach.fps_navigation_assets import ASSET, build
 from coach.fps_tactics import base_observation
+
+pytestmark = pytest.mark.fps_archive
 
 
 ROOT = Path(__file__).resolve().parents[2]

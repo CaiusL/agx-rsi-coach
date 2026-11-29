@@ -7,7 +7,7 @@ from pathlib import Path
 import uuid
 
 from coach.config import ROOT
-from coach import fps_plan_workflow, sessions, round_control, improvement_plan
+from coach import sessions, round_control, improvement_plan
 
 STORE = ROOT/'state/scheduler.json'
 GAMES = ('fps', 'racing')
@@ -108,9 +108,6 @@ def view(states,activity,pending,coach_pid,now=None,research=None):
             row.update(state='running',started_at=live.get('started_at'),reason='Improvement cycle is running independently of submission.' if continuous else 'Improvement cycle is running.')
             if row.get('research_stage') == 'mac_validation':
                 row['reason'] = 'Validating the candidate in the Mac simulator.'
-        elif (game == 'fps' and stage in ('improve', 'stalled') and not pinned
-              and fps_plan_workflow.winning_match(state)):
-            row.update(state='waiting_result', reason=fps_plan_workflow.WIN_HOLD_REASON)
         elif continuous and session.get('enabled') and not pinned and row['plan'] and row['plan']['status'] in ('waiting_evidence','waiting_result'):
             row.update(state=row['plan']['status'],reason=row['plan']['reason'] or 'Planned work is complete; waiting for new evidence.')
         elif continuous and session.get('enabled') and not pinned:

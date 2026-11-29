@@ -6,7 +6,7 @@ from coach import public_match_data, racing_pace, recording, training, racing_ru
 from coach.config import ROOT
 from coach.public_match_data import InvalidExport, rows
 
-SCHEMA = 9
+SCHEMA = 10
 STORE = ROOT/'state/recordings/racing'
 
 
@@ -39,6 +39,8 @@ def analyze(files,focus):
                 'elapsed_from_lights_out_s':round(stamp-race_start,4) if number(stamp) and race_start is not None else None,
                 'payload':event.get('payload') or {}})
     own=focus['seat'];states={};weather={};previous=None;first_tick=last_tick=None;frames=0
+    track_length = (initial.get('track') or {}).get('length_m')
+    traffic_seconds = traffic_observed = 0.0
     retirements=[e for e in events if e.get('kind')=='retired' and own in (e.get('seats') or [])]
     incident_events=[e for e in events if e.get('kind')=='incident' and own in (e.get('seats') or [])]
     history=deque(maxlen=61);retirement_windows=[];pending=iter(sorted(retirements,key=lambda e:e['tick']));next_retire=next(pending,None)
@@ -52,7 +54,10 @@ def analyze(files,focus):
         condition=(frame.get('weather') or {}).get('condition') or 'unknown'
         phase_weather=weather.setdefault(phase,{'start':condition,'end':condition,'peak_wetness':None,'observed_conditions':set()})
         phase_weather['end']=condition;phase_weather['observed_conditions'].add(condition)
-        if number(wet):phase_weather['peak_wetness']=max(phase_weather['peak_wetness'] or 0,wet)
+        if number(wet):
+            phase_weather.setdefault('start_wetness', wet)
+            phase_weather['end_wetness'] = wet
+            phase_weather['peak_wetness'] = max(phase_weather['peak_wetness'] or 0, wet)
         dt=stamp-previous['time'] if previous and previous['phase']==phase else 0
         old={c['seat']:c for c in previous['cars']} if previous else {}
         for car in frame['cars']:
@@ -81,12 +86,14 @@ def analyze(files,focus):
             state=states.setdefault(key,{'active_seconds':0.,'speed_time':0.,'stationary_seconds':0.,
                 'peak_speed_mps':None,'fuel_min_kg':None,'fuel_max_kg':None,'ers_min_mj':None,
                 'peak_abs_g_lat':None,'max_tyre_wear':None,'compounds':set(),'weather_seconds':Counter(),
+                'peak_ers_deployed_mj': None, 'peak_ers_harvested_mj': None,
                 'tyre_temp_seconds':0.,'min_tyre_temp_time':0.,'max_tyre_temp_time':0.,
                 'last_status':None,'last_lap':None})
             state['last_status']=car.get('status');state['last_lap']=car.get('lap')
             if car.get('status')=='racing':
                 for source,target,op in [('speed_mps','peak_speed_mps',max),('fuel_kg','fuel_min_kg',min),
-                    ('fuel_kg','fuel_max_kg',max),('ers_soc_mj','ers_min_mj',min)]:
+                    ('fuel_kg','fuel_max_kg',max),('ers_soc_mj','ers_min_mj',min),
+                    ('ers_deployed_mj','peak_ers_deployed_mj',max),('ers_harvested_mj','peak_ers_harvested_mj',max)]:
                     value=car.get(source)
                     if number(value):state[target]=value if state[target] is None else op(state[target],value)
                 if number(car.get('g_lat')):state['peak_abs_g_lat']=max(state['peak_abs_g_lat'] or 0,abs(car['g_lat']))
@@ -103,6 +110,15 @@ def analyze(files,focus):
                         state['min_tyre_temp_time']+=dt*min(temperatures)
                         state['max_tyre_temp_time']+=dt*max(temperatures)
             if seat==own:
+                if (phase == 'race' and 0 < dt <= .2 and number(track_length) and track_length > 130
+                        and car.get('status') == 'racing' and not car.get('in_pit') and number(car.get('s'))):
+                    peers = [other for other in frame['cars'] if other['seat'] != own
+                             and other.get('status') == 'racing' and not other.get('in_pit')]
+                    if all(number(other.get('s')) for other in peers):
+                        traffic_observed += dt
+                        if any(abs((other['s'] - car['s'] + track_length / 2) % track_length - track_length / 2) <= 65
+                               for other in peers):
+                            traffic_seconds += dt
                 history.append({'tick':tick,'phase':phase,'time_s':stamp,'wetness':wet,
                     **{k:car.get(k) for k in ('status','lap','s','speed_mps','fuel_kg','compound','tyre_temp_c','tyre_wear','g_long','g_lat','steer','throttle','brake','in_pit')}})
         while next_retire is not None and next_retire['tick']<=tick:
@@ -162,6 +178,8 @@ def analyze(files,focus):
         'pace_comparison':passages.compare(own,results,segments,pit_timeline,designs),
         'weather_by_phase':{p:{**v,'observed_conditions':sorted(v['observed_conditions'])} for p,v in weather.items()},
         'public_designs':designs,'retirement_windows':retirement_windows,
+        'traffic_exposure': {'station_proximity_s': round(traffic_seconds, 3),
+                             'observed_s': round(traffic_observed, 3), 'distance_m': 65} if traffic_observed else None,
         'our_incidents':[{'tick':e['tick'],'phase':e.get('phase'),'payload':e.get('payload')} for e in incident_events],
         'limitations':'Published replay telemetry is post-match evidence, not live inputs or opponent controller code. '
             'Qualifying and race conditions are separate. Mean speed and field setups are confounded by traffic, '
@@ -171,7 +189,18 @@ def analyze(files,focus):
             'The legacy race_laps_seen list contains fastest_lap events only, not the complete lap history. '
             'The first segment includes grid launch; frame gaps over0.2s or skipped laps leave crossing/duration unknown. '
             'Pit timelines use published event times relative to lights_out, without inventing a lap or private strategy. '
-            'A reported damage retirement is a measured failure mode, not proof of its mechanical cause.'}
+            'A reported damage retirement is a measured failure mode, not proof of its mechanical cause. '
+            'Traffic exposure measures longitudinal station proximity in public frames, without assigning incident or pace causality.'}
+    grid = next(((event.get('payload') or {}).get('order') for event in reversed(events)
+                 if event.get('kind') == 'grid'), None)
+    starters = grid if isinstance(grid, list) and all(type(seat) is int for seat in grid) else []
+    own_result = result['our_result'] or {}
+    qualifying = own_result.get('qualifying_s')
+    field_qualifying = [row['qualifying_s'] for seat, row in results.items()
+                       if seat != str(own) and number(row.get('qualifying_s'))]
+    own_result.update(starting_position=starters.index(own) + 1 if own in starters else None,
+                      qualifying_position=(1 + sum(value < qualifying for value in field_qualifying)
+                                           if number(qualifying) and qualifying not in field_qualifying else None))
     raw,_=training.paths('racing',focus['match_id'],own)
     if raw.exists():
         verified=training.summarize(raw,'racing',focus['match_id'],own)

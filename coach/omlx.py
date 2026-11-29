@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import errno
+from functools import lru_cache
 from http.client import IncompleteRead
 import os
 import re
@@ -15,7 +16,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from coach.config import load
+from coach.config import DEFAULT_RACING_PROMPT_BYTES, load
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 _BLOCK = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
@@ -23,7 +24,8 @@ _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 TRACE = Path(__file__).resolve().parents[1] / "state" / "reasoning.jsonl"
 _TRACE_CHARS = 60_000
-RACING_PROMPT_BYTE_LIMIT = 24_000
+RACING_PROMPT_BYTE_LIMIT = DEFAULT_RACING_PROMPT_BYTES
+RACING_CONTEXT_MARGIN = 512
 
 
 def _trace(record: dict) -> None:
@@ -92,6 +94,15 @@ class OmlxTransportError(OmlxError):
     """Transient model-service connectivity/quota failure, not candidate quality."""
 
 
+class OmlxPromptBudgetError(OmlxTransportError):
+    """Local or provider input limit, before a candidate can be judged."""
+
+    def __init__(self, detail, *, remote=False, repackable=True):
+        super().__init__(detail)
+        self.remote = remote
+        self.repackable = repackable
+
+
 class OmlxOutputBudgetError(OmlxTransportError):
     """A thinking call reached its budget with a recoverable analysis artifact."""
     def __init__(self, reasoning, *, call_id=None, finish_reason=None, usage=None):
@@ -105,21 +116,91 @@ class OmlxOutputBudgetError(OmlxTransportError):
 def request_payload(cfg, model, messages, max_tokens, sampling=None, think=False, stream=False):
     """Send local extensions only to oMLX; use the provider's token field."""
     payload = {'model':model, 'messages':messages}
-    if max_tokens is not None:payload[cfg.llm_token_field]=max_tokens
+    provider = getattr(cfg, 'llm_provider', 'omlx')
+    if max_tokens is not None:payload[getattr(cfg, 'llm_token_field', 'max_tokens')]=max_tokens
     if stream: payload['stream'] = True
-    if cfg.llm_provider == 'omlx':
+    if provider == 'omlx':
         template = {'enable_thinking': think}
         model_name = model.rsplit('/', 1)[-1].rsplit('--', 1)[-1].casefold()
         if not think and model_name.startswith('inkling-'):
             # Inkling's template uses reasoning_effort instead of enable_thinking.
             template = {'reasoning_effort': 'minimal'}
         payload['chat_template_kwargs'] = template
-    elif cfg.llm_provider=='qwen' and model.lower().startswith(('qwen','deepseek')):
+    elif provider=='qwen' and model.lower().startswith(('qwen','deepseek')):
         payload['enable_thinking']=think
-    if cfg.llm_send_sampling:
-        allowed = {'temperature','top_p'} | ({'top_k'} if cfg.llm_provider == 'omlx' else set())
+    if getattr(cfg, 'llm_send_sampling', True):
+        allowed = {'temperature','top_p'} | ({'top_k'} if provider == 'omlx' else set())
         payload.update({k:v for k,v in (sampling or {'temperature':.3}).items() if k in allowed and v is not None})
     return payload
+
+
+def racing_budget_settings(cfg):
+    return [getattr(cfg, name, None) for name in (
+        'llm_provider', 'omlx_url', 'omlx_model', 'llm_fallback_models', 'racing_prompt_byte_limit',
+        'racing_context_tokens', 'racing_tokenizer_path')]
+
+
+def racing_wire(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+@lru_cache(maxsize=2)
+def racing_tokenizer(path):
+    """Optional local tokenizer and template, with no model download or remote code."""
+    try:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    except (ImportError, OSError, ValueError, RuntimeError, AttributeError):
+        return None
+
+
+def racing_usage(cfg, payload, wire_bytes):
+    model = payload['model']
+    path = getattr(cfg, 'racing_tokenizer_path', '')
+    context = getattr(cfg, 'racing_context_tokens', None)
+    tokenizer = (racing_tokenizer(path) if path and model == getattr(cfg, 'omlx_model', None)
+                 and getattr(cfg, 'llm_provider', 'omlx') == 'omlx' else None)
+    tokens = None
+    if tokenizer is not None:
+        try:
+            rendered = tokenizer.apply_chat_template(payload['messages'], tokenize=False, add_generation_prompt=True,
+                                                     **payload.get('chat_template_kwargs', {}))
+            tokens = len(tokenizer.encode(rendered, add_special_tokens=False))
+        except Exception:
+            # Template and tokenizer packages may reject this model. The context guard uses the byte estimate.
+            pass
+    output = payload.get('max_tokens', payload.get('max_completion_tokens')) or 0
+    return {'wire_bytes': wire_bytes, 'input_tokens': tokens,
+            'estimated_input_tokens': wire_bytes if context is not None and tokens is None else None,
+            'output_tokens_reserved': output, 'context_tokens': context}
+
+
+def racing_budget_issue(cfg, usage):
+    limit = getattr(cfg, 'racing_prompt_byte_limit', RACING_PROMPT_BYTE_LIMIT)
+    if usage['wire_bytes'] > limit:
+        return f"Racing prompt exceeds the local input budget ({usage['wire_bytes']} / {limit} serialized UTF-8 bytes)."
+    if usage['context_tokens'] is not None:
+        tokens = usage['input_tokens']
+        basis = 'tokenized'
+        if tokens is None:
+            tokens, basis = usage['estimated_input_tokens'], 'conservatively estimated'
+        reserve = usage['output_tokens_reserved']
+        if not reserve:
+            return 'Racing configured a context-token budget but this request has no output-token reserve.'
+        if tokens + reserve + RACING_CONTEXT_MARGIN > usage['context_tokens']:
+            return (f"Racing context budget cannot fit {tokens} {basis} input tokens, "
+                    f"{reserve} output tokens and {RACING_CONTEXT_MARGIN} tokens of headroom "
+                    f"in {usage['context_tokens']} context tokens.")
+    return None
+
+
+def _racing_context_rejection(status, detail):
+    if status == 413:
+        return True
+    return status in (400, 422) and bool(re.search(
+        r'maximum context length|context (?:length|window).{0,90}(?:exceed|too (?:long|large)|limit)|'
+        r'(?:input|prompt).{0,30}(?:too long|too many tokens|exceeds.{0,30}(?:token|context|maximum))',
+        detail, re.IGNORECASE))
 
 
 def chat_json(
@@ -137,14 +218,18 @@ def chat_json(
             raise
         # Ask the author to escape its artifact. Never guess edits to source
         # strings, accept conflicting objects, or retry a transport failure.
-        corrected = chat_text(base_url, model, [
-            {'role':'system','content':
-                'Correct JSON syntax only. Preserve every field and its meaning, including quoted source code. '
-                'Escape double quotes, backslashes and newlines inside strings correctly. '
-                'Return exactly one valid JSON object. Do not add a new hypothesis, source edit or explanation.'},
-            {'role':'user','content':str(exc).split(':',2)[0]+ '\nOriginal artifact:\n'+content},
-        ], api_key, min(timeout,90), max_tokens, sampling, False,
-            (label+' · JSON format correction').strip())
+        try:
+            corrected = chat_text(base_url, model, [
+                {'role':'system','content':
+                    'Correct JSON syntax only. Preserve every field and its meaning, including quoted source code. '
+                    'Escape double quotes, backslashes and newlines inside strings correctly. '
+                    'Return exactly one valid JSON object. Do not add a new hypothesis, source edit or explanation.'},
+                {'role':'user','content':str(exc).split(':',2)[0]+ '\nOriginal artifact:\n'+content},
+            ], api_key, min(timeout,90), max_tokens, sampling, False,
+                (label+' · JSON format correction').strip())
+        except OmlxPromptBudgetError as budget:
+            raise OmlxPromptBudgetError('The complete Racing JSON artifact is too large to repair. ' + str(budget),
+                                        remote=budget.remote, repackable=False) from budget
         return _parse_json(corrected)
 
 
@@ -182,19 +267,23 @@ def _complete(
     started = time.time()
     prompt = "\n\n".join(str(m.get("content") or "") for m in messages)
     prompt_bytes = len(prompt.encode())
+    racing = label.startswith('racing · ')
+    wire = racing_wire(payload) if racing else json.dumps(payload).encode()
+    budget = racing_usage(cfg, payload, len(wire)) if racing else {}
     _trace({
         "event": "start", "id": call_id, "at": started, "source": "coach", "label": label or "coach",
         "model": model, "think": think, "max_tokens": max_tokens, "sampling": sampling or {},
         "prompt_chars": len(prompt), "prompt_bytes":prompt_bytes, "prompt": prompt[:_TRACE_CHARS],
+        **({'racing_budget': budget} if racing else {}),
     })
-    if cfg.llm_provider == 'omlx' and label.startswith('racing · ') and prompt_bytes > RACING_PROMPT_BYTE_LIMIT:
-        detail = f'Racing prompt exceeds the local input budget ({prompt_bytes} / {RACING_PROMPT_BYTE_LIMIT} bytes).'
-        _trace({'event':'error','id':call_id,'at':time.time(),'source':'coach','label':label,
-                'model':model,'error':detail,'error_kind':'prompt_budget'})
-        raise OmlxTransportError(detail)
+    if racing:
+        if detail := racing_budget_issue(cfg, budget):
+            _trace({'event':'error','id':call_id,'at':time.time(),'source':'coach','label':label,
+                    'model':model,'error':detail,'error_kind':'prompt_budget'})
+            raise OmlxPromptBudgetError(detail)
     request = urllib.request.Request(
         base_url.rstrip("/") + "/chat/completions",
-        data=json.dumps(payload).encode(),
+        data=wire,
         headers={
             "Content-Type": "application/json",
             **({"Authorization": "Bearer " + api_key} if api_key else {}),
@@ -206,9 +295,12 @@ def _complete(
             body = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
+        overflow = racing and _racing_context_rejection(exc.code, detail)
         _trace({"event": "error", "id": call_id, "at": time.time(), "source": "coach",
                 "label": label or "coach", "model": model, "seconds": round(time.time() - started, 1),
-                "error": f"HTTP {exc.code}: {detail}"})
+                "error": f"HTTP {exc.code}: {detail}", **({'error_kind': 'prompt_budget'} if overflow else {})})
+        if overflow:
+            raise OmlxPromptBudgetError(f'Model rejected the Racing input budget (HTTP {exc.code}): {detail}', remote=True) from exc
         # An HTTP failure produced no model reply for the candidate evaluator.
         raise OmlxTransportError(f"Model API HTTP {exc.code}: {detail}") from exc
     except (ValueError, urllib.error.URLError, OSError, IncompleteRead) as exc:

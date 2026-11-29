@@ -44,6 +44,8 @@ def sync(state, game, summaries):
         row = dict(ledger.get(mid) or {})
         for key in ('match_id','status','created_at','finished_at','seat','team','rank','seat_score','round_wins'):
             if summary.get(key) is not None: row[key] = summary[key]
+        if summary.get('played_package'):
+            row['played_package'] = summary['played_package']
         facts = (summary.get('recording') or {}).get('facts') or {}
         if any(k in facts for k in ('finished','finish_position')):
             row['recording'] = {'facts':{k:facts[k] for k in ('finished','finish_position') if k in facts}}

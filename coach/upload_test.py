@@ -1,7 +1,7 @@
 """Send one prepared bundle for admission on a separate AGX account."""
 import re
 
-from coach import loop, release_preview
+from coach import loop, release_preview, upload_control
 from coach.agx import Agx, AgxError, loads, new_key
 
 
@@ -9,8 +9,10 @@ def _valid_id(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value) is not None
 
 
+@upload_control.publication_cycle()
 def submit(cfg, game, state, draft_id, bundle_sha256, api_key, agent_id=None):
     """Test the selected ZIP without updating coach state or publishing a version."""
+    upload_control.require_allowed()
     if game not in loop.GAMES:
         raise ValueError('Choose FPS or Racing.')
     if not isinstance(api_key, str) or not re.fullmatch(r'[!-~]{1,512}', api_key):

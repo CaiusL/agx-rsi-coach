@@ -11,15 +11,15 @@ from coach.strategies import effective_racing_book
 
 CATALOG_ID = 'parkland_pit_timing'
 PARKLAND_LENGTH_M = 5795.843
-# AST hash of the reviewed Driver.pit in the archived active driver. Comments
-# and formatting changes do not affect the hash. Modified behavior does.
-PIT_AST_SHA256 = '48158d5300aa1e23e1fa5e8e9a67281d7f2bd551346ca96e8e64dfe53f8da90e'
+# Canonical source of the reviewed Driver.pit. AST field dumps differ across
+# CI versions, while the unparsed reviewed method is identical.
+PIT_SOURCE_SHA256 = '6c21aee015ee3703d3f54d360028226ac34d7dff0683be8398cb88a6b5681ba3'
 
 
 def _reviewed(node):
     return node is not None and hashlib.sha256(
-        ast.dump(node, include_attributes=False).encode()
-    ).hexdigest() == PIT_AST_SHA256
+        ast.unparse(node).encode()
+    ).hexdigest() == PIT_SOURCE_SHA256
 
 
 def supports(code):

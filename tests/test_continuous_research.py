@@ -33,7 +33,8 @@ class ContinuousResearchTests(unittest.TestCase):
             with ZipFile(buffer,'w') as archive:
                 for name,data in members.items():archive.writestr(name,data)
             blob=buffer.getvalue()
-            identity=fps_plan._identity(blob,members,book,{'bundle_sha256':fps_plan._sha(blob)})
+            identity=fps_plan._identity(blob,members,book,{'bundle_sha256':fps_plan._sha(blob)},
+                                        fps_plan.ADMITTED_SCHEMA)
             self.reference=fps_plan.Reference(blob,members,book,identity)
             self.enterContext(patch.object(fps_plan,'reference',return_value=self.reference))
         self.now=datetime.now(timezone.utc)
@@ -179,7 +180,7 @@ class ContinuousResearchTests(unittest.TestCase):
         self.assertEqual(after['draft'], state['draft'])
         self.assertNotIn('next_draft', after)
         self.assertEqual(after['session']['accepted'], 0)
-        self.assertEqual(after['research']['status'], fps_plan_workflow.WIN_HOLD)
+        self.assertEqual(after['research']['status'], 'queued')
 
     def test_before_snapshot_gain_is_current_round_contender(self):
         candidate=self.draft('fps','early-gain');self.finish(candidate=candidate)
@@ -347,6 +348,40 @@ class ContinuousResearchTests(unittest.TestCase):
         self.assertEqual(after['session']['no_progress'],0);self.assertEqual(after['session']['accepted'],0)
         self.assertEqual(after['research']['status'],'retrying')
 
+    def test_racing_prompt_budget_blocks_until_inputs_change_without_counting_an_attempt(self):
+        cfg = SimpleNamespace(omlx_model='test', llm_provider='omlx', racing_prompt_byte_limit=24_000)
+        state = loop.load_state('racing')
+        state['session']['attempts'] = 3
+        state['research'] = {'infrastructure_errors': 2}
+        loop.save_state('racing', state)
+        folder = self.finish(game='racing')
+        continuous.write(folder/'result.json', {'status': 'prompt_budget', 'seconds': 1,
+            'error': 'Mandatory Racing context cannot fit.', 'block': continuous.prompt_budget_key(cfg, state)})
+        continuous.collect(self.root)
+        after = loop.load_state('racing')
+        self.assertEqual(after['session']['attempts'], 2)
+        self.assertEqual(after['session']['no_progress'], 0)
+        self.assertEqual(after['research']['infrastructure_errors'], 2)
+        self.assertEqual(after['research']['status'], 'blocked_prompt_budget')
+        self.assertTrue(continuous.cached_deferral(cfg, 'racing', after))
+        cfg.racing_prompt_byte_limit = 36_000
+        self.assertFalse(continuous.cached_deferral(cfg, 'racing', after))
+
+    def test_stale_racing_prompt_budget_still_refunds_the_original_session(self):
+        state = loop.load_state('racing')
+        state['session']['attempts'] = 2
+        loop.save_state('racing', state)
+        folder = self.finish(game='racing')
+        state['draft'] = self.draft('racing', 'new selection')
+        loop.save_state('racing', state)
+        continuous.write(folder/'result.json', {'status': 'prompt_budget', 'seconds': 1,
+            'error': 'Mandatory Racing context cannot fit.', 'block': 'obsolete'})
+        continuous.collect(self.root)
+        after = loop.load_state('racing')
+        self.assertEqual(after['session']['attempts'], 1)
+        self.assertEqual(after['research']['last_status'], 'stale_result')
+        self.assertNotIn('prompt_budget_block', after['research'])
+
     def test_data_wait_does_not_consume_error_budget_and_fresh_export_wakes_it(self):
         state=loop.load_state('fps');state['research']={'infrastructure_errors':7}
         state['B']['last']['training']={'status':'preparing'};loop.save_state('fps',state)
@@ -476,5 +511,48 @@ class ContinuousResearchTests(unittest.TestCase):
         view=ui.session_view(states['fps']);self.assertIn('release_selection',view)
         self.assertNotIn('release_snapshot',view)
 
+
+    def test_installed_plan_dispatches_only_runnable_source_job(self):
+        from coach import racing_pit_witness, racing_workflow, training
+        state = loop.load_state('racing')
+        state['B']['last']['training'] = {'match_id': 'source', 'seat': 9, 'status': 'verified'}
+        diagnosis = {'change': 'Skip the pit stop', 'function': 'Driver.pit_approach',
+                     'next_jobs': [{'change': 'Improve corner exit', 'function': 'Driver.act'}]}
+        anchor = {'status': 'verified', 'entry_tick': 123657, 'match_id': 'source'}
+        authored = []
+        with patch.object(training, 'paths', return_value=(Path('/tmp/trace'), None)), \
+             patch.object(racing_pit_witness, 'anchor', return_value=anchor):
+            selected = loop.install_runnable_racing_plan(state, 'basis', diagnosis)
+            authored.append(selected['function'])  # The exact value passed to the source author.
+            self.assertEqual(authored, ['Driver.act'])
+            self.assertEqual(state['improvement_plan']['jobs'][0]['status'], 'blocked')
+            self.assertEqual(state['_plan_job_id'], '2')
+            with self.assertRaises(racing_workflow.NoNewRacingExperiment):
+                loop.install_runnable_racing_plan(state, 'new-basis',
+                    {'change': 'Skip the pit stop', 'function': 'Driver.pit_approach'})
+            self.assertEqual(authored, ['Driver.act'])
+
+    def test_pit_failure_advances_and_survives_worker_merge(self):
+        from coach import improvement_plan, racing_pit_witness
+        state = loop.load_state('racing')
+        state['B']['last']['training'] = {'match_id': 'source', 'seat': 9, 'status': 'verified'}
+        diagnosis = {'change': 'Skip the pit stop', 'function': 'Driver.pit_approach',
+                     'next_jobs': [{'change': 'Improve clean corner exit', 'function': 'Driver.act'}]}
+        anchor = {'status': 'verified', 'entry_tick': 123657, 'match_id': 'source'}
+        with patch.object(racing_pit_witness, 'anchor', return_value=anchor):
+            plan = improvement_plan.install(state, 'racing', 'test', diagnosis)
+        self.assertEqual(plan['jobs'][0]['status'], 'blocked')
+        self.assertEqual(improvement_plan.begin(state, 'test')['function'], 'Driver.act')
+        loop.save_state('racing', state)
+        folder = self.finish(game='racing', status='waiting_evidence')
+        output = continuous.read(folder/'output.json')
+        output['racing_pit_witness_failures'] = [{'match_id': 'source', 'parent_sha256': 'parent',
+            'entry_tick': 123657, 'semantic_lever': 'pit_request_cancellation', 'status': 'pit_request_unchanged'}]
+        continuous.write(folder/'output.json', output)
+        continuous.collect(self.root)
+        result = loop.load_state('racing')
+        self.assertEqual(result['racing_pit_witness_failures'][0]['status'], 'pit_request_unchanged')
+        self.assertEqual(result['improvement_plan']['jobs'][0]['status'], 'blocked')
+        self.assertEqual(result['improvement_plan']['jobs'][1]['status'], 'implementing')
 
 if __name__=='__main__':unittest.main()

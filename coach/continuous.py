@@ -20,10 +20,10 @@ from coach import fps_plan_workflow, sessions, source_file
 
 _child=None
 SCIENCE=('code_best','code_log','gate','repair_diagnosis','repair_blockers','repair_feedback','decisions',
-         'racing_experiments','racing_assessment','racing_experiment','racing_planning',
+         'racing_pit_witness_failures','racing_experiments','racing_assessment','racing_experiment','racing_planning',
          'racing_evaluations','racing_selection','racing_rsi','racing_rsi_upload','racing_mac_result',
          'racing_sim_baseline','racing_sim_attempts','racing_ghost_attempts','fps_code_quality',
-         'fps_planning','fps_plan_attempts','fps_baseline_evidence','fps_experiments','behavior_feedback','latest_behavior_rejection',
+         'fps_planning','fps_plan_attempts','fps_plan_reviews','fps_baseline_evidence','fps_experiments','behavior_feedback','latest_behavior_rejection',
          'fps_retry_generation','fps_contract_base','replay_feedback','improvement_plan','improvement_plan_history')
 
 
@@ -64,6 +64,12 @@ def result_context(state,game):
         from coach import fps_evaluation
         evaluation=[fps_evaluation.VERSION,fps_evaluation.evaluator_fingerprint(),
                     [(str(path),sha) for _,path,sha in fps_evaluation.corpus(focus)]]
+    elif game == 'racing' and (state.get('racing_research') or {}).get('champion'):
+        from coach import racing_experiment, racing_validation
+        evidence = state['racing_research']
+        evaluation = [racing_validation.fingerprint(), racing_experiment.champion(state).get('bundle_sha256'),
+                      evidence.get('last_official_id'), (focus.get('training') or {}).get('sha256'),
+                      (focus.get('public_analysis') or {}).get('schema')]
     else:
         from coach import racing_cycle,racing_evaluation,racing_execution,racing_reference
         retained=state.get('racing_retained_review') or {}
@@ -89,7 +95,7 @@ def result_context(state,game):
     else:files+=('racing_workflow.py','racing_catalog.py','racing_execution.py','racing_exposure.py','racing_pit_trial.py',
                  'racing_trial_evidence.py','replay_racing.py','racing_mac.py','racing_mac_runner.py',
                  'racing_reference.py','racing_cycle.py','racing_damage_probe.py','racing_corner_screen.py',
-                 'racing_distance_edit.py','racing_prompt.py','racing_sector_screen.py','racing_sector_probe.py','racing_ghost_tasks.py')
+                 'racing_distance_edit.py','racing_prompt.py','racing_experiment.py','omlx.py','config.py','racing_pit_witness.py','racing_pit_witness_runner.py','racing_sector_screen.py','racing_sector_probe.py','racing_ghost_tasks.py')
     policy=b''.join(source_file(name).read_bytes() for name in files)
     return hashlib.sha256(json.dumps([focus,slot.get('strategy'),slot.get('code') or loop.runtime_code(game),
         planning,evaluation],sort_keys=True).encode()+policy).hexdigest()
@@ -115,6 +121,8 @@ def active(store):
 def freeze(state,now=None,*,game=None,ready_at=None):
     session=state.get('session') or {};now=now or datetime.now(timezone.utc)
     if not session.get('enabled') or not session.get('continuous_work') or session.get('release_snapshot'):return False
+    from coach import upload_control
+    if upload_control.read()['paused']:return False
     published=bool(session.get('upload_started') or session.get('status') in ('uploaded','no_candidate','confirmation_required'))
     if not published:
         if session.get('status') == 'cadence_skipped' or sessions.matches_until_upload(state):
@@ -131,6 +139,14 @@ def freeze(state,now=None,*,game=None,ready_at=None):
                     return False
         if now<cutoff:return False
     draft=state.get('draft') or {}
+    if game == 'racing' and not published:
+        from coach import racing_experiment
+        if racing_experiment.policy(state)['mode'] == 'exploit' and racing_experiment.champion(state):
+            if not (draft.get('racing_research') or {}).get('restore'):
+                if draft and draft.get('ready'):
+                    state['next_draft'] = copy.deepcopy(draft)
+                draft = racing_experiment.champion_draft(state)
+                state['draft'] = draft
     if not draft.get('ready') or not draft.get('id'):
         from coach.loop import digest
         slot=state.get('B' if state.get('phase')=='play_B' else 'A') or {}
@@ -162,7 +178,8 @@ def promote(state,game=None):
     if candidate:
         from coach import series
         prior=candidate.get('series_version');series.stamp(state,candidate)
-        if game and state.get('counted_series') and prior!=candidate.get('series_version'):
+        if (game and state.get('counted_series') and prior != candidate.get('series_version')
+                and not (candidate.get('racing_research') or {}).get('restore')):
             from coach import release
             candidate['release_files']=release.prepare(game,state,candidate)
         state['draft']=candidate
@@ -170,7 +187,9 @@ def promote(state,game=None):
 
 
 def sync(store):
-    from coach import loop
+    from coach import loop, upload_control
+    if upload_control.monitoring_only():
+        return
     collect(store)
     registry = job(store)
     for game in ('fps','racing'):
@@ -185,8 +204,11 @@ def sync(store):
             changed = True
         if game=='racing':
             from coach.racing_evaluation import reconcile,refresh_background
-            from coach import racing_execution,racing_exposure,racing_mac,racing_reference,racing_retained
+            from coach import racing_execution,racing_experiment,racing_exposure,racing_mac,racing_reference,racing_retained
             focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
+            changed=racing_experiment.backfill(state, Path(store)/'logs/racing') or changed
+            changed=racing_experiment.observe(state, focus) or changed
+            changed=racing_experiment.recover_champion(state) or changed
             changed=racing_reference.backfill(state,Path(store)/'logs/racing') or changed
             changed=racing_reference.observe(state,focus) or changed
             changed=racing_reference.observe_baseline(state,focus) or changed
@@ -196,7 +218,7 @@ def sync(store):
             changed=racing_cycle.official_result(state,focus) or changed
             current=state.get('draft') or {}
             session=state.get('session') or {}
-            if (racing_reference.context(focus) and current.get('ready') and current.get('id')!=current.get('uploaded_id')
+            if (not racing_experiment.applies(current) and racing_reference.context(focus) and current.get('ready') and current.get('id')!=current.get('uploaded_id')
                     and not session.get('release_snapshot') and session.get('status')!='uploading'
                     and (issue:=racing_mac.release_issue(state,current,focus))):
                 state['racing_release_hold']={'draft_id':current['id'],'reason':issue,'release_files':current.get('release_files')}
@@ -204,7 +226,7 @@ def sync(store):
                 state.setdefault('research',{}).pop('retry_at',None)
                 changed=True
             queued=state.get('next_draft')
-            if queued and queued.get('id') and (issue := racing_reference.release_issue(state,queued,focus)):
+            if queued and not racing_experiment.applies(queued) and queued.get('id') and (issue := racing_reference.release_issue(state,queued,focus)):
                 state['racing_release_hold'] = {'draft_id':queued['id'],'reason':issue,
                     'release_files':queued.get('release_files')}
                 state.pop('next_draft')
@@ -213,8 +235,9 @@ def sync(store):
                     manual.update(status='waiting_evidence',candidate_ready=False,reason=issue)
                 state.setdefault('research',{}).pop('retry_at',None)
                 changed=True
-            changed=reconcile(state) or changed
-            changed=refresh_background(state) or changed
+            if not racing_experiment.ready(state):
+                changed=reconcile(state) or changed
+                changed=refresh_background(state) or changed
             changed=racing_retained.refresh(state) or changed
             racing_execution.refresh_background(state,store)
             changed=racing_exposure.reconcile(state,focus,racing_execution.current(focus,store),
@@ -241,42 +264,56 @@ def collect(store):
     if research.get('last_applied_job')==current['id']:
         current.update(status='merged');write(Path(store)/'research/job.json',current);return
     same_source=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
-    held = game == 'fps' and bool(fps_plan_workflow.winning_match(state))
     # A new result may arrive while a model call is running. Keep a passing
     # descendant if its selected parent is unchanged; release preflight must
     # still validate it against the new round's evidence.
     original_context=current.get('result_context')
     # A pre-upgrade job has no saved evaluator/corpus identity. Recomputing
     # its input with today's checks would falsely certify the old verdict.
-    changed_context=(held or original_context is None or session.get('id')!=current.get('session_id') or
+    changed_context=(original_context is None or session.get('id')!=current.get('session_id') or
                      same_source.get('match_id')!=current.get('source_match_id') or
                      state.get('improvement_plan_generation',0)!=current.get('plan_generation',0) or
                      result_context(state,game)!=original_context)
-    stale=(held or not session.get('enabled') or working(state).get('id')!=current.get('working_id'))
+    stale=(not session.get('enabled') or working(state).get('id')!=current.get('working_id'))
+    if result.get('status') == 'prompt_budget' and session.get('id') == current.get('session_id'):
+        session['attempts'] = max(0, session.get('attempts', 0) - 1)
     research.update(last_applied_job=current['id'],last_finished_at=datetime.now(timezone.utc).isoformat(),
                     last_status='stale_result' if stale else result.get('status'))
-    if held:
-        research.update(status=fps_plan_workflow.WIN_HOLD, retry_at=None)
-    elif stale and research.get('job_id') == current['id']:
+    if stale and research.get('job_id') == current['id']:
         research.update(status='queued' if session.get('enabled') else 'idle', retry_at=None)
+    output=read(folder/'output.json')
+    if game == 'racing':
+        from coach import racing_experiment
+        checkpoint = output or read(folder/'state.json')
+        racing_experiment.merge(state, checkpoint)
+        if not stale and not changed_context and not output and racing_experiment.ready(state):
+            if 'improvement_plan' in checkpoint:
+                state['improvement_plan'] = checkpoint['improvement_plan']
     if not stale:
         elapsed=result.get('seconds',0);session['model_work_seconds']=round(session.get('model_work_seconds',0)+elapsed,2)
         session['cycle_durations_seconds']=(session.get('cycle_durations_seconds',[])+[elapsed])[-12:]
         session['last_cycle_finished_at']=research['last_finished_at']
-        output=read(folder/'output.json')
         if output and not changed_context:
             for key in SCIENCE:
                 if key in output:state[key]=output[key]
         if result.get('status')=='completed' and output:
             candidate=output.get('draft') or {};accepted=bool(candidate.get('ready') and candidate.get('id')!=current.get('working_id'))
+            if (accepted and changed_context and game=='fps' and fps_plan_workflow.winning_match(state)
+                    and fps_plan_workflow.publication_issue(state, candidate, same_source)):
+                accepted=False
             if accepted and changed_context and game=='racing' and candidate.get('racing_mac'):
                 accepted=False
-            if accepted and game=='racing' and state.get('racing_baselines_initialized'):
+            if accepted and game=='racing' and not racing_experiment.applies(candidate) and state.get('racing_baselines_initialized'):
                 from coach import racing_mac
                 if issue:=racing_mac.release_issue(state,candidate,same_source):
                     accepted=False
                     output['manual_result']={'game':game,'action':'improve','status':'waiting_evidence',
                                              'reason':issue,'draft_id':working(state).get('id')}
+            if accepted and game == 'racing' and racing_experiment.applies(candidate):
+                if issue := racing_experiment.publication_issue(state, candidate):
+                    accepted = False
+                    output['manual_result'] = {'game': game, 'action': 'improve', 'status': 'waiting_evidence',
+                                               'reason': issue, 'draft_id': working(state).get('id')}
             if accepted and game=='fps':
                 try:
                     if loop.draft_id(candidate) != candidate['id']:
@@ -333,7 +370,7 @@ def collect(store):
             research.pop('waiting_evidence_version',None)
             delay=30 if accepted else 0 if changed_context else min(600,60*2**min(session.get('no_progress',0),3))
             plan = state.get('improvement_plan') or {}
-            if game=='racing' and not accepted and not changed_context:
+            if game=='racing' and not accepted and not changed_context and not racing_experiment.ready(state):
                 from coach import improvement_plan, racing_damage_probe, racing_ghost_tasks
                 objective = (state.get('racing_sim_baseline') or {}).get('crossover_damage_target')
                 ghost_task = (state.get('racing_sim_baseline') or {}).get('ghost_task')
@@ -348,8 +385,8 @@ def collect(store):
                 j.get('status')=='blocked' for j in plan['jobs'])
             simulation = state.get('racing_sim_baseline') or {}
             measured_deferral = plan.get('status') == 'waiting_evidence' and simulation.get('distance_cases')
-            if (game=='racing' and not accepted and not changed_context and not simulation.get('ghost_task')
-                    and (exhausted or measured_deferral)):
+            if (game=='racing' and not racing_experiment.ready(state) and not accepted and not changed_context
+                    and not simulation.get('ghost_task') and (exhausted or measured_deferral)):
                 from coach import improvement_plan
                 improvement_plan.reopen(state,game)
             if current.get('provider_selection') and not accepted and not changed_context:
@@ -360,6 +397,14 @@ def collect(store):
             research['last_error']=None
             research['yield_reason']=result.get('reason')
             delay=30
+        elif result.get('status') == 'prompt_budget':
+            if changed_context:
+                research.pop('prompt_budget_block', None)
+                research.update(last_status='context_changed', last_error=None)
+            else:
+                research['last_error'] = result['error']
+                research['prompt_budget_block'] = result['block']
+            delay = 0
         elif result.get('status')=='waiting_evidence':
             if changed_context:
                 # Latest-only retention may remove an old job's trace while
@@ -376,7 +421,11 @@ def collect(store):
             research['infrastructure_errors']=research.get('infrastructure_errors',0)+1
             delay=min(300,30*2**min(research['infrastructure_errors']-1,4))
         research['retry_at']=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
-        research['status']=('queued' if result.get('status') in ('completed','yielded') or
+        if result.get('status') == 'prompt_budget':
+            research['status'] = 'blocked_prompt_budget' if not changed_context else 'queued'
+        else:
+            research.pop('prompt_budget_block', None)
+            research['status']=('queued' if result.get('status') in ('completed','yielded') or
                             (changed_context and result.get('status')=='waiting_evidence') else
                             'waiting_evidence' if result.get('status')=='waiting_evidence' else 'retrying')
     loop.save_state(game,state)
@@ -394,13 +443,13 @@ def eligible(state,now=None,game=None,*,expedited_repair=False):
     from coach.round_control import reservation
     session=state.get('session') or {};now=now or datetime.now(timezone.utc)
     if not session.get('enabled') or not session.get('continuous_work') or reservation(state,now):return False
-    if game == 'fps' and (session.get('evidence_poll_error') or fps_plan_workflow.winning_match(state)):
+    if game == 'fps' and session.get('evidence_poll_error'):
         return False
     focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
     if not focus.get('match_id'):return False
     if game=='racing':
-        from coach import racing_mac
-        if racing_mac.wait_reason(state,focus,working(state)):
+        from coach import racing_experiment, racing_mac
+        if not racing_experiment.ready(state) and racing_mac.wait_reason(state,focus,working(state)):
             return False
     retry=(state.get('research') or {}).get('retry_at')
     research=state.get('research') or {}
@@ -413,12 +462,25 @@ def eligible(state,now=None,game=None,*,expedited_repair=False):
     return bool(working(state).get('strategy'))
 
 
+def prompt_budget_key(cfg, state):
+    from coach.omlx import racing_budget_settings
+    return hashlib.sha256(json.dumps([
+        result_context(state, 'racing'), state.get('improvement_plan_generation', 0), racing_budget_settings(cfg)
+    ], sort_keys=True).encode()).hexdigest()
+
+
 def cached_deferral(cfg,game,state):
     """Honor the same evidence-bound hold as the publisher, including next drafts."""
     from coach import loop, improvement_plan
     if game=='fps':
         plan=state.get('fps_planning') or {}
         return plan.get('decision') in fps_plan_workflow.DEFERRED and plan.get('context')==fps_plan_workflow.planning_context(cfg,state)
+    from coach import racing_experiment
+    research = state.get('research') or {}
+    if research.get('prompt_budget_block') and research['prompt_budget_block'] == prompt_budget_key(cfg, state):
+        return True
+    if racing_experiment.ready(state):
+        return racing_experiment.holding(cfg, state)
     from coach import racing_cycle, racing_damage_probe, racing_ghost_tasks, racing_mac, racing_reference
     current = racing_mac.focus_for(state)
     target = racing_cycle.research_focus(state,current)
@@ -471,6 +533,9 @@ def experiment_provider(store,game,state):
 
 
 def start_next(cfg,store):
+    from coach import upload_control
+    if upload_control.monitoring_only():
+        return
     global _child
     from coach import loop
     if active(store) or cfg.llm_provider=='unavailable':return
@@ -493,9 +558,10 @@ def start_next(cfg,store):
     work['_research_workspace']=str(folder/'state.json')
     focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
     target=focus
-    if game=='racing':
-        from coach import racing_cycle
-        target=racing_cycle.research_focus(state,focus)
+    if game == 'racing':
+        from coach import racing_cycle, racing_experiment
+        if not racing_experiment.ready(state):
+            target = racing_cycle.research_focus(state, focus)
     work['_candidate_focus']=copy.deepcopy(target)
     request={'id':identifier,'game':game,'status':'starting','started_epoch':time.time(),
         'started_at':datetime.now(timezone.utc).isoformat(),'session_id':session['id'],
@@ -503,7 +569,9 @@ def start_next(cfg,store):
         'plan_generation':state.get('improvement_plan_generation',0),
         'result_context':result_context(state,game)}
     if selection:request['provider_selection']=selection
-    if game=='racing':request['target_match_id']=target.get('match_id')
+    if game=='racing':
+        request['target_match_id']=target.get('match_id')
+        request['prompt_budget_key'] = prompt_budget_key(worker_cfg, state)
     write(folder/'input.json',work);write(Path(store)/'research/job.json',request)
     output=(folder/'worker.out').open('ab',buffering=0)
     try:
@@ -522,29 +590,40 @@ def start_next(cfg,store):
 def run_worker(folder):
     """No canonical state writes, no scheduled upload and no release-time alarm."""
     from coach import loop
+    from coach import upload_control
     from coach.config import load, worker_provider
     from coach.agx import Agx
+    from coach.omlx import OmlxPromptBudgetError
+    if upload_control.monitoring_only():
+        raise ValueError('Monitoring-only mode suspends research workers.')
     folder=Path(folder).resolve();store=loop.STATE
     if folder.parent!=(store/'research').resolve():raise ValueError('Invalid research workspace')
     state=read(folder/'input.json');current=job(store)
     if folder.name!=current.get('id'):raise ValueError('Research job identity mismatch')
     game=current['game'];started=time.monotonic();result={}
-    with (store/'research/worker.lock').open('a') as lock, worker_provider(current.get('provider_selection')):
+    with ((store/'research/worker.lock').open('a') as lock,
+          worker_provider(current.get('provider_selection')),
+          upload_control.publication_cycle(read_only=True)):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         try:
             cfg=load();client=Agx(cfg.base_url,cfg.account_key(game,'A'))
-            if game=='racing':
+            from coach import racing_experiment
+            evidence_driven = game == 'racing' and racing_experiment.ready(state)
+            if game=='racing' and not evidence_driven:
                 from coach import racing_evaluation, racing_mac, racing_reference
                 focus=state.get('_candidate_focus') or racing_mac.focus_for(state)
                 baseline=(state.get('session') or {}).get('baseline') or loop.session_baseline(state,played=True)
                 focus, baseline = racing_reference.comparison(state,focus,baseline)
                 racing_evaluation.prepare(state,focus,baseline)
                 loop.save_state(game,state)
-            if game=='racing' and loop.review_selected_racing_completion(cfg,state):pass
-            elif game=='racing' and loop.refresh_racing_draft(state):pass
+            if game=='racing' and not evidence_driven and loop.review_selected_racing_completion(cfg,state):pass
+            elif game=='racing' and not evidence_driven and loop.refresh_racing_draft(state):pass
             else:loop.manual_improve(cfg,game,state,client,request_id=current['id'],
                                     baseline_override=(state.get('session') or {}).get('baseline') if game=='racing' else None)
             result={'status':'completed'}
+        except OmlxPromptBudgetError as exc:
+            result = {'status': 'prompt_budget', 'error': str(exc),
+                      'block': current.get('prompt_budget_key') or prompt_budget_key(cfg, state)}
         except loop.fps_evaluation.EvidenceUnavailable as exc:
             result={'status':'waiting_evidence','error':str(exc)}
         except Exception as exc:

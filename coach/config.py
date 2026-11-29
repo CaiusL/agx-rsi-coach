@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_DAILY_UPLOADS = 5
+DEFAULT_RACING_PROMPT_BYTES = 24_000
 _worker_selection = ContextVar('worker_model_selection', default=None)
 
 
@@ -27,6 +28,7 @@ def worker_provider(selection):
 _KEYS = {
     "AGX_BASE_URL",
     "AGX_API_KEY",
+    "AGX_API_KEY_2", "AGX_API_KEY_3",
     "RACING_A_KEY",
     "RACING_B_KEY",
     "FPS_A_KEY",
@@ -44,6 +46,7 @@ _KEYS = {
     "LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "OPENAI_API_KEY",
     "LLM_TEMP", "LLM_TOP_P", "LLM_TOP_K", "LLM_TOKEN_FIELD", "LLM_SEND_SAMPLING", "LLM_FALLBACK_MODELS",
     "COUNTED_START_AT",
+    "RACING_PROMPT_BYTE_LIMIT", "RACING_CONTEXT_TOKENS", "RACING_TOKENIZER_PATH",
     "QWEN_API_KEY", "QWEN_BASE_URL", "QWEN_MODEL_1", "QWEN_MODEL_2",
 }
 
@@ -71,6 +74,9 @@ class Config:
     llm_send_sampling: bool = True
     llm_fallback_models: tuple[str, ...] = ()
     counted_start_at: str = ''
+    racing_prompt_byte_limit: int = DEFAULT_RACING_PROMPT_BYTES
+    racing_context_tokens: int | None = None
+    racing_tokenizer_path: str = ''
 
     def account_key(self, game: str, slot: str) -> str:
         specific = {
@@ -126,13 +132,17 @@ def load_service() -> Config:
                   omlx_url="", omlx_model="", omlx_key="")
 
 
+def _model_selection_path():
+    return ROOT / 'state/model_provider.json'
+
+
 def load(env_file: Path | None = None, *, selection: dict | None = None) -> Config:
     default_file=env_file is None
     values = _environment(env_file)
     if selection is None and default_file:
         selection = _worker_selection.get()
     if selection is None and default_file:
-        try:selection=json.loads((ROOT/'state/model_provider.json').read_text())
+        try:selection=json.loads(_model_selection_path().read_text())
         except (OSError,ValueError):selection=None
     if selection:
         if not isinstance(selection, dict):
@@ -185,6 +195,12 @@ def load(env_file: Path | None = None, *, selection: dict | None = None) -> Conf
     fallback_models = tuple(x.strip() for x in fallback.split(',') if x.strip())
     if 'LLM_FALLBACK_MODELS' not in values and local:
         fallback_models = ('Qwen3.8-27B-4bit','Qwen3.8-27B-DFlash2-4bit','mlx-community--Qwen3.5-2B-4bit')
+    racing_bytes = int(values.get('RACING_PROMPT_BYTE_LIMIT') or DEFAULT_RACING_PROMPT_BYTES)
+    racing_context = int(values['RACING_CONTEXT_TOKENS']) if values.get('RACING_CONTEXT_TOKENS') else None
+    if racing_bytes <= 0 or (racing_context is not None and racing_context <= 0):
+        raise ValueError('Racing byte and context-token budgets must be positive integers')
+    if racing_bytes > DEFAULT_RACING_PROMPT_BYTES and racing_context is None:
+        raise ValueError('Set RACING_CONTEXT_TOKENS when increasing RACING_PROMPT_BYTE_LIMIT')
     return Config(
         **_service_settings(values),
         # Retain these attributes for existing integrations and saved configurations.
@@ -195,4 +211,6 @@ def load(env_file: Path | None = None, *, selection: dict | None = None) -> Conf
         llm_provider=provider, llm_token_field=token_field,
         llm_send_sampling=values.get('LLM_SEND_SAMPLING', 'false' if provider == 'openai' else 'true').lower() in ('true','1','yes'),
         llm_fallback_models=fallback_models,
+        racing_prompt_byte_limit=racing_bytes, racing_context_tokens=racing_context,
+        racing_tokenizer_path=values.get("RACING_TOKENIZER_PATH", ""),
     )

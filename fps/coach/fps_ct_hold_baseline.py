@@ -12,29 +12,34 @@ CURRENT_FIXTURE = FIXTURE.with_name("fps_ct_hold_baseline_v2.json")
 SEAT = 7
 
 
-def _fixture_path(reference_sha=None):
-    if reference_sha and reference_sha == json.loads(CURRENT_FIXTURE.read_bytes())["reference_bundle_sha256"]:
+def _fixture_path(reference_sha=None, schema=None):
+    from coach import fps_plan
+
+    if (schema == fps_plan.TACTICAL_SCHEMA
+            or reference_sha in (fps_plan.CHECKED_DETOURS_SHA256, fps_plan.CT_RAMP_REJOIN_SHA256,
+                                 fps_plan.ML_FREE_SHA256)
+            or reference_sha and reference_sha == json.loads(CURRENT_FIXTURE.read_bytes())["reference_bundle_sha256"]):
         return CURRENT_FIXTURE
     return FIXTURE
 
 
-def fixture(reference_sha=None):
-    data = json.loads(_fixture_path(reference_sha).read_bytes())
+def fixture(reference_sha=None, schema=None):
+    data = json.loads(_fixture_path(reference_sha, schema).read_bytes())
     if data["schema"] != 1 or len(data["maps"]) != 5 or any(
             set(row["sites"]) != {"A", "B"} for row in data["maps"].values()):
         raise ValueError("Invalid approved CT hold fixture")
     return data
 
 
-def anchors(reference_sha=None):
+def anchors(reference_sha=None, schema=None):
     return {map_id: {site: (tuple(row["point"]), tuple(row["watch"]))
                      for site, row in table["sites"].items()}
-            for map_id, table in fixture(reference_sha)["maps"].items()}
+            for map_id, table in fixture(reference_sha, schema)["maps"].items()}
 
 
-def identity(reference_sha=None):
+def identity(reference_sha=None, schema=None):
     return {
-        "fixture_sha256": hashlib.sha256(_fixture_path(reference_sha).read_bytes()).hexdigest(),
+        "fixture_sha256": hashlib.sha256(_fixture_path(reference_sha, schema).read_bytes()).hexdigest(),
         "evaluator_sha256": hashlib.sha256(b"".join(Path(__file__).with_name(name).read_bytes()
             for name in ("fps_ct_hold_baseline.py", "fps_full_navigation.py", "fps_engine_sim.py", "fps_tactics.py"))).hexdigest(),
     }
@@ -48,10 +53,11 @@ def check(folder, package_identity):
     proof = {"bundle_sha256": package_identity["bundle_sha256"]}
     results = []
     try:
-        reference = fps_plan.plan_reference(fps_plan.MAP_SCHEMA)
+        schema = package_identity['schema']
+        reference = fps_plan.plan_reference(schema)
         reference_sha = reference.identity["bundle_sha256"]
-        data = fixture(reference_sha)
-        proof.update(identity(reference_sha), fixture_reference_package_sha256=data["reference_bundle_sha256"],
+        data = fixture(reference_sha, schema)
+        proof.update(identity(reference_sha, schema), fixture_reference_package_sha256=data["reference_bundle_sha256"],
                      maps={map_id: row["sha256"] for map_id, row in data["maps"].items()})
         if package_identity["reference"]["bundle_sha256"] != reference_sha:
             raise ValueError("Candidate is based on a different pinned CT controller")
@@ -59,7 +65,7 @@ def check(folder, package_identity):
         protected.pop("strategy.py", None)
         if protected != reference.identity["protected_sha256"]:
             raise ValueError("Packaged CT controller differs from the approved gameplay files")
-        expected = anchors(reference_sha)
+        expected = anchors(reference_sha, schema)
         proof["simulator_sha256"] = fps_engine_sim.manifest()
         records = {row["map"]["id"]: row for row in fps_engine_maps.maps()}
         wanted = {}

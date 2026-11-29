@@ -22,7 +22,7 @@ TIMEOUT = 90
 
 def check(game: str, code: str, strategy: dict, timeout: int = TIMEOUT, *, contract_only: bool = False,
           preserve_peek: bool = False, archive: bytes | None = None,
-          plan_only: bool = False) -> tuple[bool, str]:
+          plan_only: bool = False, study=None) -> tuple[bool, str]:
     """Return (passed, report). The report is written for the model, not for a human."""
     if game=='racing':
         from coach.racing_driver import is_snapshot,unpack,methods
@@ -55,7 +55,7 @@ def check(game: str, code: str, strategy: dict, timeout: int = TIMEOUT, *, contr
         try:
             if archive is None:
                 raise ValueError('Plan validation requires the exact candidate ZIP.')
-            identity = fps_plan.verify(archive, book=strategy)
+            identity = fps_plan.verify(archive, book=strategy, study=study)
             if identity['source_sha256'] != hashlib.sha256(code.encode()).hexdigest():
                 raise ValueError('Candidate source differs from the verified ZIP.')
         except (OSError, ValueError, TypeError) as exc:
@@ -82,6 +82,12 @@ def check(game: str, code: str, strategy: dict, timeout: int = TIMEOUT, *, contr
             flags.append('--preserve-peek')
         if plan_only:
             flags.append('--plan-only')
+        if study is not None:
+            provenance = study.identity['reference']
+            flags.extend(('--study-release', provenance['release_directory'],
+                          '--study-bundle', provenance['bundle_sha256'],
+                          '--study-version', provenance['agx_version_id'],
+                          '--study-submission', provenance['submission_id']))
         try:
             done = subprocess.run(
                 [sys.executable, "-I", str(GATE), str(root), *flags],

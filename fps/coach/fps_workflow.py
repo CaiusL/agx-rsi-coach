@@ -304,7 +304,8 @@ def _link_release(state,row):
 
 def reconcile_observations(state,focus,store):
     """Join completed own-seat exports to outcomes, including older retained summaries."""
-    from coach import match_retention
+    from coach import fps_plan_workflow, match_retention
+    fps_plan_workflow.remember_result(state, focus)
     rows=state.get('fps_observed_results') or []
     first=state.get('fps_attribution_schema')!=1
     if first:
@@ -354,8 +355,9 @@ def observe(state, summary, played):
     """Attach real outcomes once; an observed trial is not proof of causality."""
     facts=(summary.get('recording') or {}).get('facts') or {}
     if summary.get('status')!='succeeded' or not summary.get('match_id'):return
-    from coach import fps_code_quality
+    from coach import fps_code_quality, fps_plan_workflow
     fps_code_quality.observe(state,summary['match_id'])
+    fps_plan_workflow.remember_result(state, summary)
     if not facts:return
     existing={r['match_id']:r for r in state.get('fps_observed_results',[])}
     row={**existing.get(summary['match_id'],{}),'match_id':summary['match_id'],'created_at':summary.get('created_at'),

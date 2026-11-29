@@ -56,13 +56,13 @@ class SimulationTrainingTests(unittest.TestCase):
                 self.assertGreaterEqual(data['episode'].min(),0)
                 self.assertLess(data['episode'].max(),1024)
 
-    def test_simulation_runs_on_schedule_even_when_real_dataset_is_unchanged(self):
+    def test_historical_simulation_training_runs_only_when_requested(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(ml_data,'STORE',Path(tmp)),patch.object(hybrid_ml,'train_fps',return_value={'status':'collecting_matches'}),patch.object(hybrid_ml,'train_racing',return_value={'status':'collecting_matches'}),patch.object(sim_training,'train',return_value={'status':'trained_simulation_skill'}) as fit:
             ml_data.save_json(Path(tmp)/'config.json',{'enabled':True,'simulation_learning':True})
             hybrid_ml.train(force_simulation=True);hybrid_ml.train()
-            self.assertEqual(fit.call_count,2)
+            fit.assert_called_once()
             ml_data.save_json(Path(tmp)/'fps/sim_policy/report.json',{'trained_at':'2999-01-01T00:00:00+00:00'})
-            hybrid_ml.train();self.assertEqual(fit.call_count,2)
+            hybrid_ml.train();fit.assert_called_once()
 
 
 if __name__=='__main__':unittest.main()

@@ -83,7 +83,7 @@ class AnalysisMatchFocusTests(unittest.TestCase):
             'last':{'match_id':'older','created_at':'2026-11-16T00:13:00Z'}}}
         before=copy.deepcopy(state['B'])
         with patch.object(loop,'my_matches',return_value=([match],{})),patch.object(loop,'save_state'),\
-             patch.object(loop,'attach_standings'),patch.object(loop,'played_for_result',return_value=old),\
+             patch.object(loop,'attach_standings'),patch.object(loop.series,'played_book',return_value=old),\
              patch.object(loop.fps_workflow,'observe') as observe,patch.object(loop,'log_game') as log:
             loop.watch_manual_game(None,'fps',state,SimpleNamespace(api_key='test'))
         self.assertEqual(state['B']['last']['match_id'],'latest')

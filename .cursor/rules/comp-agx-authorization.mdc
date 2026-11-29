@@ -1,0 +1,13 @@
+---
+description: Separate local COMP development, candidate qualification and official AGX deployment
+alwaysApply: true
+---
+
+# COMP operation authorization
+
+Treat local harness development, local candidate qualification and official AGX deployment as three separately authorized operations.
+
+- Development covers local source and harness changes. Qualification covers local builds, replays, tests, evidence and reports. Authorization for either activity does not authorize any official upload or activation.
+- Before any official AGX write, require explicit authorization that covers the action and the intended package or version, agent/account and target window. Resolve any ambiguity with the operator before writing. Testing a bundle through AGX is an official upload.
+- Require separate explicit authorization for a hosted rollback and for any protected runtime pin change. Preserve approved rollback records and follow the current publication pause and monitoring controls.
+- In monitoring-only mode, use AGX read operations to collect results and evidence. Keep research, candidate selection and publication suspended until the operator authorizes a mode change.

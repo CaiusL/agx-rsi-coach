@@ -455,7 +455,7 @@ def check_fixed_map_plan(path, package_identity):
     """Run the exact plan archive in a fresh process with the fixed fixture."""
     from coach import fps_plan
 
-    reference = fps_plan.plan_reference(fps_plan.MAP_SCHEMA)
+    reference = fps_plan.plan_reference(package_identity.get('schema', fps_plan.MAP_SCHEMA))
     reference_sha = reference.identity["bundle_sha256"]
     expected = {**replay_identity(), "package_sha256": reference_sha}
     if package_identity["protected_sha256"] != reference.identity["protected_sha256"]:

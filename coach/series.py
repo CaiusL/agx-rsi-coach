@@ -1,5 +1,18 @@
 """Local counted-series numbering; platform IDs and trial evidence stay intact."""
 from datetime import datetime,timezone
+import re
+
+
+def played_identity(game, focus):
+    """Return the package fingerprint carried by this match's verified seat."""
+    trace = focus.get('training') or {}
+    version, source = trace.get('version_id'), trace.get('source_hash')
+    if (trace.get('status') == 'verified' and trace.get('game') == game
+            and trace.get('match_id') == focus.get('match_id') and trace.get('seat') == focus.get('seat')
+            and type(focus.get('seat')) is int and isinstance(version, str) and version
+            and isinstance(source, str) and re.fullmatch(r'[a-f0-9]{64}', source)):
+        return {'version_id': version, 'bundle_sha256': source, 'source': 'verified_own_seat'}
+    return None
 
 
 def played_bundles(state,game,focus,store=None):
@@ -103,7 +116,9 @@ def admitted(state,draft):
         receipt=attempt.get('activation_response') or {}
         if receipt.get('version_id'):provenance['version_id']=receipt['version_id']
         if attempt.get('bundle_sha256'):provenance['bundle_sha256']=attempt['bundle_sha256']
-        previous=[r for r in state.get('release_identities',[]) if r.get('draft_id')!=identity]
+        previous = [r for r in state.get('release_identities', [])
+                    if (r.get('version_id') != provenance['version_id'] if attempt.get('game') == 'racing'
+                        and provenance.get('version_id') else r.get('draft_id') != identity)]
         state['release_identities']=(previous+[provenance])[-100:]
     if not current:return
     number=version(state,identity)

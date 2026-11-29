@@ -26,6 +26,7 @@ START = (0., 0., 0.)
 GOAL = (8., 0., 0.)
 PASSAGE_X = 3.
 COLLIDER_REMOVAL_S = 3.4
+PLAYER_RECOVERY_LIMIT_S = 1.0
 LIP_WIDTH = .25
 LIP_DEPTH = 1.6
 PLAYER_HALF_WIDTH = .30
@@ -286,13 +287,19 @@ def _scenario(package, name, directory, fixture_book):
     elif first_crossing and name == 'walkable_ramp':
         crossed_expected = abs(first_crossing['y']) < .6 and first_crossing['z'] > .2
     elif first_crossing:
-        crossed_expected = first_crossing['s'] > COLLIDER_REMOVAL_S and contact_ticks >= 10
+        # The always-commanding control above proves the player blocks passage.
+        # The policy must witness contact and resume promptly after release.
+        # Counting a minimum number of repeated pushes rewards staying stuck.
+        crossed_expected = (contact_ticks > 0
+                            and COLLIDER_REMOVAL_S < first_crossing['s']
+                            <= COLLIDER_REMOVAL_S + PLAYER_RECOVERY_LIMIT_S)
     return {'scenario': name, 'ok': bool(valid_fixture and crossed_expected and first_entry is not None
                                        and not ordinary_jumps and not renewed),
             'map_sha256': map_sha, 'challenge_asset_sha256': asset_sha, 'fixture_valid': valid_fixture,
             'fixture_strategy_sha256': hashlib.sha256(render(strategy).encode()).hexdigest(),
             'low_static_ray_hit': low_ray_hit, 'straight_control_end': unobstructed, 'player_held_control_end': held,
             'player_blocked_decisions': contact_ticks, 'player_removed_s': COLLIDER_REMOVAL_S if held else None,
+            'player_recovery_limit_s': PLAYER_RECOVERY_LIMIT_S if held else None,
             'first_crossing': first_crossing, 'first_goal_entry_s': first_entry, 'jump_requests': ordinary_jumps,
             'static_approaches': episodes, 'renewed_static_attempts': renewed,
             'reported_static_contacts': list(static_contacts.values()), 'trace': trace}
@@ -341,8 +348,9 @@ def plan_preservation_identity(archive):
         'reset_seeds': {'standard': None, 'held_out': HELD_OUT_RESET_SEED},
         'challenge_maps': {name: fps_engine_maps.fingerprint(scenario_map(name)) for name in SCENARIOS},
     }
-    if candidate_identity['schema'] == fps_plan.MAP_SCHEMA:
-        common['ct_hold_fixture'] = fps_ct_hold_baseline.identity(reference.identity['bundle_sha256'])
+    if fps_plan.is_map_schema(candidate_identity['schema']):
+        common['ct_hold_fixture'] = fps_ct_hold_baseline.identity(reference.identity['bundle_sha256'],
+                                                                 candidate_identity['schema'])
     return {'candidate': candidate_identity,
             'reference_package_sha256': reference.identity['bundle_sha256'],
             'uploaded_reference_package_sha256': candidate_identity['reference']['bundle_sha256'],
@@ -360,7 +368,8 @@ def plan_preservation(archive, output):
     # Memoize the measurements by those inputs, independently of the submitted plans.
     common = identity['fixture_inputs']
     fixture_book = fps_preservation_plan.BOOK
-    hold_options = {'ct_holds': fps_ct_hold_baseline.anchors(identity['reference_package_sha256'])} \
+    hold_options = {'ct_holds': fps_ct_hold_baseline.anchors(identity['reference_package_sha256'],
+                                                           identity['candidate']['schema'])} \
         if 'ct_hold_fixture' in common else {}
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)

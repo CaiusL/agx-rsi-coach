@@ -19,6 +19,9 @@ def inputs(state, draft=None):
     focus = watched.get('last') or {}
     if draft is None:
         draft = state.get('draft') or {}
+    from coach import racing_experiment
+    if racing_experiment.applies(draft):
+        return None
     from coach.racing_cycle import preserves_latest
     if preserves_latest(draft, focus):
         return None

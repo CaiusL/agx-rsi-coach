@@ -37,6 +37,8 @@ def prepare(game,state,draft,*,archive=None):
         from coach import fps_plan_workflow
     if game=='fps' and fps_plan_workflow.is_plan(draft):
         blob,_=fps_plan_workflow.scope(draft,archive)
+    elif game == 'racing' and archive is not None:
+        blob = archive
     else:
         blob=build(game,draft['strategy'],draft.get('code'))
     folder=STORE/epoch/f'{prefix}-{identity[:12]}';folder.mkdir(parents=True,exist_ok=True)

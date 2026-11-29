@@ -6,10 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from coach import fps_context, fps_plan, fps_plan_workflow, fps_workflow, loop, release, series
 from coach.omlx import OmlxTransportError
 from tests.support import fps_state
-
 
 class FeedbackRecoveryTests(unittest.TestCase):
     def local_reference(self):
@@ -18,6 +19,7 @@ class FeedbackRecoveryTests(unittest.TestCase):
         except FileNotFoundError as exc:
             self.skipTest(f'Local admitted package inputs unavailable: {exc.filename}')
 
+    @pytest.mark.fps_archive
     def test_refinement_stages_a_validated_plan_without_stacking_repair_code(self):
         reference=self.local_reference()
         state=fps_state()
@@ -47,6 +49,7 @@ class FeedbackRecoveryTests(unittest.TestCase):
         self.assertIn('return 2',completed);self.assertIn('return recover()',completed)
         correction.assert_called_once();self.assertFalse(correction.call_args.kwargs['think'])
 
+    @pytest.mark.fps_archive
     def test_admitted_plan_basis_ignores_live_source_and_unpublished_repair(self):
         self.local_reference()
         reference=fps_plan.plan_reference()
@@ -96,6 +99,7 @@ class FeedbackRecoveryTests(unittest.TestCase):
             fps_workflow.record(state,draft,{'ok':False},False)
             self.assertEqual(state['fps_experiments'][-1]['hypothesis'],draft['strategy']['thesis'])
 
+    @pytest.mark.fps_archive
     def test_rejected_tactical_evidence_reaches_next_model_request_and_retains_incumbent(self):
         self.local_reference()
         state=fps_state()
@@ -117,7 +121,9 @@ class FeedbackRecoveryTests(unittest.TestCase):
         self.assertFalse(row['accepted']);self.assertEqual(row['lever'],'expect_site')
         self.assertEqual(row['result'],'less settled objective work')
         packet=json.loads(model.call_args.args[2][1]['content'])
-        self.assertEqual(packet['previous_paired_trials'],[row])
+        self.assertEqual(packet['previous_paired_trials'], [{
+            field: row[field] for field in ('source_match_id', 'lever', 'value', 'accepted', 'selection', 'gain', 'result')
+        }])
         self.assertEqual(state['draft'],incumbent)
 
     def test_backfill_results_without_rewinding_focus(self):

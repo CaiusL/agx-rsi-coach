@@ -23,8 +23,9 @@ from pathlib import Path
 from coach.config import ROOT, load, load_service
 from coach.omlx import TRACE, _trace, request_payload
 from coach import manual_jobs,series,hybrid_ml,improvement_queue,fps_code_quality,model_switch,awareness,racing_rules,validation_policy
-from coach import racing_retained
-from coach import release_preview, sessions
+from coach import racing_experiment, racing_retained
+from coach import release_preview, sessions, upload_control
+from coach import local_rsi
 
 STATE = ROOT / "state"
 WEB = Path(__file__).resolve().parent / "web"
@@ -205,7 +206,11 @@ def game_overview(game: str, state: dict) -> dict:
                          if r.get('match_id') == latest['last_match'] and r.get('draft_id')), {})
         if game == 'fps' and verified.get('played_name'):
             latest['name'] = verified['played_name']
-    return {'published': published, 'latest_match': latest}
+    overview = {'published': published, 'latest_match': latest}
+    if game == 'fps':
+        from coach import fps_runtime_identity
+        overview['runtime_identities'] = fps_runtime_identity.view(state, latest_record.get('last') or {}, STATE)
+    return overview
 
 
 def _epoch(value: str) -> float:
@@ -362,6 +367,20 @@ def _rounds(*, background: bool = False) -> dict:
     return data
 
 
+def fps_draft_release_blocker(state, draft):
+    from coach import fps_plan, fps_plan_workflow
+    from coach.loop import _operator_fps_revision
+
+    if fps_plan_workflow.is_plan(draft):
+        try:
+            fps_plan.require_protected_runtime(fps_plan_workflow.shared_agent_id(state), draft.get('fps_plan') or {})
+        except (OSError, ValueError) as exc:
+            return str(exc)
+    elif not _operator_fps_revision(draft):
+        return 'Draft predates the current FPS tactical release contract.'
+    return None
+
+
 def draft_view(state: dict) -> dict | None:
     draft = state.get("draft") or {}
     if not draft.get("strategy"):
@@ -396,6 +415,8 @@ def draft_view(state: dict) -> dict | None:
             "series_version":draft.get('series_version'),"release_files":draft.get('release_files'),
             "fields": {key: draft["strategy"].get(key) for key in fields if key in draft["strategy"]},
             "experiment": draft.get("experiment"),
+            "release_blocker": fps_draft_release_blocker(state, draft)
+            if game == 'fps' and draft.get('uploaded_id') != identity else None,
             "completion":completion,
             "speed_target_probe": (draft.get("assessment") or {}).get("speed_target_probe"),
             "revision": draft.get("revision") or 1, "ready": draft.get("ready", True),
@@ -406,19 +427,71 @@ def draft_view(state: dict) -> dict | None:
 def manual_result_view(state,game):
     result=state.get('manual_result') or {}
     if result.get('game')!=game:return None
+    if game == 'fps' and result.get('status') in ('waiting_runtime', 'waiting_evidence', 'no_candidate'):
+        from coach import fps_plan, fps_plan_workflow
+
+        hosted = (state.get('fps_planning') or {}).get('hosted_context') or {}
+        slot = state.get('B' if state.get('phase') == 'play_B' else 'A') or {}
+        focus = slot.get('last') or {}
+        trace = focus.get('training') or {}
+        if focus.get('match_id') and hosted.get('match_id'):
+            try:
+                pin = fps_plan.protected_runtime_pin(fps_plan_workflow.shared_agent_id(state)) or {}
+            except (OSError, ValueError):
+                pin = {}
+            if (result['status'] in ('waiting_evidence', 'waiting_runtime')
+                    and focus['match_id'] != hosted['match_id'] and pin and focus.get('status') == 'succeeded'):
+                package = series.played_identity('fps', focus)
+                if package is None:
+                    result = {**result, 'status': 'waiting_evidence',
+                              'reason': 'Waiting for the verified own-seat export of the latest FPS match.'}
+                elif (package['version_id'], package['bundle_sha256']) == (pin['agx_version_id'], pin['bundle_sha256']):
+                    counts = trace.get('counts') or {}
+                    if counts.get('fault_calls') or counts.get('empty_active_actions'):
+                        result = {**result, 'status': 'waiting_runtime',
+                                  'reason': 'The latest FPS replay records a runtime fault or empty live callbacks.'}
+                    else:
+                        result = {**result, 'status': 'evidence_ready',
+                                  'reason': f"Verified replay for protected FPS version {pin['agx_version_id'][:8]} is ready for research."}
+                else:
+                    identity = {'status': 'unattributed_export', 'version_id': package['version_id'],
+                                'source_hash': package['bundle_sha256']}
+                    previous = fps_plan_workflow.previous_match_reason(focus, pin)
+                    result = {**result, 'status': 'waiting_evidence' if previous else 'waiting_runtime',
+                              'reason': previous or fps_plan_workflow.runtime_mismatch_reason(identity, pin)}
+            elif (trace.get('status') == 'verified' and focus['match_id'] == hosted['match_id']
+                  and trace.get('sha256') == hosted.get('sha256') and pin.get('agx_version_id')
+                  and hosted.get('version_id') != pin['agx_version_id']):
+                previous = fps_plan_workflow.previous_match_reason(focus, pin)
+                if previous:
+                    result = {**result, 'status': 'waiting_evidence', 'reason': previous}
+                elif reason := fps_plan_workflow.runtime_mismatch_reason(hosted, pin):
+                    result = {**result, 'status': 'waiting_runtime', 'reason': reason}
     duplicate = (result.get('status') == 'no_candidate' and
                  set(result.get('blockers') or []) == {'duplicate_functional'})
-    if duplicate or result.get('status') in ('no_candidate', 'duplicate_skipped', 'waiting_evidence'):
+    if duplicate or result.get('status') in ('no_candidate', 'duplicate_skipped', 'waiting_evidence',
+                                              'waiting_runtime', 'evidence_ready'):
         from coach.loop import draft_id
         draft = state.get('draft') or {}
         result = {key:value for key,value in result.items() if key != 'retained_draft'}
         identity = draft.get('id')
         if (draft.get('ready') is True and draft.get('strategy') and identity and
                 result.get('draft_id') == identity and draft_id(draft) == identity):
+            published = draft.get('uploaded_id') == identity
+            release = next((r for r in (state.get('counted_series') or {}).get('releases', [])
+                            if r.get('draft_id') == identity), {})
+            receipt = state.get('release_attempt') or {}
+            platform_number = receipt.get('platform_number')
+            if not (published and receipt.get('game') == game and receipt.get('draft_id') == identity
+                    and receipt.get('stage') == 'published' and receipt.get('outcome') == 'complete'
+                    and type(platform_number) is int and platform_number > 0):
+                platform_number = None
             result = {**result, 'retained_draft': {
                 'id':identity, 'name':draft['strategy'].get('name'),
-                'series_version':draft.get('series_version'), 'revision':draft.get('revision'),
-                'ready':True, 'uploaded':draft.get('uploaded_id') == identity}}
+                'series_version':draft.get('series_version') or release.get('version'), 'revision':draft.get('revision'),
+                'platform_number':platform_number, 'ready':True, 'uploaded':published}}
+            if game == 'fps' and not published:
+                result['retained_draft']['release_blocker'] = fps_draft_release_blocker(state, draft)
             if duplicate:
                 result = {**result, 'status':'duplicate_skipped',
                           'reason':'This setup has already been evaluated in the current session.'}
@@ -456,6 +529,11 @@ def board() -> dict:
         phase = state.get("phase") or "play_A"
         slot = "B" if phase == "play_B" else "A"
         record = state.get(slot) or {}
+        racing_research = racing_experiment.view(state) if game == 'racing' and state.get('racing_research') else None
+        if racing_research is not None and _ui_cfg is not None:
+            from coach.loop import uploads_remaining
+            if key := _ui_cfg.account_key('racing', 'A'):
+                racing_research['uploads_remaining'] = uploads_remaining(_ui_cfg, key)
         games[game] = {
             **game_overview(game, state),
             "phase": phase, "generation": state.get("generation"),
@@ -470,12 +548,13 @@ def board() -> dict:
             "submission":release_preview.view(game,state),
             "next_draft":draft_view({**state,'draft':state.get('next_draft')}) if state.get('next_draft') else None,
             "research":state.get('research'),
-            "racing_rsi":state.get('racing_rsi') if game=='racing' else None,
+            "racing_rsi":state.get('racing_rsi') if game=='racing' and racing_research is None else None,
+            "racing_research": racing_research,
             "racing_retained_replay":racing_retained.current(state) if game=='racing' else None,
             "racing_selection":state.get('racing_selection') if game=='racing' else None,
             "session": session_view(state),
             "round_authority":state.get('round_authority'),"data_retention":state.get('data_retention'),
-            "ml_adviser":hybrid_ml.report(game),"validation_policy":validation_policy.view(game),
+            "ml_adviser": None,"validation_policy":validation_policy.view(game),
             "code_quality": fps_code_quality.view(state,
                 (state.get('draft') or {}).get('code') or record.get('code') or '') if game=='fps' else None,
             "manual_pending": (STATE / f"manual_improve_{game}.json").exists(),
@@ -484,16 +563,30 @@ def board() -> dict:
             "A": _slot(game,state.get('A') or {},(state.get('counted_series') or {}).get('starts_at')),
             "B": _slot(game,state.get('B') or {},(state.get('counted_series') or {}).get('starts_at')),
         }
+    try:
+        selected_key = upload_control.account_key(upload_control.target())
+        for game in games:
+            games[game]['upload_target_is_observed'] = bool(_ui_cfg and selected_key == _ui_cfg.account_key(game, 'A'))
+    except ValueError:
+        for game in games:
+            games[game]['upload_target_is_observed'] = False
     coach_pid=_coach_pid()
     pending={game:manual_jobs.read(STATE/f'manual_improve_{game}.json') for game in ('fps','racing')}
     from coach import continuous
     queue=improvement_queue.view(states,improvement_queue.read(),pending,coach_pid,research=continuous.view(STATE))
+    monitor = upload_control.monitoring_only()
     return {
         "at": time.time(),
+        "monitoring_only": monitor,
+        "local_rsi": {game: {**local_rsi.status(STATE, game), "enabled": upload_control.local_rsi_enabled(game)}
+                      for game in local_rsi.GAMES},
         "clock": datetime.now().astimezone().strftime("%H:%M:%S"),
         "events": events, "games": games, "rounds": _rounds(background=True),
         "coach_pid": coach_pid, "omlx": _omlx_models(),"improvement_queue":queue,
         "model_provider":model_switch.status(),
+        "upload_control":{**upload_control.read(), "monitoring_only": monitor,
+                          "runtime_ready":upload_control.runtime_ready(coach_pid),
+                          "account":upload_control.target(), "accounts":upload_control.accounts()},
     }
 
 
@@ -519,6 +612,7 @@ def context_bundle() -> dict:
             "racing_experiment": state.get("racing_experiment") if game == "racing" else None,
             "racing_assessment": state.get("racing_assessment") if game == "racing" else None,
             "racing_rsi": state.get("racing_rsi") if game == "racing" else None,
+            "racing_research": racing_experiment.view(state) if game == 'racing' and state.get('racing_research') else None,
             "racing_retained_replay": racing_retained.current(state) if game == "racing" else None,
             "racing_selection": state.get("racing_selection") if game == "racing" else None,
             "A": _slot(game, state.get("A") or {}),
@@ -720,6 +814,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "unauthorized"}, 401)
             return
         path = self.path.split("?", 1)[0]
+        local_action = path.rsplit('/', 1)[-1]
+        local_game = next((game for game in local_rsi.GAMES if path == f"/api/games/{game}/{local_action}"), None)
+        if local_action not in ('local-rsi', 'stop-local-rsi'):
+            local_game = None
+        if (upload_control.monitoring_only() and path != '/api/upload-control'
+                and not (local_game and (local_action == 'stop-local-rsi' or upload_control.local_rsi_enabled(local_game)))):
+            self.close_connection = True
+            self._json({"error": "Monitoring-only mode allows dashboard and evidence reads."}, 409)
+            return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -731,6 +834,24 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._json({"error": "invalid JSON"}, 400)
+            return
+        if local_game:
+            origin = self.headers.get("Origin")
+            if origin and origin != "http://" + self.headers.get("Host", ""):
+                self._json({"error": "Open the dashboard directly to control local RSI."}, 403)
+                return
+            if not isinstance(payload, dict) or payload.get("game") != local_game:
+                self._json({"error": "URL game and request game must match."}, 400)
+                return
+            try:
+                action = local_rsi.stop if local_action == 'stop-local-rsi' else local_rsi.start
+                job = action(STATE, local_game)
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 409)
+            except OSError:
+                self._json({"error": "Could not save the local RSI request."}, 500)
+            else:
+                self._json({"ok": True, **job}, 202)
             return
         if path == "/api/improve":
             self._handle_improve(payload)
@@ -746,6 +867,35 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'error':'The Mac sim could not prepare the proposal replay.'}, 422)
             else:
                 self._json(replay)
+            return
+        if path == '/api/upload-control':
+            origin = self.headers.get('Origin')
+            if origin and origin != 'http://' + self.headers.get('Host', ''):
+                self._json({'error':'Open the dashboard directly to change upload controls.'}, 403)
+                return
+            if not isinstance(payload, dict) or not (
+                (type(payload.get('paused')) is bool and 'account' not in payload)
+                or (isinstance(payload.get('account'), str) and 'paused' not in payload)
+            ):
+                self._json({'error':'Choose an upload account or whether uploads are paused.'}, 400)
+                return
+            monitoring = upload_control.monitoring_only()
+            if monitoring and payload.get('paused') is False:
+                self._json({'error':'The operator monitoring hold requires publication to stay paused.'}, 409)
+                return
+            if not monitoring and not upload_control.runtime_ready(_coach_pid()):
+                self._json({'error':'Restart the coach to activate upload controls.'}, 409)
+                return
+            try:
+                control = (upload_control.set_paused(payload['paused']) if 'paused' in payload
+                           else upload_control.select_account(payload['account']))
+            except ValueError as exc:
+                self._json({'error':str(exc)}, 400)
+                return
+            except OSError:
+                self._json({'error':'Could not save upload controls.'}, 500)
+                return
+            self._json({'ok':True, **control})
             return
         if path == '/api/model-provider':
             origin=self.headers.get('Origin')
@@ -817,13 +967,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'error': 'Choose FPS or Racing.'}, 400)
             return
         try:
+            upload_control.require_allowed()
             state = json.loads((STATE / f'{game}.json').read_text())
             result = upload_test.submit(load_service(), game, state, payload.get('draft_id'),
                                         payload.get('bundle_sha256'), payload.get('api_key'), payload.get('agent_id'))
         except AgxError as exc:
             error = f'AGX rejected the test request (HTTP {exc.status}).' if exc.status else 'Could not reach AGX or confirm the test bundle.'
             self._json({'error': error}, 502)
-        except ValueError as exc:
+        except (ValueError, upload_control.UploadsPaused) as exc:
             self._json({'error': str(exc)}, 400)
         except (OSError, KeyError, zipfile.BadZipFile):
             self._json({'error': 'The prepared submission ZIP or local upload ledger is unavailable.'}, 409)
@@ -836,13 +987,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "game must be racing or fps"}, 400)
             return
         try:
+            upload_control.require_allowed()
             state = json.loads((STATE / f"{game}.json").read_text())
             draft = draft_view(state)
             if not draft or not draft["ready"] or draft["id"] != selected_id:
                 self._json({"error": "Select the current validated draft before uploading."}, 409)
                 return
-            req = manual_jobs.enqueue(game, True, payload.get("request_id"), action="upload", draft_id=selected_id)
-        except ValueError as exc:
+            req = manual_jobs.enqueue(game, True, payload.get("request_id"), action="upload", draft_id=selected_id,
+                                      target_account=upload_control.target())
+        except (ValueError, upload_control.UploadsPaused) as exc:
             self._json({"error": str(exc)}, 409)
             return
         except OSError as exc:

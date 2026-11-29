@@ -1,4 +1,4 @@
-"""Bounded decision evidence from the verified own-seat replay of a loss."""
+"""Bounded decision evidence from verified own-seat decisions."""
 
 from math import atan2, degrees, dist, hypot, remainder, tau
 
@@ -6,20 +6,29 @@ from coach import fps_ct_hold_baseline
 from coach.public_match_data import rows
 
 SIDES = {'attack': 'T', 'defend': 'CT'}
-MAX_ROUNDS = 16
-PLAN_SIGNALS = {'default_site': ('T', None), 'expect_site': ('CT', None),
+PLAN_SIGNALS = {'default_site': ('T', 'exposed_opening'), 'expect_site': ('CT', 'exposed_opening'),
+                't_departure_delay_ticks': ('T', 'exposed_opening'),
+                'ct_departure_delay_ticks': ('CT', 'exposed_opening'),
                 'ct_rotate_quiet_seconds': ('CT', 'covered_quiet_at_hold_s'),
                 'ct_rotate_support_seconds': ('CT', 'first_other_site_ally_loss')}
 
 
 def available_choices(review, choices):
     return {lever: values for lever, values in choices.items()
-            if any(supports(lever, row) for row in review['own_live_lost_rounds'])}
+            if len(supporting_rounds(review, lever)) >= 2}
+
+
+def supporting_rounds(review, lever):
+    return [row['round'] for row in review['own_live_rounds'] if supports(lever, row)]
 
 
 def supports(lever, row):
     side, signal = PLAN_SIGNALS[lever]
-    return row.get('side') == side and (signal is None or bool(row.get(signal)))
+    if row.get('side') != side or not row.get(signal):
+        return False
+    if lever.startswith('ct_rotate_'):
+        return bool(row.get('late_plant_response'))
+    return True
 
 
 def contact_sample(summary, obs, me, action, seconds):
@@ -64,13 +73,14 @@ def contact_sample(summary, obs, me, action, seconds):
         contact.setdefault('first_fire_request_delay_s', duration)
 
 
-def loss_review(path, team, final_score, book, reference_sha=None):
+def match_review(path, team, final_score, book, reference_sha=None):
     rounds = {}
     map_ids = set()
     teammate_zones = {}
     current_round = None
     quiet_start = quiet_tick = None
-    holds = fps_ct_hold_baseline.anchors(reference_sha)
+    holds = fps_ct_hold_baseline.anchors(reference_sha, book.get('tactical_schema'))
+    map_sites = {}
     for row in rows(path):
         obs = row.get('observation') or {}
         index = obs.get('round_index')
@@ -79,6 +89,8 @@ def loss_review(path, team, final_score, book, reference_sha=None):
         map_id = obs.get('map_id')
         if map_id:
             map_ids.add(map_id)
+        if obs.get('map'):
+            map_sites = {site['id']: site for site in obs['map'].get('sites', [])}
         action = row.get('applied_action') or row.get('action') or {}
         me = obs.get('me') or {}
         if index != current_round:
@@ -97,6 +109,26 @@ def loss_review(path, team, final_score, book, reference_sha=None):
         first = summary.setdefault('first_live_tick', tick)
         seconds = round((tick - first) / 60, 2)
         contact_sample(summary, obs, me, action, seconds)
+        if abs(action.get('move_forward', 0)) + abs(action.get('move_right', 0)) > .1:
+            summary.setdefault('first_move_s', seconds)
+        hp = me.get('hp')
+        if isinstance(hp, (int, float)):
+            if hp < summary.get('_remaining_hp', hp):
+                summary.setdefault('first_damage_s', seconds)
+            summary['_remaining_hp'] = hp
+        if action.get('use') in ('plant', 'defuse'):
+            summary.setdefault('first_objective_request_s', seconds)
+        profile = book['map_profiles'].get(map_id) or {}
+        site = profile.get('default_site' if obs['side'] == 'attack' else 'expect_site')
+        position = tuple(me.get(axis, float('inf')) for axis in ('x', 'y', 'z'))
+        if obs['side'] == 'attack':
+            destination = map_sites.get(site) or {}
+            at_setup = destination.get('center') and dist(destination['center'], position) <= destination.get('radius', 4)
+        else:
+            hold = holds.get(map_id, {}).get(site)
+            at_setup = hold and dist(hold[0], position) <= .94
+        if at_setup:
+            summary.setdefault('first_opening_arrival_s', seconds)
         if summary['side'] == 'CT':
             bomb = obs.get('bomb') or {}
             if bomb.get('state') == 'planted':
@@ -106,7 +138,6 @@ def loss_review(path, team, final_score, book, reference_sha=None):
             home = (book['map_profiles'].get(map_id) or {}).get('expect_site')
             teammates = obs.get('teammates') or []
             hold = holds.get(map_id, {}).get(home)
-            position = tuple(me.get(axis, float('inf')) for axis in ('x', 'y', 'z'))
             quiet = (bomb.get('state') != 'planted' and not obs.get('visible') and not me.get('blind_ticks')
                      and hold and dist(hold[0], position) <= .94 and hypot(me.get('vx', 0), me.get('vy', 0)) < .5
                      and any(mate.get('alive') is True and mate.get('zone') == home for mate in teammates))
@@ -137,19 +168,42 @@ def loss_review(path, team, final_score, book, reference_sha=None):
     for index, summary in sorted(rounds.items()):
         before = summary.pop('opening_score')
         after = rounds[index + 1]['opening_score'] if index + 1 in rounds else final_score
-        if (isinstance(before, list) and isinstance(after, list) and len(before) == len(after) == 2
-                and after[1-team] == before[1-team] + 1 and after[team] == before[team]
-                and 'last_alive_s' in summary):
-            summary.pop('first_live_tick')
-            summary.pop('_first_contact_cursor', None)
-            samples.append(summary)
+        if ('last_alive_s' not in summary or not isinstance(before, list) or not isinstance(after, list)
+                or len(before) != 2 or len(after) != 2):
+            continue
+        if after[team] == before[team] + 1 and after[1-team] == before[1-team]:
+            summary['won'] = True
+        elif after[1-team] == before[1-team] + 1 and after[team] == before[team]:
+            summary['won'] = False
+        else:
+            continue
+        damage = summary.get('first_damage_s', float('inf'))
+        move = summary.get('first_move_s', float('inf'))
+        response = min(summary.get('first_fire_request_s', float('inf')),
+                       summary.get('first_objective_request_s', float('inf')),
+                       summary.get('first_opening_arrival_s', float('inf')))
+        summary['exposed_opening'] = move <= damage < response
+        # A rotation trigger alone does not establish a tactical weakness.
+        home = book['map_profiles'][map_id].get('expect_site')
+        plant = summary.get('first_observed_plant_site') or {}
+        summary['late_plant_response'] = (
+            not summary['won'] and plant.get('site') in ('A', 'B') and plant['site'] != home
+            and 'first_objective_request_s' not in summary
+        )
+        summary.pop('first_live_tick')
+        summary.pop('_first_contact_cursor', None)
+        summary.pop('_remaining_hp', None)
+        samples.append(summary)
     if not samples:
         return None
     return {'map_id': map_id, 'score': [final_score[team], final_score[1-team]],
-            'own_live_lost_rounds': samples[-MAX_ROUNDS:],
+            'own_live_rounds': samples,
             'measurement_limits': 'Times start at the first recorded live decision. Ally loss uses the last '
                 'observed coarse zone. A buy request is not a purchase receipt. First visibility is not first damage. '
                 'Covered quiet measures an observed stretch near the reviewed hold with coarse teammate coverage '
-                'and no visible enemy before planting. Pre-aim evidence uses the first visible target bearing and the '
+                'and no visible enemy before planting. Opening exposure means HP fell after the first movement '
+                'request and before the first fire or objective request. A pre-plant trigger followed by an '
+                'opposite-site lost plant with no own defuse request is a rotation investigation cue. '
+                'Pre-aim evidence uses the first visible target bearing and the '
                 'uninterrupted 20 Hz duration when exactly one enemy stays visible. A fire request is a command; '
                 'the public shot tick is separate.'}

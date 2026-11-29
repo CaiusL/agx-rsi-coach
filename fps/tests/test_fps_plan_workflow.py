@@ -5,8 +5,12 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import pytest
+
 from coach import fps_match_data, fps_plan, fps_plan_workflow, fps_top_frag, loop, release
 from coach.omlx import OmlxError
+
+pytestmark = pytest.mark.fps_archive
 
 
 def top_frag_focus(round_wins):
@@ -140,20 +144,22 @@ class FPSPlanWorkflowTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs == {'background': True} for call in reader.call_args_list))
 
 
-    def test_win_skips_top_frag_public_read_and_model(self):
+    def test_win_can_supply_public_evidence_to_the_legacy_planner(self):
         focus = top_frag_focus([13, 3])
-        reader, audit, model = Mock(), Mock(), Mock()
+        reader = Mock(return_value=focus['public_analysis'])
+        audit = Mock(side_effect=[None, fps_top_frag.planning_evidence(focus)])
+        model = Mock(return_value={'decision': 'no_change', 'reason': 'Insufficient actionable evidence'})
         self.mock(fps_match_data, 'read', reader)
         self.mock(fps_top_frag, 'planning_evidence', audit)
         self.mock(loop, 'chat_json', model)
 
         _, _, hosted, decision = fps_plan_workflow.propose(self.cfg, self.state, object(), focus)
 
-        self.assertEqual(decision, fps_plan_workflow.WIN_HOLD)
-        self.assertNotIn('top_frag_tactics', hosted)
-        reader.assert_not_called()
-        audit.assert_not_called()
-        model.assert_not_called()
+        self.assertEqual(decision, 'no_change')
+        self.assertIn('top_frag_tactics', hosted)
+        reader.assert_called_once()
+        self.assertEqual(audit.call_count, 2)
+        model.assert_called_once()
 
     def test_weapon_trial_preserves_the_accepted_site_and_binds_its_baseline(self):
         site_draft = self.make_draft()

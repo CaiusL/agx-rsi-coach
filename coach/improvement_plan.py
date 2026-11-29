@@ -117,6 +117,33 @@ def install(state, game, key, diagnosis):
             plan['jobs'].append({'id': str(len(plan['jobs']) + 1),
                 'title': str(artifact.get('change') or artifact.get('function') or 'Implement hypothesis')[:300],
                 'diagnosis': artifact, 'status': 'queued', 'attempts': 0, 'verdicts': []})
+    if game == 'racing':
+        from coach import racing_pit_witness, training
+        focus_row = focus(state)
+        trace = focus_row.get('training') or {}
+        for job in plan['jobs']:
+            artifact = job['diagnosis']
+            if 'methods' in artifact and 'parameters' in artifact:
+                continue  # Modern Racing uses the execution-level pit rules and optional witness evidence.
+            intent = ' '.join(str(artifact.get(k) or '') for k in ('change', 'hypothesis', 'objective'))
+            if not racing_pit_witness.cancellation({'strategy': {'thesis': intent}}):
+                continue
+            try:
+                raw, _ = training.paths('racing', trace['match_id'], trace['seat'])
+                anchor = racing_pit_witness.anchor(focus_row, raw)
+            except (OSError, KeyError, ValueError, TypeError):
+                anchor = {'status': 'unverified_official_trace'}
+            artifact['pit_request_witness'] = anchor
+            method = artifact.get('function') or artifact.get('method')
+            if 'pit' in (artifact.get('methods') or []):
+                method = 'Driver.pit'
+            if anchor.get('status') != 'verified' or method != 'Driver.pit':
+                reason = ('Official pit-request witness unavailable: ' + anchor['status'] if anchor.get('status') != 'verified'
+                          else 'Stop cancellation requires Driver.pit, not the pit approach speed cap.')
+                job.update(status='blocked', stage='planning', verdicts=[{'at': _now(), 'accepted': False,
+                    'reasons': [reason], 'semantic_lever': 'pit_request_cancellation', 'witness': anchor}])
+        if plan['jobs'] and not current(plan):
+            plan.update(status='waiting_result', reason='Pit-request job blocked by its official witness or wrong lever; waiting for new evidence or a different plan.')
     state['improvement_plan'] = plan
     return plan
 

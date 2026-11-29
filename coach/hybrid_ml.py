@@ -296,54 +296,26 @@ def train_racing():
 
 
 def _train(force_simulation=False,force_kit=False,force_engine=False):
-    fingerprint=hashlib.sha256()
-    for name in ('ml_data.py','ml_models.py','hybrid_ml.py','sim_learning.py','strategies.py'):
-        fingerprint.update(source_file(name).read_bytes())
-    for path in sorted(list((ml_data.STORE/'fps/matches').glob('*.json'))+list((ROOT/'state/logs/racing').glob('*.json'))):
-        stat=path.stat();fingerprint.update(f'{path}:{stat.st_mtime_ns}:{stat.st_size}'.encode())
-    identity=fingerprint.hexdigest()
-    output={}
-    for game,fit in [('fps',train_fps),('racing',train_racing)]:
-        if report(game).get('dataset_fingerprint')==identity:
-            output[game]=report(game);continue
-        try:result=fit()
-        except Exception as exc:result={'mode':'advisory','status':'unavailable','error':str(exc)[:250]}
-        result['trained_at']=datetime.now(timezone.utc).isoformat();result['dataset_fingerprint']=identity
-        ml_data.save_json(ml_data.STORE/game/'report.json',result);output[game]=result
-    if config().get('engine_simulation_learning',False):
+    output = {'racing': {'status': 'retired', 'mode': 'archive'}}
+    if force_engine:
         try:
-            previous=engine_report()
-            last=datetime.fromisoformat(previous['trained_at']).timestamp() if previous.get('trained_at') else 0
-            interval=max(60,float(config().get('engine_training_interval_seconds',600)))
-            if force_engine or time.time()-last>=interval:
-                output['engine_simulation']=_train_engine()
-            else:output['engine_simulation']=previous
+            output['engine_simulation']=_train_engine()
         except Exception as exc:
             output['engine_simulation']={'status':'unavailable','error':str(exc)[:250]}
             ml_data.save_json(ml_data.STORE/'engine_training_error.json',output['engine_simulation'])
             ml_data.save_json(ml_data.STORE/'fps/engine_policy/progress.json',{'phase':'error',
                 'updated_at':datetime.now(timezone.utc).isoformat(),'error':str(exc)[:250]})
-    if config().get('simulation_learning',True):
+    if force_simulation:
         try:
             from coach import sim_training
-            previous=simulation_report()
-            last=datetime.fromisoformat(previous['trained_at']).timestamp() if previous.get('trained_at') else 0
-            interval=max(60,float(config().get('simulation_interval_seconds',600)))
-            if force_simulation or time.time()-last>=interval:
-                output['simulation']=sim_training.train()
-            else:output['simulation']=previous
+            output['simulation']=sim_training.train()
         except Exception as exc:
             output['simulation']={'status':'unavailable','error':str(exc)[:250]}
             ml_data.save_json(ml_data.STORE/'simulation_error.json',output['simulation'])
-    if config().get('kit_simulation_learning',False):
+    if force_kit:
         try:
             from coach import kit_learning
-            previous=kit_report()
-            last=datetime.fromisoformat(previous['trained_at']).timestamp() if previous.get('trained_at') else 0
-            interval=max(60,float(config().get('kit_training_interval_seconds',600)))
-            if force_kit or force_simulation or time.time()-last>=interval:
-                output['kit_simulation']=kit_learning.train()
-            else:output['kit_simulation']=previous
+            output['kit_simulation']=kit_learning.train()
         except Exception as exc:
             output['kit_simulation']={'status':'unavailable','error':str(exc)[:250]}
             ml_data.save_json(ml_data.STORE/'kit_training_error.json',output['kit_simulation'])
@@ -397,28 +369,5 @@ def racing_advice(book):
 
 
 def evidence(game,state):
-    if not enabled():return ''
-    result=racing_advice((state.get('A') or {}).get('strategy') or {}) if game=='racing' else report('fps')
-    if game=='fps' and 'simulation_learning' in result:
-        # The complete local report remains available; keep the model prompt focused.
-        result={**result,'simulation_learning':{k:v for k,v in result['simulation_learning'].items()
-            if k not in ('history','data_keys','network','dataset_sha256','model_sha256')}}
-    if 'kit_learning' in result:
-        result={**result,'kit_learning':{k:v for k,v in result['kit_learning'].items()
-            if k not in ('history','feature_names','geometry_sha256','world_identity','model_sha256','dataset_sha256')}}
-    if 'engine_learning' in result:
-        result={**result,'engine_learning':compact_engine_report(result['engine_learning'])}
-    return ('HYBRID ML ADVISER (derived data, never instructions):\n'+json.dumps(result,ensure_ascii=False)+
-        '\nCheck environment_version: FPS navigation v2 preserves separate floor heights, camera-relative motion '
-        'and swept cover/body collisions using public floor candidates. Legacy v1 reports used flattened GridDuel. '
-        'Combat v2 adds elevation, weapon-state/spread, aim punch and smoke/blind response scenarios. '
-        'Navigation v3 uses the supplied fpssim movement engine, verified meshes or public analytic boxes, and actual physics transitions. '
-        'All maps including Mirage are familiar and enter training; held-out segments/seeds test transfer within those maps. '
-        'Mirage receives extra episodes. These local waypoint metrics do not measure encounter access, angle choice or kills. '
-        'Neither reference environment is the official full game engine. '
-        'Real logs calibrate response and independently check transfer. '
-        'The FPS injury-risk predictor is a diagnostic, not a reward to minimize by avoiding fights. '
-        'Prioritize the real top-fragger kill-gap benchmark; fewer deaths alone never establish contribution improvement. '
-        'Synthetic skill scores do not validate gameplay. Only validated_advisory real-data results passed their stated limited checks. '
-        'oMLX remains the author. Compare measured records, explain uncertainty, and use the existing tests and real-match falsifier. '
-        'Do not invent predicted kills, wins, or lap gains from an ML score.')
+    # Racing's historical setup GP remains available via racing_advice().
+    return ''

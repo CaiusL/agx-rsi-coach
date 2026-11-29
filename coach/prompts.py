@@ -135,33 +135,29 @@ EXPERIMENT RULES:
 
 def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback=None):
     map_plan = "map_profiles" in plan
+    coordinated = (
+        'Schema 4 permits an L2 pair only for default_site with t_departure_delay_ticks or expect_site with '
+        'ct_departure_delay_ticks. Cite the same hypothesis and explain in coordination why one change is insufficient. '
+        if "tactical_schema" in plan else ''
+    )
     scope = (
-        "Return a JSON object with map_id from hosted_context.loss_review and one changed field "
-        "from allowed_choices at top level, plus a short name, thesis, and evidence_rounds (one to three integers). "
-        "These are the only keys for an experiment. Limit name to 48 characters and thesis to 600 characters. "
-        "Put the falsifier inside thesis. Keys missing from allowed_choices lack matching evidence and are unavailable. "
-        "Cite own_live_lost_rounds on the same side as the change. Use the played settings as the comparison. "
-        "Name what happened in those rounds, the old and new setting, and an observable falsifier. "
-        "The quiet timer governs a covered departure after settling. The support timer is the window of eligibility "
-        "after an observed loss at the other site. Increasing it does not delay the first eligible departure. Both are pre-plant. "
-        "A quiet timer change requires cited covered_quiet_at_hold_s evidence. A support window change requires cited "
-        "first_other_site_ally_loss evidence. A plant notice or first visible contact alone does not support either timer. "
-        "For timer changes the paired trial measures checked commitment and guard behavior. It cannot predict retake wins. "
-        "Use these peek and pre-aim decision steps. "
-        "1. Match the played version, map, side and lost round. For T, compare the destination hold and checked "
-        "opposite-site angles in peek_preaim_plan for the opening taken. Consider the first exposed crossing, "
-        "even if it is before the site turn. For CT, compare arrival, cover and the reviewed watch bearing "
-        "against the route the enemy actually used in the replay. An approved hold can be outside the site. "
-        "2. Separate yaw error or damage before visibility from time spent tracking a continuously visible target "
-        "after contact. Read first_contact and the public first-shot tick together when available. Use reported "
-        "reload, visibility and readiness as constraints, and treat the staged approach times as comparisons only. "
-        "Do not add checks for corners without verified threat-lane evidence. "
-        "3. Change one allowed site or rotation setting only if the cited evidence supports a safer approach, "
-        "an earlier covered hold, or a legal rotation that still reaches the objective. Compare the same spawn, "
-        "side and role in paired trials. State what measured outcome would falsify the change. "
-        "A firing or tracking delay on its own belongs in manual review, with the contact replay as the witness. "
-        "The deployed buy policy is fixed. If the evidence calls for a gameplay source change, return "
-        '{"decision":"manual_review","reason":"component, observed evidence, and one test to reproduce it"}. '
+        "Return one JSON object with the map_id from hosted_context.match_review and one changed field "
+        "from allowed_choices. Include name (48 characters), thesis (600 characters), observed_weakness, "
+        "expected_improvement, falsifier, and evidence_rounds with two or three distinct verified round numbers. "
+        "Cite own_live_rounds from the appropriate side. Each field needs at least two supporting rounds. "
+        "A team win can contain the same actionable evidence as a loss. "
+        "Site and departure changes require recorded opening exposure after movement and before fire or objective work. "
+        "Each departure delay is measured in 60 Hz ticks from first live observation and gives way to contact or an urgent bomb state. "
+        "A quiet timer change requires covered quiet followed by an opposite-site lost plant without a defuse request. "
+        "A support-window change instead requires the same adverse outcome after an observed other-site ally loss. "
+        "The quiet timer governs covered departure after settling. The support timer sets the window of eligibility "
+        "after observed loss at the other site. Both are pre-plant. "
+        "Use verified own-seat observations and clearly attributed facts from completed public replays, including kills, damage, "
+        "first-contact timing, team coverage and objective actions. Survival alone conveys no contribution. "
+        "Use paired tests for commanded departure, arrival, and objective completion. Local trials alone cannot establish win gains. "
+        "If protected gameplay needs work, return decision manual_review with component, observed_weakness, "
+        "qualification_test, and one to three evidence_rounds. "
+        + coordinated
         if map_plan else
         "Return one JSON object with exactly one changed field from allowed_choices "
         "at top level, plus a short name and thesis. "
@@ -177,11 +173,11 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
             "against the same plant scenarios. The CT quiet and support fields are integer seconds that tune "
             "existing rotation triggers. Keep cover, local-contact, and reachable-route guards. "
             "The current plan is the settings to beat. "
-            "Change just the selected field and retain every other value. Use only public or verified own-seat evidence and never "
+            "Retain every value outside the declared tactical delta. Use only public or verified own-seat evidence and never "
             "treat a single hosted result as a paired comparison. If top_frag_tactics is available, use its observed "
             "site entries, bullet contact times, and purchases on the same map and side to form hypotheses. "
             "If round_situation is available, compare replay visibility, first damage, first shot and plant or "
-            "site notice within the same lost round. Convert ticks relative to seconds_zero_tick at physics_hz. "
+            "site notice within the same verified round. Convert ticks relative to seconds_zero_tick at physics_hz. "
             "Public replay leaves intent, private contact cues, exact quiet/support triggers, and affordability unknown. "
             "Head-hit and attributable headshot counts describe aim outcomes. Pre-aim and settled-fire measurements "
             "are descriptive proxies. A gap in aim outcomes alone cannot justify a site, rotation or buy change. "
@@ -189,12 +185,36 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
             "Confirm the decision and legal affordability through the existing paired local trials. "
             "Return {\"decision\":\"no_change\","
             "\"reason\":\"...\"} if the available choices do not warrant another experiment. "
-            "Executable code, arbitrary book fields, asset changes, and multiple changes are invalid."
+            "Executable code, arbitrary book fields, and asset changes are invalid."
         )},
         {"role": "user", "content": json.dumps({
             "current_plan": plan, "allowed_choices": choices, "hosted_context": evidence,
             "protected_reference_qualification": qualification,
             "previous_paired_trials": attempts, "validation_feedback": feedback,
+        }, ensure_ascii=False)},
+    ]
+
+
+def fps_measured_messages(map_id, baseline_plan, measured, attempts, qualification, feedback=None):
+    """Choose among candidates already measured by the paired evaluator."""
+    return [
+        {"role": "system", "content": (
+            "Select one tactical experiment for the admitted AGX FPS game policy from candidates that the "
+            "frozen paired evaluator already measured on the development split. You cannot invent a value: "
+            "choose one candidate_id whose safe flag is true, or return no_change with a reason. "
+            "Prefer candidates that add objective completions or defuses and report no lost completion, no "
+            "lost defuse and no rotation-guard failure. The median deltas are candidate minus reference; "
+            "negative is faster. A smaller measured set is not proof of match gains. If every candidate is "
+            "unsafe or no measured change is meaningful, return {\"decision\":\"no_change\",\"reason\":\"...\"}. "
+            "Otherwise return exactly {\"decision\":\"select\",\"candidate_id\":\"...\",\"name\":\"...\","
+            "\"thesis\":\"...\",\"expected_improvement\":\"...\",\"falsifier\":\"...\"} with name at most 48 "
+            "characters and the other fields at most 500 characters. State the observable decision the "
+            "candidate changes and how the paired trial would falsify its benefit."
+        )},
+        {"role": "user", "content": json.dumps({
+            "map_id": map_id, "baseline_plan": baseline_plan, "measured_candidates": measured,
+            "protected_reference_qualification": qualification,
+            "previous_measured_trials": attempts, "validation_feedback": feedback,
         }, ensure_ascii=False)},
     ]
 

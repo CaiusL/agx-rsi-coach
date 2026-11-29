@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from coach import continuous, fps_plan, fps_plan_workflow, loop, outcomes, sessions
+from coach import continuous, fps_plan_workflow, loop, outcomes, sessions
 from tests.test_draft_upload import state_for
 
 
@@ -12,7 +12,7 @@ def result(match_id, minute, round_wins, *, status='succeeded'):
             'team': 1, 'round_wins': round_wins}
 
 
-def test_win_holds_through_draw_and_failed_match_until_a_decisive_loss():
+def test_latest_deciding_win_is_identifiable_through_draw_and_failed_match():
     state = state_for()
     win = result('win', 1, [3, 13])
     draw = result('draw', 2, [12, 12])
@@ -31,27 +31,22 @@ def test_win_holds_through_draw_and_failed_match_until_a_decisive_loss():
     assert fps_plan_workflow.winning_match(state) is None
 
 
-def test_wins_skip_model_and_keep_the_working_plan(monkeypatch):
+def test_win_research_and_publication_are_independent(monkeypatch):
     state = state_for()
-    state['B']['last'] = result('win', 1, [3, 13])
+    focus = state['B']['last'] = result('win', 1, [3, 13])
     state['draft'] = {'id': 'retained', 'strategy': {'name': 'Reviewed plan'}, 'ready': True}
-    state['plan_ready'] = True
     draft = state['draft'].copy()
-    reference = Mock(side_effect=AssertionError('A win should hold before opening a package'))
-    model = Mock(side_effect=AssertionError('A win should hold before a model request'))
-    monkeypatch.setattr(fps_plan, 'plan_reference', reference)
-    monkeypatch.setattr(loop, 'chat_json', model)
+    propose = Mock(return_value=(None, 'NOTE FPS review found no actionable weakness.',
+                                 {'match_id': 'win'}, 'no_change'))
+    monkeypatch.setattr(fps_plan_workflow, 'propose', propose)
     monkeypatch.setattr(loop, 'save_state', Mock())
 
     loop.manual_improve(SimpleNamespace(), 'fps', state, None, request_id='manual')
-    assert state['manual_result']['reason'] == fps_plan_workflow.WIN_HOLD_REASON
+    propose.assert_called_once()
+    assert state['manual_result']['status'] == 'no_candidate'
     assert state['fps_planning']['hosted_context']['match_id'] == 'win'
-    assert loop.write_plan(SimpleNamespace(), 'fps', state, None, 'loss', {}) == (
-        'NOTE fps_plan_tactics: ' + fps_plan_workflow.WIN_HOLD_REASON)
     assert state['draft'] == draft
-    assert state['plan_ready']
-    reference.assert_not_called()
-    model.assert_not_called()
+    assert fps_plan_workflow.publication_issue(state, draft, focus)
 
 
 def session_dependencies(monkeypatch):
@@ -64,7 +59,7 @@ def session_dependencies(monkeypatch):
     monkeypatch.setattr('coach.fps_match_data.read', Mock(return_value={}))
 
 
-def test_timed_session_polls_before_planning_and_reopens_after_a_loss(monkeypatch):
+def test_timed_session_polls_before_planning_after_either_result(monkeypatch):
     session_dependencies(monkeypatch)
     state = state_for()
     now = datetime.now(timezone.utc)
@@ -80,40 +75,29 @@ def test_timed_session_polls_before_planning_and_reopens_after_a_loss(monkeypatc
     monkeypatch.setattr(loop, 'watch_manual_game', watch)
     monkeypatch.setattr(loop, 'manual_improve', planner)
 
-    assert loop.session_step(SimpleNamespace(), 'fps', state, object()) == fps_plan_workflow.WIN_HOLD_REASON
-    assert state['session']['attempts'] == 0
-    assert state['session']['no_progress'] == 0
-    planner.assert_not_called()
+    loop.session_step(SimpleNamespace(), 'fps', state, object())
+    assert state['session']['source_match'] == 'fresh-win'
+    planner.assert_called_once()
 
     state['session'].pop('evidence_poll_at')
     loop.session_step(SimpleNamespace(), 'fps', state, object())
     assert state['session']['source_match'] == 'fresh-loss'
-    assert state['session']['attempts'] == 1
-    planner.assert_called_once()
+    assert planner.call_count == 2
 
 
-def test_automatic_release_holds_a_pending_draft_after_a_win(monkeypatch):
-    session_dependencies(monkeypatch)
+def test_automatic_publication_needs_additional_evidence_after_a_win():
     state = state_for()
-    now = datetime.now(timezone.utc)
-    state['session'] = sessions.new({'start_at': (now + timedelta(minutes=11)).isoformat()}, now)
-    state['B']['last'] = result('win', 1, [3, 13])
-    state['draft'] = {'id': 'pending', 'ready': True, 'strategy': {'name': 'Pending plan'}}
-    upload = Mock()
-    monkeypatch.setattr(loop, 'upload_draft', upload)
-    monkeypatch.setattr(loop, 'stage_plan_b', upload)
-
-    assert loop.session_step(SimpleNamespace(), 'fps', state, object()) == fps_plan_workflow.WIN_HOLD_REASON
-    upload.assert_not_called()
-    assert state['draft']['id'] == 'pending'
-    assert sessions.stage(state['session'], now) == 'complete'
-
-    state.update(phase='refine', plan_ready=True, refine={'focus': state['B']['last']})
-    assert loop.refine_step(SimpleNamespace(), 'fps', state, None) == fps_plan_workflow.WIN_HOLD_REASON
-    upload.assert_not_called()
+    focus = state['B']['last'] = result('win', 1, [3, 13])
+    draft = {'publication': {'eligible': True, 'caution': True, 'source_match_id': 'win',
+                             'corroborated': False}, 'assessment': {'gain': True}}
+    assert fps_plan_workflow.publication_issue(state, draft, focus)
+    draft['publication']['corroborated'] = True
+    assert fps_plan_workflow.publication_issue(state, draft, focus) is None
+    draft['assessment']['gain'] = False
+    assert fps_plan_workflow.publication_issue(state, draft, focus)
 
 
-def test_win_hold_preserves_an_explicit_round_reservation(monkeypatch):
+def test_win_preserves_an_explicit_round_reservation(monkeypatch):
     session_dependencies(monkeypatch)
     state = state_for()
     now = datetime.now(timezone.utc)
@@ -130,14 +114,14 @@ def test_win_hold_preserves_an_explicit_round_reservation(monkeypatch):
     assert state['session']['status'] == 'uploaded'
 
 
-def test_worker_eligibility_does_not_queue_fps_after_a_win():
+def test_worker_eligibility_queues_fps_after_a_win():
     state = state_for()
     now = datetime.now(timezone.utc)
     state['session'] = sessions.new({'start_at': (now + timedelta(hours=1)).isoformat()}, now)
     state['session']['continuous_work'] = True
     state['draft'] = {'strategy': {'name': 'Reviewed plan'}}
     state['B']['last'] = result('win', 1, [3, 13])
-    assert not continuous.eligible(state, now, game='fps', expedited_repair=True)
+    assert continuous.eligible(state, now, game='fps', expedited_repair=True)
     assert continuous.eligible(state, now, game='racing')
     state['B']['last'] = result('loss', 2, [13, 3])
     assert continuous.eligible(state, now, game='fps')
