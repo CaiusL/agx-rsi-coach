@@ -464,8 +464,10 @@ def eligible(state,now=None,game=None,*,expedited_repair=False):
 
 def prompt_budget_key(cfg, state):
     from coach.omlx import racing_budget_settings
+    from coach.racing_experiment import AUTHORSHIP_CONTRACT
     return hashlib.sha256(json.dumps([
-        result_context(state, 'racing'), state.get('improvement_plan_generation', 0), racing_budget_settings(cfg)
+        result_context(state, 'racing'), state.get('improvement_plan_generation', 0),
+        racing_budget_settings(cfg), AUTHORSHIP_CONTRACT
     ], sort_keys=True).encode()).hexdigest()
 
 

@@ -282,6 +282,26 @@ class CompetitiveRSITests(unittest.TestCase):
         self.assertEqual(job['attempts'], 0)
         self.assertFalse(job.get('verdicts'))
 
+    def test_context_retrieval_block_preserves_strategy_allowances(self):
+        plan = self.plan('braking', 'highland', 'wet', ['brake_capacity'])
+        self.seed_parent(self.base, 'context-retrieval', plan)
+        cfg = SimpleNamespace(omlx_model='fixture', omlx_url='http://fixture.invalid', omlx_key='')
+        failure = racing_experiment.RacingContextError('unknown source reference')
+        with patch.object(racing_experiment, '_propose_plan', side_effect=failure):
+            with self.assertRaises(racing_experiment.RacingContextError):
+                racing_experiment.improve(cfg, self.state, None)
+        research = racing_experiment.data(self.state)
+        self.assertFalse(research['plan_attempts'])
+        with patch.object(racing_experiment, '_propose_plan', return_value=plan), \
+             patch.object(racing_experiment, '_implementation', side_effect=failure):
+            with self.assertRaises(racing_experiment.RacingContextError):
+                racing_experiment.improve(cfg, self.state, None)
+        self.assertEqual(len(research['plan_attempts']), 1)
+        self.assertFalse(research['experiments'])
+        job = improvement_plan.current(self.state['improvement_plan'])
+        self.assertEqual(job['attempts'], 0)
+        self.assertFalse(job.get('verdicts'))
+
     def test_research_recovers_and_bounds_same_evidence(self):
         plan = self.plan('braking', 'highland', 'wet', ['brake_capacity'])
         self.seed_parent(self.base, 'research', plan)

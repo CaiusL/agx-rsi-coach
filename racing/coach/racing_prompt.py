@@ -1,6 +1,8 @@
 """Small, source-bound evidence packets for Racing model calls."""
 
+import hashlib
 import json
+import re
 
 
 def compact_json(value):
@@ -140,11 +142,13 @@ def setup_messages(book, report, ledger):
 
 
 RETRIEVAL_RULE = (
-    'For detail, return {"decision":"inspect","references":["source:NAME","race:ID","experiment:ID","simulation:ID"]} '
-    'with up to four relevant references. A source index lists numbered parts for exact retrieval. '
-    'Use index:official:1 or index:experiments:1 to find retained records. Inspect race:ID:FIELD for one detailed race '
-    'field such as pace_comparison, or champion:strategy for the full setup. '
-    'At most two lookups are available. Keep evidence IDs and attribution in the final JSON.'
+    'Need context? Return ONLY {"decision":"inspect","references":["source:NAME"]} (1-4 refs). '
+    'List source via index:source:1, find literal symbols via search:source:TERM, read exact lines via '
+    'range:NAME:START-END (1-based, up to 60 lines/3000 bytes), or use listed source parts. '
+    'Read-only archive, not filesystem tools; only planned names may be edited. '
+    'Use index:official:1, index:experiments:1, race:ID:FIELD, experiment:ID:functional, '
+    'simulation:ID or champion:strategy for evidence. Respect context_lookups_remaining; '
+    'request new detail, not repeats. Return the required final JSON when sufficient.'
 )
 PACK_FRACTIONS = (.90, .75, .55, 0)
 
@@ -220,6 +224,18 @@ def source_records(sources):
                          'lines': len(lines), 'parts': references}
         lookup[ref] = source if len(parts) == 1 else indexes[name]
         lookup.update(zip(references, parts))
+    # Compact, paginated discovery is always addressable even if the packer
+    # omits the optional method/module indexes. Source identifiers are not paths.
+    entries = [(f'source:{name}', {
+        'signature': index['signature'][:120], 'lines': index['lines'],
+        'parts': len(index['parts']), 'sha256': index['sha256'],
+    }) for name, index in sorted(indexes.items())]
+    for offset in range(0, max(1, len(entries)), 10):
+        page = offset // 10 + 1
+        lookup[f'index:source:{page}'] = {
+            'entries': dict(entries[offset:offset + 10]),
+            'next': f'index:source:{page + 1}' if len(entries) > offset + 10 else None,
+        }
     return indexes, lookup
 
 
@@ -343,16 +359,94 @@ def evidence_records(research, track, weather, parent_sha, *, current=None):
     return [item for _, item in sorted(optional_items, key=lambda pair: pair[0], reverse=True)], lookup, adverse
 
 
+
+_SOURCE_NAME = r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*'
+_RANGE = re.compile(rf'range:({_SOURCE_NAME}):([1-9]\d*)-([1-9]\d*)', re.ASCII)
+_SOURCE_REF = re.compile(rf'source:({_SOURCE_NAME})', re.ASCII)
+
+
+def _source_text(name, lookup):
+    """Return only the canonical source already bound to this parent snapshot."""
+    value = lookup.get('source:' + name)
+    if isinstance(value, str):
+        return value, hashlib.sha256(value.encode('utf-8')).hexdigest()
+    if isinstance(value, dict):
+        parts = value.get('parts')
+        if isinstance(parts, list) and parts and all(isinstance(lookup.get(part), str) for part in parts):
+            return '\n'.join(lookup[part] for part in parts), value.get('sha256')
+    return None
+
+
+def _source_range(ref, lookup):
+    match = _RANGE.fullmatch(ref)
+    if match is None:
+        return None
+    name, first, last = match.groups()
+    name = name.removeprefix('Driver.')
+    text = _source_text(name, lookup)
+    if text is None:
+        return None
+    source, digest = text
+    lines = source.splitlines()
+    start, end = int(first), int(last)
+    if not 1 <= start <= end <= len(lines) or end - start + 1 > 60:
+        return None
+    block = '\n'.join(lines[start - 1:end])
+    if len(block.encode('utf-8')) > 3000:
+        return None
+    return {'reference': 'source:' + name, 'sha256': digest, 'start_line': start,
+            'end_line': end, 'total_lines': len(lines), 'source': block}
+
+
+def _source_search(term, lookup):
+    """Literal, bounded search over source records, with usable read references."""
+    if not 1 <= len(term) <= 80 or not term.strip() or not term.isprintable():
+        return None
+    needle = term.casefold()
+    hits = []
+    for ref in sorted(lookup):
+        match = _SOURCE_REF.fullmatch(ref)
+        if match is None:
+            continue
+        name = match.group(1)
+        text = _source_text(name, lookup)
+        if text is None:
+            continue
+        lines = text[0].splitlines()
+        for number, line in enumerate(lines, 1):
+            index = line.casefold().find(needle)
+            if index < 0:
+                continue
+            if len(hits) == 10:
+                return {'query': term, 'hits': hits, 'truncated': True}
+            # A preview is not an edit anchor. Retrieve exact source via read.
+            hits.append({'reference': ref, 'line': number,
+                         'preview': line[max(0, index - 50):index + 120],
+                         'read': f'range:{name}:{number}-{number}'})
+    return {'query': term, 'hits': hits, 'truncated': False}
+
+
 def resolve_references(references, lookup):
+    """Resolve known evidence or bounded source queries; never open user paths."""
     if not isinstance(references, list) or not 1 <= len(references) <= 4:
         return None
     details = {}
     for ref in references:
-        if not isinstance(ref, str) or len(ref) > 100:
+        if not isinstance(ref, str) or len(ref) > 100 or not ref.isprintable():
             return None
         if ref.startswith('source:Driver.'):
             ref = 'source:' + ref.removeprefix('source:Driver.')
-        if ref not in lookup:
+        elif ref.startswith('range:Driver.'):
+            ref = 'range:' + ref.removeprefix('range:Driver.')
+        if ref in lookup:
+            value = lookup[ref]
+        elif ref.startswith('range:'):
+            value = _source_range(ref, lookup)
+        elif ref.startswith('search:source:'):
+            value = _source_search(ref.removeprefix('search:source:'), lookup)
+        else:
             return None
-        details[ref] = lookup[ref]
+        if value is None:
+            return None
+        details[ref] = value
     return details

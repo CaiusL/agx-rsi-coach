@@ -11,7 +11,7 @@ from coach import continuous, upload_control
 GAMES = ('fps', 'racing')
 POLL_SECONDS = 15
 RETRY_SECONDS = 60
-RACING_WAIT_STAGES = {'authorship_exhausted', 'research_budget_exhausted', 'waiting_no_change'}
+RACING_WAIT_STAGES = {'authorship_exhausted', 'research_budget_exhausted', 'waiting_no_change', 'context_blocked'}
 RUNNING_STAGES = {'queued', 'running', 'waiting_evidence', 'waiting_round', 'retrying'} | RACING_WAIT_STAGES
 _lock = RLock()
 _evaluation_lock = Lock()
@@ -79,7 +79,13 @@ def _run_cycle(store, request, state, focus):
             check_enabled()
     except training.EvidenceUnavailable as exc:
         stage, verdict = 'need_evidence', {'match_id': match_id, 'reason': str(exc)}
-    except (OmlxPromptBudgetError, OmlxOutputBudgetError):
+    except OmlxPromptBudgetError as exc:
+        if game != 'racing' or exc.kind != 'context_retrieval':
+            raise
+        stage, verdict = 'context_blocked', {
+            'match_id': match_id, 'reason': str(exc) + ' Restart local RSI after changing the authoring inputs or model.',
+            'wait_state': 'context_blocked', 'more_work': False}
+    except OmlxOutputBudgetError:
         raise
     except OmlxTransportError as exc:
         stage, verdict = 'retrying', {'match_id': match_id, 'reason': str(exc)}

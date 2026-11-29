@@ -224,3 +224,108 @@ def test_larger_byte_cap_requires_a_separate_verified_context_setting():
     usage = racing_prompt.prompt_usage(cfg, [{'role': 'user', 'content': 'test'}], 12000)
     assert usage['estimated_input_tokens'] == usage['wire_bytes']
     assert omlx.racing_budget_issue(cfg, usage) is None
+
+
+def test_source_discovery_search_and_range_preserve_canonical_anchors():
+    long_source = '\n'.join(['def prepare_pace(self):'] +
+                            [f'    value_{n} = self.at({n})' for n in range(180)])
+    protected = 'def at(self, station):\n    return station'
+    indexes, lookup = racing_prompt.source_records({
+        'prepare_pace': long_source, 'at': protected,
+        'module.agent': 'def act(obs):\n    return driver.act(obs)\n',
+    })
+    catalog = racing_prompt.resolve_references(['index:source:1'], lookup)['index:source:1']
+    assert 'source:at' in catalog['entries']
+    assert 'source:module.agent' in catalog['entries']
+    assert len(indexes['prepare_pace']['parts']) > 1
+    hit = racing_prompt.resolve_references(['search:source:self.at'], lookup)['search:source:self.at']
+    assert len(hit['hits']) == 10 and hit['truncated']
+    first = hit['hits'][0]
+    block = racing_prompt.resolve_references([first['read']], lookup)[first['read']]
+    assert block['source'] == long_source.splitlines()[first['line'] - 1]
+    assert block['sha256'] == indexes['prepare_pace']['sha256']
+    alias = racing_prompt.resolve_references(['range:Driver.at:1-2'], lookup)
+    assert alias['range:at:1-2']['source'] == protected
+    assert racing_prompt.resolve_references(['search:source:nonexistent_symbol'], lookup)[
+        'search:source:nonexistent_symbol']['hits'] == []
+
+
+@pytest.mark.parametrize('refs', [
+    ['source:../../.env'], ['range:../secret:1-2'], ['file:/etc/passwd'],
+    ['range:prepare_pace:1-61'], ['range:prepare_pace:2-1'],
+    ['range:prepare_pace:0-1'], ['range:prepare_pace:1-99999'],
+    ['search:source:'], ['search:source:' + 'x' * 81],
+    ['source:at'] * 5, [None], 'source:at',
+])
+def test_source_lookup_rejects_unapproved_paths_and_invalid_requests(refs):
+    _, lookup = racing_prompt.source_records({
+        'at': 'def at(self):\n    return 0',
+        'prepare_pace': '\n'.join(['def prepare_pace(self):'] + ['    pass'] * 80),
+    })
+    assert racing_prompt.resolve_references(refs, lookup) is None
+
+
+def test_diagnosis_can_inspect_protected_method_without_authorizing_edits():
+    parent = {'bundle_sha256': 'a' * 64, 'id': 'exact-champion',
+              'code': racing_driver.snapshot(loop.runtime_code('racing'), racing_driver.baseline()),
+              'strategy': seed('racing')}
+    required, _, lookup = racing_experiment.diagnosis_context({}, {}, parent)
+    assert 'at' not in required['methods']
+    source = racing_prompt.resolve_references(['range:Driver.at:1-1'], lookup)
+    assert source['range:at:1-1']['source'].startswith('def at(')
+    assert 'source:module.agent' in lookup
+
+
+def test_multi_method_retrieval_exceeds_old_two_round_limit():
+    _, lookup = racing_prompt.source_records({'at': 'def at(self):\n    return 1',
+        'pace': 'def pace(self):\n    return self.at()'})
+    requests = ['index:source:1', 'search:source:self.at', 'range:pace:1-2', 'source:at']
+    replies = [{'decision': 'inspect', 'references': [ref]} for ref in requests]
+    replies.append({'name': 'fixture implementation'})
+    cfg = config()
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        assert racing_experiment._ask(cfg, 'racing · test', 'Rules', {'champion': 'exact'},
+                                     [], lookup, 3000, lookup_limit=4)['name'] == 'fixture implementation'
+    last = packet(provider.call_args_list[-1])
+    assert last['context_lookups_remaining'] == 0
+    assert set(last['requested_detail']) == set(requests)
+    for call in provider.call_args_list:
+        assert racing_prompt.prompt_usage(cfg, call.args[2], 3000)['wire_bytes'] <= 24000
+
+
+def test_invalid_reference_has_one_bounded_correction():
+    lookup = {'source:at': 'def at(self):\n    return 1'}
+    replies = [{'decision': 'inspect', 'references': ['source:missing']},
+               {'decision': 'inspect', 'references': ['source:at']},
+               {'decision': 'no_change', 'reason': 'Enough evidence'}]
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        assert racing_experiment._ask(config(), 'racing · test', 'Rules', {},
+                                     [], lookup, 3000)['decision'] == 'no_change'
+    assert 'Unknown or invalid' in packet(provider.call_args_list[1])['context_lookup_error']
+    assert 'context_lookup_error' not in packet(provider.call_args_list[2])
+    assert packet(provider.call_args_list[2])['requested_detail']['source:at'] == lookup['source:at']
+
+
+def test_repeated_lookup_is_operational_block_not_candidate_rejection():
+    reply = {'decision': 'inspect', 'references': ['source:at']}
+    with patch.object(racing_experiment, 'chat_json', return_value=reply) as provider:
+        with pytest.raises(racing_experiment.RacingContextError, match='already'):
+            racing_experiment._ask(config(), 'racing · test', 'Rules', {}, [],
+                                   {'source:at': 'def at(self):\n    return 1'}, 3000, lookup_limit=4)
+    assert provider.call_count == 3
+
+
+def test_overlarge_requested_detail_can_be_narrowed_without_dropping_prior_context():
+    lookup = {'source:large': 'x' * 30000, 'source:small': 'def small(self):\n    return 1'}
+    replies = [{'decision': 'inspect', 'references': ['source:large']},
+               {'decision': 'inspect', 'references': ['source:small']},
+               {'decision': 'no_change', 'reason': 'Enough evidence'}]
+    cfg = config()
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        racing_experiment._ask(cfg, 'racing · test', 'Rules', {'champion': 'exact'}, [],
+                               lookup, 3000, lookup_limit=3)
+    assert 'prompt budget' in packet(provider.call_args_list[1])['context_lookup_error']
+    assert packet(provider.call_args_list[-1])['requested_detail'] == {'source:small': lookup['source:small']}
+    assert all(packet(call)['champion'] == 'exact' for call in provider.call_args_list)
+    assert all(racing_prompt.prompt_usage(cfg, call.args[2], 3000)['wire_bytes'] <= 24000
+               for call in provider.call_args_list)

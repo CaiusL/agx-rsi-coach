@@ -439,7 +439,7 @@
     const localLabels = { queued: "Local RSI queued…", running: "Local RSI running…",
       waiting_evidence: "Waiting for new evidence", waiting_round: "Waiting for reserved round",
       authorship_exhausted: "Authorship allowance spent", research_budget_exhausted: "Research allowance spent",
-      waiting_no_change: "No change justified", retrying: "Waiting to retry oMLX", stopping: "Stopping local RSI…", stopped: "Local RSI stopped",
+      waiting_no_change: "No change justified", context_blocked: "Source context blocked", retrying: "Waiting to retry oMLX", stopping: "Stopping local RSI…", stopped: "Local RSI stopped",
       interrupted: "Local RSI interrupted", error: "Local RSI failed" };
     const tag = $(game + "State");
     if (g.busy) { tag.textContent = "reasoning"; tag.className = "tag busy"; tag.title = g.busy.text; }

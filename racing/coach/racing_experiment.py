@@ -13,7 +13,7 @@ from coach.omlx import OmlxError, OmlxPromptBudgetError, OmlxTransportError, cha
 
 SCHEMA = 1
 STATE_KEY = 'racing_research'
-AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v2'
+AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v3'
 OBJECTIVES = ('reliability', 'qualifying', 'race pace', 'sector losses', 'damage', 'braking',
               'cornering', 'acceleration', 'racing line', 'traffic', 'car setup', 'tyres',
               'pit strategy', 'energy', 'weather', 'launch')
@@ -344,12 +344,24 @@ def ready(state):
     return bool((state.get(STATE_KEY) or {}).get('champion') or (public.get('our_result') or {}).get('race_status'))
 
 
-def _ask(cfg, label, instructions, required, optional, lookup, max_tokens):
-    """Repack rejected inputs and service a bounded number of read-only context lookups."""
+class RacingContextError(OmlxPromptBudgetError):
+    """Bounded context retrieval failed before a strategy could be judged."""
+    kind = 'context_retrieval'
+
+    def __init__(self, detail):
+        super().__init__('Racing context retrieval blocked: ' + detail, repackable=False)
+
+
+def _ask(cfg, label, instructions, required, optional, lookup, max_tokens, *, lookup_limit=2):
+    """Service read-only source/evidence requests without spending strategy attempts."""
+    if not 1 <= lookup_limit <= 6:
+        raise ValueError('Racing context lookup limit must be between 1 and 6')
     instructions = instructions + ' ' + racing_prompt.RETRIEVAL_RULE
+    required = {**required, 'context_lookups_remaining': lookup_limit}
     seen = set()
     fraction_index = 0
-    for lookup_number in range(3):
+    corrected = False
+    for lookup_number in range(lookup_limit + 1):
         last_error = None
         for index in range(fraction_index, len(racing_prompt.PACK_FRACTIONS)):
             messages = racing_prompt.pack(cfg, instructions, required, optional, max_tokens,
@@ -372,15 +384,34 @@ def _ask(cfg, label, instructions, required, optional, lookup, max_tokens):
                 f'Racing could not repack this request into a distinct usable prompt. {last_error or ""}'.strip())
         if reply.get('decision') != 'inspect':
             return reply
+        if lookup_number == lookup_limit:
+            raise RacingContextError('lookup allowance exhausted without a final answer. '
+                                     'The current strategy job and evidence were retained.')
         details = racing_prompt.resolve_references(reply.get('references'), lookup)
-        if details is None:
-            raise OmlxError('Request up to four known Racing context references.')
         old = required.get('requested_detail', {})
-        if lookup_number == 2 or all(ref in old for ref in details):
-            raise OmlxPromptBudgetError('Racing used its context lookups without a final answer. '
-                                        'The evidence and current strategy job were retained.')
-        required = {**required, 'requested_detail': {**old, **details},
-                    'context_lookups_remaining': 1 - lookup_number}
+        error = None
+        if details is None:
+            error = 'Unknown or invalid reference. Use a listed source/record, a literal search, or a smaller line range.'
+        elif all(ref in old for ref in details):
+            error = 'The requested details are already present in requested_detail. Request new detail or return final JSON.'
+        else:
+            updated = {**required, 'requested_detail': {**old, **details},
+                       'context_lookups_remaining': lookup_limit - lookup_number - 1}
+            updated.pop('context_lookup_error', None)
+            try:
+                # Never silently discard prior exact anchors or send an oversized
+                # mandatory packet. Give one bounded opportunity to narrow it.
+                racing_prompt.pack(cfg, instructions, updated, [], max_tokens, fraction=0)
+            except OmlxPromptBudgetError:
+                error = 'Requested detail would exceed the remaining prompt budget. Use a narrower source range or record field.'
+            else:
+                required = updated
+                continue
+        if corrected:
+            raise RacingContextError(error + ' One context correction has already been used.')
+        corrected = True
+        required = {**required, 'context_lookup_error': error,
+                    'context_lookups_remaining': lookup_limit - lookup_number - 1}
     raise AssertionError('Racing context lookup loop did not terminate')
 
 
@@ -469,10 +500,17 @@ def diagnosis_context(state, focus, parent):
         research, track, weather, parent['bundle_sha256'], current=result.get('match_id'))
     if result.get('match_id'):
         lookup[f"race:{result['match_id']}"] = result
-    _, source = racing_driver.unpack(parent['code'])
+    wrapper, source = racing_driver.unpack(parent['code'])
     methods = racing_strategy.available_methods(parent['code'])
     nodes = racing_driver.methods(source)
-    _, sources = racing_prompt.source_records({name: ast.unparse(nodes[name]) for name in methods})
+    modules, _ = racing_driver.package_support(parent['code'])
+    # Read access is broader than edit access. Protected methods and dispatcher
+    # bindings may be inspected without becoming authorized implementation keys.
+    _, sources = racing_prompt.source_records({
+        **{name: ast.unparse(node) for name, node in nodes.items()},
+        **{'module.' + filename.removesuffix('.py'): body for filename, body in modules.items()},
+        'module.agent': wrapper,
+    })
     lookup.update(sources)
     lookup['champion:strategy'] = parent['strategy']
     previous = state.get('improvement_plan') or {}
@@ -541,7 +579,7 @@ def _propose_plan(cfg, state, focus, parent):
 
 
 def implementation_context(parent, plan, feedback, state=None, focus=None):
-    _, source = racing_driver.unpack(parent['code'])
+    wrapper, source = racing_driver.unpack(parent['code'])
     nodes = racing_driver.methods(source)
     methods = {}
     for name in plan['methods']:
@@ -552,7 +590,8 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
     modules, _ = racing_driver.package_support(parent['code'])
     module_sources = {'module.' + filename.removesuffix('.py'): body for filename, body in modules.items()}
     indexes, lookup = racing_prompt.source_records(
-        {**{name: ast.unparse(node) for name, node in nodes.items()}, **methods, **module_sources})
+        {**{name: ast.unparse(node) for name, node in nodes.items()}, **methods,
+         **module_sources, 'module.agent': wrapper})
     lookup['champion:strategy'] = parent['strategy']
     repair_fields = ('accepted', 'reasons', 'selected_draft_id')
     required = {'champion': racing_prompt.champion_summary(parent), 'plan': plan,
@@ -589,6 +628,12 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
             if isinstance(node, ast.Name) and 'module.' + node.id in module_sources:
                 callers.add('module.' + node.id)
     optional.extend(('source_index', name, indexes[name]) for name in sorted(callers))
+    # Give small direct dependencies proactively; larger dependencies remain
+    # discoverable and retrievable through their canonical parts or ranges.
+    for name in sorted(callers):
+        ref = 'source:' + name
+        if isinstance(lookup[ref], str):
+            optional.append(('source', ref, lookup[ref]))
     book = parent['strategy']
     profiles = book.get('weather_profiles') or {}
     track, weather = plan.get('track'), plan.get('weather')
@@ -684,8 +729,10 @@ def _implementation(cfg, parent, plan, feedback, state=None, focus=None):
         'units and caller state. No forbidden dependencies, including getattr/setattr; read only known legal fields. '
         'No files, global mutations or unauthorized methods. The harness installs scope guards and supplies math, np '
         'and declared module bindings. Preserve all planned keys on repair; correct the exact error from latest_repair. '
-        'Inspect numbered source parts for exact anchors or the rejected artifact reference. Do not guess missing source.',
-        required, optional, lookup, 12000)
+        'Use the canonical method source, not search previews or raw module indentation, for exact before/after anchors. '
+        'Inspect source parts/ranges or the rejected artifact reference. Do not guess missing source.',
+        required, optional, lookup, 12000,
+        lookup_limit=6 if len(methods) > 1 or plan.get('helpers') or plan.get('modules') else 4)
     return normalize_method_edits(artifact, methods)
 
 
