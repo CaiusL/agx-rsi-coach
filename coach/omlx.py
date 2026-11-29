@@ -79,10 +79,13 @@ def split_thinking(content: str) -> tuple[str, str]:
 
 
 class OmlxError(RuntimeError):
-    pass
+    kind = 'model_error'
+    retryable = False
 
 
 class OmlxJsonConflict(OmlxError):
+    kind = 'json_conflict'
+
     def __init__(self, fragments=(), separator='', suffix=''):
         super().__init__('oMLX returned multiple conflicting JSON objects')
         self.fragments = fragments
@@ -90,12 +93,43 @@ class OmlxJsonConflict(OmlxError):
         self.suffix = suffix
 
 
+class OmlxMalformedJsonError(OmlxError):
+    """A visible answer that was not one recoverable JSON object."""
+    kind = 'malformed_json'
+
+
+class OmlxTruncatedOutputError(OmlxMalformedJsonError):
+    """A structured answer cut off at its output allowance."""
+    kind = 'truncated_output'
+
+
 class OmlxTransportError(OmlxError):
     """Transient model-service connectivity/quota failure, not candidate quality."""
+    kind = 'transport'
+    retryable = True
+
+
+class OmlxConnectionError(OmlxTransportError):
+    kind = 'connection'
+
+
+class OmlxHttpError(OmlxTransportError):
+    kind = 'http'
+
+    def __init__(self, detail, *, status_code=None):
+        super().__init__(detail)
+        self.status_code = status_code
+
+
+class OmlxServerError(OmlxHttpError):
+    kind = 'http_server'
+    retryable = True
 
 
 class OmlxPromptBudgetError(OmlxTransportError):
     """Local or provider input limit, before a candidate can be judged."""
+    kind = 'input_overflow'
+    retryable = False
 
     def __init__(self, detail, *, remote=False, repackable=True):
         super().__init__(detail)
@@ -105,12 +139,31 @@ class OmlxPromptBudgetError(OmlxTransportError):
 
 class OmlxOutputBudgetError(OmlxTransportError):
     """A thinking call reached its budget with a recoverable analysis artifact."""
+    kind = 'output_budget'
+    retryable = True
+
     def __init__(self, reasoning, *, call_id=None, finish_reason=None, usage=None):
         super().__init__("Model exhausted its output budget before producing a visible answer")
         self.reasoning = reasoning
         self.call_id = call_id
         self.finish_reason = finish_reason
         self.usage = usage or {}
+
+
+class OmlxOutputExhaustedError(OmlxTransportError):
+    """A direct call spent its visible-output allowance without a usable answer."""
+    kind = 'output_budget'
+    retryable = True
+
+    def __init__(self, *, call_id=None, finish_reason=None, usage=None):
+        super().__init__("Model exhausted its output budget before producing a visible answer")
+        self.call_id = call_id
+        self.finish_reason = finish_reason
+        self.usage = usage or {}
+
+
+class OmlxEmptyResponseError(OmlxTransportError):
+    kind = 'empty_response'
 
 
 def request_payload(cfg, model, messages, max_tokens, sampling=None, think=False, stream=False):
@@ -173,6 +226,23 @@ def racing_usage(cfg, payload, wire_bytes):
     return {'wire_bytes': wire_bytes, 'input_tokens': tokens,
             'estimated_input_tokens': wire_bytes if context is not None and tokens is None else None,
             'output_tokens_reserved': output, 'context_tokens': context}
+
+
+def prompt_usage(cfg, model, messages):
+    """Byte size now and real tokens when the configured local tokenizer supports it."""
+    wire = json.dumps(messages, ensure_ascii=False).encode('utf-8')
+    path = getattr(cfg, 'racing_tokenizer_path', '')
+    tokenizer = (racing_tokenizer(path) if path and model == getattr(cfg, 'omlx_model', None)
+                 and getattr(cfg, 'llm_provider', 'omlx') == 'omlx' else None)
+    tokens = None
+    if tokenizer is not None:
+        try:
+            rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            tokens = len(tokenizer.encode(rendered, add_special_tokens=False))
+        except Exception:
+            pass
+    return {'prompt_bytes': len(wire), 'input_tokens': tokens,
+            'estimated_input_tokens': None if tokens is not None else len(wire)}
 
 
 def racing_budget_issue(cfg, usage):
@@ -295,14 +365,17 @@ def _complete(
             body = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
-        overflow = racing and _racing_context_rejection(exc.code, detail)
+        overflow = _racing_context_rejection(exc.code, detail)
         _trace({"event": "error", "id": call_id, "at": time.time(), "source": "coach",
                 "label": label or "coach", "model": model, "seconds": round(time.time() - started, 1),
-                "error": f"HTTP {exc.code}: {detail}", **({'error_kind': 'prompt_budget'} if overflow else {})})
+                "error": f"HTTP {exc.code}: {detail}", "status_code": exc.code,
+                **({'error_kind': 'prompt_budget'} if overflow else {})})
         if overflow:
-            raise OmlxPromptBudgetError(f'Model rejected the Racing input budget (HTTP {exc.code}): {detail}', remote=True) from exc
+            raise OmlxPromptBudgetError(f'Model rejected the input budget (HTTP {exc.code}): {detail}',
+                                        remote=True) from exc
         # An HTTP failure produced no model reply for the candidate evaluator.
-        raise OmlxTransportError(f"Model API HTTP {exc.code}: {detail}") from exc
+        error = OmlxServerError if exc.code == 429 or exc.code >= 500 else OmlxHttpError
+        raise error(f"Model API HTTP {exc.code}: {detail}", status_code=exc.code) from exc
     except (ValueError, urllib.error.URLError, OSError, IncompleteRead) as exc:
         reason = getattr(exc, 'reason', str(exc))
         permission_denied=isinstance(reason,OSError) and reason.errno in (errno.EPERM,errno.EACCES)
@@ -312,7 +385,7 @@ def _complete(
         _trace({"event": "error", "id": call_id, "at": time.time(), "source": "coach",
                 "label": label or "coach", "model": model, "seconds": round(time.time() - started, 1),
                 "error": detail,"error_kind":"permission_denied" if permission_denied else "transport_error"})
-        raise OmlxTransportError(f"Could not read the model API response: {detail}") from exc
+        raise OmlxConnectionError(f"Could not read the model API response: {detail}") from exc
     try:
         choice = body["choices"][0]
         message = choice["message"]
@@ -349,7 +422,9 @@ def _complete(
                 "reasoning_recovery_available":bool(think and exhausted and thought)})
         if think and exhausted and thought:
             raise OmlxOutputBudgetError(thought,call_id=call_id,finish_reason=finish_reason,usage=usage)
-        raise OmlxTransportError(error)
+        if exhausted:
+            raise OmlxOutputExhaustedError(call_id=call_id,finish_reason=finish_reason,usage=usage)
+        raise OmlxEmptyResponseError(error)
     _trace({
         "event": "done", "id": call_id, "at": time.time(), "source": "coach", "label": label or "coach",
         "model": model, "think": think, "sampling": sampling or {}, "max_tokens": max_tokens,
@@ -406,9 +481,12 @@ def _parse_json(content: str) -> dict:
     try:
         parsed, end = json.JSONDecoder().raw_decode(text,start)
     except json.JSONDecodeError as exc:
-        raise OmlxError(f"oMLX JSON failed: {exc}: {text[:300]}") from exc
+        message = f"oMLX JSON failed: {exc}: {text[:300]}"
+        if exc.pos >= len(text) - 2 and not text.rstrip().endswith(('}', ']', '"')):
+            raise OmlxTruncatedOutputError(message) from exc
+        raise OmlxMalformedJsonError(message) from exc
     if not isinstance(parsed, dict):
-        raise OmlxError("oMLX JSON was not an object")
+        raise OmlxMalformedJsonError("oMLX JSON was not an object")
     # A valid object followed by prose or an identical repeated object is safe.
     # Conflicting alternatives must be resolved by the model, never guessed here.
     tail=text[end:]

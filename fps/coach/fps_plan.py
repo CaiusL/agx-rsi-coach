@@ -520,6 +520,10 @@ def plan_reference(schema: int = SCHEMA, *, directory: Path = _REFERENCE,
     return admitted if schema == ADMITTED_SCHEMA else _versioned_reference(admitted)
 
 
+def _plan_anchor(schema: int, study: Reference | None) -> Reference:
+    return plan_reference(schema) if study is None else plan_reference(schema, study=study)
+
+
 def release_reference(directory: Path, *, expected_bundle: str, expected_version: str,
                       expected_submission: str) -> Reference:
     """Verify an admitted-but-inactive release bundle as an offline study reference.
@@ -595,7 +599,7 @@ def _validated(book: dict, uploaded: dict, schema: int) -> dict:
 def validate_book(book: dict, *, study: Reference | None = None) -> dict:
     """Validate the complete book and return the effective plan fields."""
     schema = _schema(book)
-    anchor = plan_reference(schema, study=study)
+    anchor = _plan_anchor(schema, study)
     return _effective(_validated(book, anchor.book, schema), schema)
 
 
@@ -649,14 +653,14 @@ def changed_map_fields(base: dict, candidate: dict) -> tuple[str, tuple[str, ...
 
 def changed_lever(base_book: dict, candidate_book: dict, *, study: Reference | None = None) -> str:
     schema = _schema(base_book)
-    uploaded = plan_reference(schema, study=study).book
+    uploaded = _plan_anchor(schema, study).book
     return _one_lever(_validated(base_book, uploaded, schema), _validated(candidate_book, uploaded, schema), schema)
 
 
 def apply_proposal(base_book: dict, proposal: dict, *, study: Reference | None = None) -> dict:
     """Apply one structured change and preserve dormant book fields verbatim."""
     schema = _schema(base_book)
-    uploaded = plan_reference(schema, study=study).book
+    uploaded = _plan_anchor(schema, study).book
     base = _validated(base_book, uploaded, schema)
     if is_map_schema(schema):
         choices = plan_choices(schema)
@@ -710,7 +714,7 @@ def _checked(blob: bytes, anchors: tuple[Reference, ...], book: dict | None = No
 
 def _anchors(blob, book=None, study=None):
     if book is not None:
-        return (plan_reference(_schema(book), study=study),)
+        return (_plan_anchor(_schema(book), study),)
     # The literal book selects its schema. Historical verification can run
     # with its own pinned inputs even when the current package is unavailable.
     try:
@@ -721,7 +725,7 @@ def _anchors(blob, book=None, study=None):
             schema = _schema(_literal_book(archive.read(info)))
     except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, RuntimeError) as exc:
         raise ValueError("Invalid FPS plan ZIP or missing strategy") from exc
-    return (plan_reference(schema, study=study),)
+    return (_plan_anchor(schema, study),)
 
 
 def verify(blob: bytes, *, book: dict | None = None, digest: str | None = None,
@@ -738,7 +742,7 @@ def read_book(blob: bytes, *, study: Reference | None = None) -> dict:
 def build(book: dict, *, source: str | bytes | None = None, study: Reference | None = None) -> bytes:
     """Render a plan and transplant it into the verified uploaded package."""
     schema = _schema(book)
-    anchor = plan_reference(schema, study=study)
+    anchor = _plan_anchor(schema, study)
     candidate = _validated(book, anchor.book, schema)
     if isinstance(source, str):
         source = source.encode("utf-8")

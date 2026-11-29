@@ -427,6 +427,9 @@ def draft_view(state: dict) -> dict | None:
 def manual_result_view(state,game):
     result=state.get('manual_result') or {}
     if result.get('game')!=game:return None
+    if result.get('research_status'):
+        from coach import fps_plan_lifecycle
+        result = {**result, 'research_status_summary': fps_plan_lifecycle.summary(result['research_status'])}
     if game == 'fps' and result.get('status') in ('waiting_runtime', 'waiting_evidence', 'no_candidate'):
         from coach import fps_plan, fps_plan_workflow
 

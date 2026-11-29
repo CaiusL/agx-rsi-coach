@@ -114,7 +114,82 @@ class PlanEvidenceTests(unittest.TestCase):
                 self.assertIsNone(probe["reference"]["commitment"])
                 self.assertEqual(verdict["summary"]["rotation_guard_failures"], [])
 
-    def test_weapon_preferences_emit_side_specific_legal_purchases(self):
+    def test_rotation_objective_cases_separate_measured_and_decision_only_evidence(self):
+        reference = fps_plan.plan_reference()
+        verdict = self.evaluate("ct_rotate_quiet_seconds", 16, reference=reference, records=self.borgo())
+        rows = {row["scenario"]: row for row in verdict["rotations"]}
+        measured = rows["quiet_covered"]
+        self.assertEqual(measured["evidence_level"], "L3")
+        for arm in ("reference", "candidate"):
+            objective = measured[arm]["objective"]
+            self.assertEqual(objective["status"], "completed")
+            self.assertTrue(objective["objective_completed"])
+            self.assertGreater(objective["fuse_margin_s"], 0)
+            self.assertEqual(objective["fuse_seconds"], fps_plan_evidence.ROTATION_FUSE_SECONDS)
+            self.assertIsNotNone(objective["phase_s"]["commit_latency_s"])
+            self.assertIsNotNone(objective["phase_s"]["travel_after_reveal_s"])
+        self.assertGreater(measured["candidate"]["objective"]["fuse_margin_s"],
+                           measured["reference"]["objective"]["fuse_margin_s"])
+        decision_only = rows["quiet_uncovered"]
+        self.assertEqual(decision_only["evidence_level"], "L2")
+        for arm in ("reference", "candidate"):
+            self.assertIsNone(decision_only[arm]["objective"])
+        outcomes = verdict["summary"]["rotation_outcomes"]
+        self.assertEqual(len(outcomes["objective_cases"]), 3)
+        self.assertEqual(len(outcomes["decision_only_cases"]), 6)
+        self.assertEqual(outcomes["fuse_margin_delta_s"][f"{measured['map_id']}:quiet_covered"], 2.0)
+        self.assertEqual(verdict["summary"]["evidence_level"], "L3")
+        self.assertEqual(verdict["evidence"]["level"], "L3")
+        self.assertTrue(verdict["evidence"]["levels"]["L4_contextual"].startswith("blocked"))
+
+        support = self.evaluate("ct_rotate_support_seconds", 7, reference=reference, records=self.borgo())
+        support_rows = {row["scenario"]: row for row in support["rotations"]}
+        released = support_rows["support_contact_release"]
+        self.assertTrue(released["decision_changed"])
+        self.assertEqual(released["evidence_level"], "L3")
+        self.assertIsNone(released["reference"]["objective"]["phase_s"]["commit_latency_s"])
+        candidate = released["candidate"]["objective"]
+        self.assertFalse(candidate["objective_completed"])
+        self.assertEqual(candidate["status"], "fuse_expired")
+        self.assertEqual(candidate["fuse_margin_s"], 0.0)
+        self.assertIsNone(candidate["first_near_after_reveal_s"])
+        self.assertEqual(support["summary"]["rotation_outcomes"]["failed"],
+                         [f"{released['map_id']}:support_contact_release"])
+        self.assertEqual(support["summary"]["rotation_outcomes"]["lost_defuses"], [])
+
+    def test_tight_fuse_expires_retakes_after_the_declared_deadline(self):
+        reference = fps_plan.plan_reference()
+        candidate = fps_plan.build(fps_plan.apply_proposal(reference.book, {"expect_site": "B"}))
+        verdict = fps_plan_evidence.evaluate(reference.bundle, candidate, lever="expect_site",
+                                             records=self.borgo(), retake_fuse_seconds=16)
+        self.assertEqual(verdict["status"], "measured")
+        self.assertEqual(verdict["retake_fuse_seconds"], 16)
+        case = next(row for row in verdict["cases"] if row["role"] == "defender")
+        for arm in ("reference", "candidate"):
+            site = case[arm]["selected_site"]
+            other = "B" if site == "A" else "A"
+            held = case[arm]["retakes"][site]
+            far = case[arm]["retakes"][other]
+            self.assertEqual(held["fuse_seconds"], 16)
+            self.assertTrue(held["objective_completed"], held)
+            self.assertFalse(held["fuse_expired"])
+            self.assertEqual(held["fuse_margin_s"], round(16 - held["elapsed_s"], 3))
+            self.assertTrue(far["fuse_expired"], far)
+            self.assertFalse(far["objective_completed"])
+            self.assertEqual(far["elapsed_s"], 16.0)
+            self.assertEqual(far["fuse_margin_s"], 0.0)
+            self.assertIn("fuse_expired", far["issues"])
+        normal = self.evaluate("expect_site", "B", reference=reference, records=self.borgo())
+        normal_case = next(row for row in normal["cases"] if row["role"] == "defender")
+        for arm in ("reference", "candidate"):
+            site = normal_case[arm]["selected_site"]
+            other = "B" if site == "A" else "A"
+            far = normal_case[arm]["retakes"][other]
+            self.assertTrue(far["objective_completed"], far)
+            self.assertFalse(far["fuse_expired"])
+            self.assertGreater(far["fuse_margin_s"], 0)
+            self.assertEqual(far["fuse_margin_s"], round(40 - far["elapsed_s"], 3))
+
         reference = fps_plan.plan_reference()
         for field, value, case in (
             ("t_primary", "mac10", "attack:full_budget"),

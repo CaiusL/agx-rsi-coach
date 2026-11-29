@@ -167,6 +167,14 @@ class CompetitiveRSITests(unittest.TestCase):
             racing_experiment.observe(self.state, focus)
         return focus
 
+    def test_empty_extension_lists_in_the_artifact_are_accepted(self):
+        plan = self.plan('steering echo', 'crossover', 'dry', ['steering'])
+        artifact = {'name': 'echo extension lists',
+                    'methods': {'steering': 'def steering(self):\n    return max(-.7, min(.7, self.o["self"]["steer"]))'},
+                    'helpers': [], 'modules': []}
+        candidate = racing_strategy.apply(self.base, plan, artifact)
+        self.assertIn('def steering', candidate['code'])
+
     def test_three_generations_and_stale_supported_branch(self):
         import ast
         braking = self.plan('braking', 'highland', 'wet', ['brake_capacity', 'tracking_error'],

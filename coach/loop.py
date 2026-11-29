@@ -813,12 +813,16 @@ def session_step(cfg, game, state, client):
             session['status'] = 'improving'
         plan=state.get('fps_planning') or {}
         if plan.get('decision') in fps_plan_workflow.DEFERRED and plan.get('context')==fps_plan_workflow.planning_context(cfg,state):
-            if (plan.get('hosted_context') or {}).get('status') == fps_plan_workflow.RUNTIME_HOLD:
+            hosted = plan.get('hosted_context') or {}
+            if hosted.get('status') == fps_plan_workflow.RUNTIME_HOLD:
                 session['status'] = fps_plan_workflow.RUNTIME_HOLD
                 save_state(game, state)
                 return plan['report']
-            session['status']='waiting_evidence';save_state(game,state)
-            return 'FPS planning waits for a new experiment. The selected release stays scheduled.'
+            wait = hosted.get('research_status') or fps_plan_workflow.fps_plan_lifecycle.wait_state(
+                plan.get('decision'), hosted)
+            session['status'] = wait['state']
+            save_state(game, state)
+            return 'FPS research ' + fps_plan_workflow.fps_plan_lifecycle.summary(wait)
     if game=='fps' and stage=='stalled' and not session.get('continuous_work'):
         # Repeated rejection should trigger a fresh, spaced diagnosis, not end
         # improvement for the entire round. Release/cutoff stages take priority.
@@ -1759,11 +1763,15 @@ def manual_fps_plan(cfg, state, client, request_id):
     if candidate:
         state['draft'] = candidate
     selected = state.get('draft') or {}
+    wait = (fps_plan_workflow.fps_plan_lifecycle.wait_state(decision, hosted)
+            if decision in fps_plan_workflow.DEFERRED else None)
     state['manual_result'] = {
         'game': 'fps', 'action': 'improve', 'request_id': request_id,
         'status': 'waiting_runtime' if hosted.get('status') == fps_plan_workflow.RUNTIME_HOLD else (
             'waiting_evidence' if decision == 'need_evidence' else
+            'inference_blocked' if decision == 'inference_blocked' else
             'no_upload' if candidate else 'duplicate_skipped' if decision == 'duplicate' else 'no_candidate'),
+        'research_status': wait,
         'reason': hosted.get('reason'),
         'draft_id': selected.get('id'), 'revision': selected.get('revision'),
         'name': (selected.get('strategy') or {}).get('name'), 'candidate_ready': bool(selected.get('ready')),
@@ -1860,6 +1868,40 @@ def _fps_peek_required(snapshot):
 def _operator_fps_revision(snapshot):
     revision = snapshot.get('harness_revision') or {}
     return snapshot.get('author') == 'codex' and revision.get('user_authorized') is True
+
+
+def modern_activation(state, current):
+    """A selected modern RSI draft keeps its own publication receipts on activation."""
+    from coach import racing_experiment
+    selected = state.get('draft') or {}
+    return bool(racing_experiment.applies(selected) and selected.get('id') == current)
+
+
+def legacy_activation_issue(state, record, current, game, slot, release_id, persist):
+    """Apply legacy admission only to legacy Racing candidates."""
+    if game != 'racing' or slot != 'B' or release_id is not None or modern_activation(state, current):
+        return False
+    if state.get('racing_baselines_initialized'):
+        from coach import racing_mac
+        selected = state.get('draft') or {}
+        issue = racing_mac.release_issue(state, selected, racing_mac.focus_for(state))
+        if selected.get('id') != current or issue:
+            log('racing: legacy activation retained by the one-change Mac release check')
+            return True
+    if record.get('rsi_pending') or state.get('plan_ready') is True:
+        from coach import racing_evaluation
+        focus = (state.get('_candidate_focus') or (state.get('B') or {}).get('last') or
+                 (state.get('A') or {}).get('last') or {})
+        baseline = {'strategy': state['A']['strategy'], 'code': state['A'].get('code') or runtime_code(game)}
+        passed, report = racing_evaluation.admit(state, record, baseline, focus)
+        state['racing_rsi_upload'] = {'candidate_key': current, 'source_match_id': focus.get('match_id'),
+                                      'passed': passed, 'report': report,
+                                      'at': datetime.now(timezone.utc).isoformat()}
+        persist(game, state)
+        if not passed:
+            log('racing: automatic RSI upload retained by evaluation: ' + report.splitlines()[-1])
+            return True
+    return False
 
 
 def _fps_runtime_inputs(code, strategy):
@@ -3677,24 +3719,8 @@ def ensure_live(cfg, game, state, client, slot: str, shared: bool, regenerate_on
                     log(f'fps {slot}: local activation record predates the protected runtime: {exc}')
                     return False
             return True
-    if game == 'racing' and slot == 'B' and release_id is None and state.get('racing_baselines_initialized'):
-        from coach import racing_mac
-        selected = state.get('draft') or {}
-        issue = racing_mac.release_issue(state, selected, racing_mac.focus_for(state))
-        if selected.get('id') != current or issue:
-            log('racing: legacy activation retained by the one-change Mac release check')
-            return False
-    if game=='racing' and slot=='B' and release_id is None and (record.get('rsi_pending') or state.get('plan_ready') is True):
-        from coach import racing_evaluation
-        focus=state.get('_candidate_focus') or (state.get('B') or {}).get('last') or (state.get('A') or {}).get('last') or {}
-        baseline={'strategy':state['A']['strategy'],'code':state['A'].get('code') or runtime_code(game)}
-        passed,report=racing_evaluation.admit(state,record,baseline,focus)
-        state['racing_rsi_upload']={'candidate_key':current,'source_match_id':focus.get('match_id'),
-            'passed':passed,'report':report,'at':datetime.now(timezone.utc).isoformat()}
-        persist(game,state)
-        if not passed:
-            log('racing: automatic RSI upload retained by evaluation: '+report.splitlines()[-1])
-            return False
+    if legacy_activation_issue(state, record, current, game, slot, release_id, persist):
+        return False
     if game == 'racing':
         from coach import racing_traffic_release
         selected = state.get('draft') or {}

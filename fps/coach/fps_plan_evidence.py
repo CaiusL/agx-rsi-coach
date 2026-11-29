@@ -7,13 +7,12 @@ import hashlib
 import io
 import json
 import math
-import statistics
 import sys
 import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
-from coach import fps_engine_maps, fps_engine_sim, fps_plan
+from coach import fps_engine_maps, fps_engine_sim, fps_plan, fps_plan_metrics
 from coach.fps_live_budget import HELPERS, _load
 from coach.fps_tactics import base_observation
 from coach.gate_fps import action_error
@@ -40,14 +39,27 @@ ROTATION_CASES = (
     "other_site_loss", "teammate_stays_alive", "no_confirmed_loss", "local_contact_delays_support",
     "support_expires_in_contact",
 )
+ROTATION_OBJECTIVE_CASES = (
+    "quiet_covered", "other_site_loss", "local_contact_delays_support", "support_contact_release",
+)
+ROTATION_DEFUSE_SECONDS = 5.
+ROTATION_DECISION_SECONDS = .05
+ROTATION_FUSE_SECONDS = 40.
 LIMITS = (
     "Local controlled callbacks with an exact package on each arm. Site rollouts have no opponents. "
     "The chosen site is evaluated against the same map, seat and reset as the reference. "
     "Both CT opening arms face the same A and B planted-bomb reveals at a fixed tick. "
     "Each reveal starts from that arm's settled opening endpoint and replays the same own-observation prefix. "
-    "Rotation probes hold the supplied own pose fixed and report commitment and movement commands. "
+    "Rotation decision probes hold the supplied own pose fixed and report commitment and movement commands; "
+    "objective rotation probes apply the supplied movement simulator from the first emitted movement and time a "
+    "closed-loop retake of the other site, including defuse work, after the same plant reveal on both arms. "
+    "The declared fuse is enforced: work that would end after fuse expiry is not counted as a completed objective. "
+    "Objective rotation outcomes depend on when the plant lands relative to the emitted route; a plant during a "
+    "long leg is measured as-is and does not generalize to every plant tick. "
+    "Retention scenarios carry no planted-bomb evidence, so they remain decision-only. "
     "Buy pairs assume spawn buy-region eligibility and compare legal purchases and retained cash. "
-    "Cash, weapon and armor tradeoffs do not establish match gains."
+    "Cash, weapon and armor tradeoffs do not establish match gains. "
+    "Fuse margins are measured against a declared simulator fuse, not an official round deadline."
 )
 
 
@@ -123,6 +135,7 @@ def _objective_metrics(outcome, case):
         "status", "reason", "error", "arrived", "elapsed_s", "first_near_goal_s",
         "route_arrived", "route_arrival_s", "objective_completed", "objective_work_s", "max_consecutive_objective_work_s",
         "prompt_completion", "end_position", "end_distance_m", "reset_delta_m", "blocked_motion_s",
+        "fuse_expired", "fuse_margin_s", "issues",
     )
     metrics = {key: outcome[key] for key in keys if key in outcome}
     start_distance = math.dist(case["start"], case["goal"])
@@ -131,7 +144,7 @@ def _objective_metrics(outcome, case):
     return metrics
 
 
-def _opening_run(policy, world, lane, role, nav):
+def _opening_run(policy, world, lane, role, nav, *, fuse_seconds=ROTATION_FUSE_SECONDS):
     _init(policy, lane["seat"])
     probe = _OpeningProbe(policy, world.map["sites"], record_opening=role == "defender")
     outcome = nav.run_case(world, lane, probe)
@@ -166,10 +179,13 @@ def _opening_run(policy, world, lane, role, nav):
             "start": start, "yaw": probe.last_me["yaw"], "start_tick": DEFUSE_REVEAL_TICK,
             "target": bomb_site, "goal": goal, "radius": site.get("radius", 4.),
             "mode": "retake", "waypoints": waypoints, "graph_distance_m": length,
-            "has_kit": "hold_watch" not in lane,
+            "has_kit": "hold_watch" not in lane, "fuse_ticks": int(fuse_seconds * 60),
         }
         defuse = nav.run_case(world, followup, _OpeningProbe(policy, world.map["sites"]))
         retakes[bomb_site] = {**reveal, "start": start, "yaw": followup["yaw"],
+                             "fuse_seconds": fuse_seconds,
+                             "fuse_margin_s": (defuse.get("fuse_margin_s")
+                                               if defuse.get("status") == "measured" else None),
                              **_objective_metrics(defuse, followup)}
     return result
 
@@ -288,7 +304,7 @@ def _buy_cases(policies, plans):
     return rows
 
 
-def _rotation_fixture(scenario, plans):
+def _rotation_fixture(scenario, plans, *, fuse_seconds=ROTATION_FUSE_SECONDS):
     quiet = [plan.get("ct_rotate_quiet_seconds", 18) * 60 for plan in plans.values()]
     support = [plan.get("ct_rotate_support_seconds", 5) * 60 for plan in plans.values()]
     loss_tick = START_TICK + 3 * 60
@@ -303,11 +319,20 @@ def _rotation_fixture(scenario, plans):
         # Let the 2-second local-contact guard elapse exactly at the
         # shorter support deadline. Both arms see the same allied loss.
         blind_until = loss_tick + min(support) - 2 * 60 + 3
+    # One plant reveal, one second after the decision window closes on both
+    # arms, so the measured retake follows the emitted commitment instead of
+    # pre-empting the commitment probe itself.
+    reveal_tick = None
+    if scenario in ROTATION_OBJECTIVE_CASES:
+        reveal_tick = end_tick + 60
+    fuse_end_tick = (reveal_tick + int(fuse_seconds * 60)
+                     if reveal_tick is not None else None)
     return {"loss_tick": loss_tick, "end_tick": end_tick, "blind_until": blind_until,
-            "coverage_departure_tick": START_TICK + min(quiet)}
+            "coverage_departure_tick": START_TICK + min(quiet), "fuse_seconds": fuse_seconds,
+            "reveal_tick": reveal_tick, "fuse_end_tick": fuse_end_tick}
 
 
-def _rotation_probe(policy, mapping, plan, scenario, nav, fixture):
+def _rotation_probe(policy, mapping, plan, scenario, nav, fixture, world=None):
     _init(policy, 5)
     home_id = plan["expect_site"]
     sites = {site["id"]: site for site in mapping["sites"]}
@@ -325,13 +350,37 @@ def _rotation_probe(policy, mapping, plan, scenario, nav, fixture):
     obs["me"].update(x=x, y=y, z=z, vz=0.)
     if hold:
         obs["me"]["yaw"] = math.atan2(y-hold[1][1], hold[1][0]-x)
+    state = speed = None
+    reset = [x, y, z]
+    if world is not None:
+        speed = world.mv.max_speed('m4a1')
+        state = world.mv.PlayerState(x=x, y=y, z=z, yaw=obs["me"].get("yaw", 0.))
+        world.advance(state, 0, speed, decisions=8)
+        reset = [state.x, state.y, state.z]
+        obs["me"].update({k: getattr(state, k) for k in (
+            'x', 'y', 'z', 'vx', 'vy', 'vz', 'yaw', 'pitch', 'grounded', 'crouch', 'movement_mode', 'ladder_id')})
+    reveal = fixture.get("reveal_tick")
+    fuse_end = fixture.get("fuse_end_tick")
+    objective = state is not None and reveal is not None
+    goal = list(sites[other]["center"])
+    end_tick = max(fixture["end_tick"], (fuse_end or 0) + 3 * 60) if objective else fixture["end_tick"]
     loss_tick = fixture["loss_tick"]
     saw_loss = scenario in ("other_site_loss", "local_contact_delays_support", "support_expires_in_contact",
                             "support_contact_release")
     committed = emitted_move = support_until = None
     errors = []
-    for tick in range(START_TICK, fixture["end_tick"] + 1, 3):
+    moving = completed = expired = False
+    first_near = None
+    reveal_position = None
+    reveal_yaw = None
+    held = 0
+    defuse_work = max_work = 0.
+    tick = START_TICK
+    for tick in range(START_TICK, end_tick + 1, 3):
         obs.update(round_tick=tick, match_tick=tick)
+        if state is not None:
+            obs["me"].update({k: getattr(state, k) for k in (
+                'x', 'y', 'z', 'vx', 'vy', 'vz', 'yaw', 'pitch', 'grounded', 'crouch', 'movement_mode', 'ladder_id')})
         if scenario == "quiet_coverage_leaves_at_departure" and tick == fixture["coverage_departure_tick"]:
             obs["teammates"][0]["zone"] = "mid"
         if tick == loss_tick and saw_loss:
@@ -347,23 +396,78 @@ def _rotation_probe(policy, mapping, plan, scenario, nav, fixture):
             obs["visible"] = []
         obs["me"]["blind_ticks"] = (max(0, fixture["blind_until"] - tick)
                                     if fixture["blind_until"] is not None and tick >= loss_tick else 0)
+        if objective and tick >= reveal:
+            obs["bomb"] = {"state": "planted", "position": goal, "site": other, "fuse_end_tick": fuse_end}
+        else:
+            obs["bomb"] = {"state": "held"}
         try:
             action = _action(policy, obs)
         except ValueError as exc:
             errors.append(str(exc))
             break
         obs.pop("map", None)
-        state = policy.MEM.get("ct_rotation") or {}
-        support_until = state.get("support_until", support_until)
-        if committed is None and state.get("target"):
-            committed = {key: state.get(key) for key in ("target", "reason", "committed_at", "planned_length_m", "quiet_since")}
-        if committed and _moves(action):
+        memory = policy.MEM.get("ct_rotation") or {}
+        support_until = memory.get("support_until", support_until)
+        if committed is None and memory.get("target"):
+            committed = {key: memory.get(key) for key in ("target", "reason", "committed_at", "planned_length_m", "quiet_since")}
+        if emitted_move is None and committed is not None and _moves(action):
             emitted_move = {"tick": tick, "action": action}
+            if not objective:
+                break
+            moving = True
+        if not (objective and moving and state is not None):
+            continue
+        before = [state.x, state.y, state.z]
+        distance = math.dist(before, goal)
+        revealed = tick >= reveal
+        if revealed and reveal_position is None:
+            reveal_position = [round(state.x, 3), round(state.y, 3), round(state.z, 3)]
+            reveal_yaw = round(state.yaw, 4)
+        if revealed and fuse_end is not None and tick >= fuse_end:
+            expired = True
             break
+        task = (revealed and distance < 2.8 and state.grounded and action.get("use") == "defuse"
+                and nav.objective_ready(world, state, {"mode": "retake", "target": other, "goal": goal}, False))
+        if revealed and distance < 2.8 and first_near is None:
+            first_near = tick - reveal
+        for k in range(3):
+            world.mover.step(state, action, speed, world.physics, tick=tick + k, objective_locked=task)
+        held = held + 1 if task and math.hypot(state.vx, state.vy) <= .1 + 1e-9 else 0
+        max_work = max(max_work, held)
+        defuse_work = max(defuse_work, held * ROTATION_DECISION_SECONDS)
+        if held * ROTATION_DECISION_SECONDS >= ROTATION_DEFUSE_SECONDS:
+            completed = True
+            break
+    objective_result = None
+    if objective:
+        status = ("completed" if completed else "fuse_expired" if expired
+                  else "retained" if committed is None and emitted_move is None else "not_completed")
+        objective_result = {
+            "status": status, "bomb_site": other, "reveal_tick": reveal, "fuse_end_tick": fuse_end,
+            "fuse_seconds": fixture.get("fuse_seconds", ROTATION_FUSE_SECONDS), "objective_completed": bool(completed),
+            "first_near_after_reveal_s": round(first_near / 60, 3) if first_near is not None else None,
+            "defuse_work_s": round(defuse_work, 3), "max_consecutive_defuse_s": round(max_work * ROTATION_DECISION_SECONDS, 3),
+            "fuse_margin_s": (round((fuse_end - (tick + 3)) / 60, 3) if completed
+                              else round((fuse_end - tick) / 60, 3) if expired else None),
+            "reveal_position": reveal_position, "reveal_yaw": reveal_yaw,
+            "elapsed_after_reveal_s": (round((tick + (0 if expired else 3) - reveal) / 60, 3)
+                                       if completed or expired else None),
+            "end_position": ([round(state.x, 3), round(state.y, 3), round(state.z, 3)]
+                             if state is not None else None),
+            "end_distance_m": round(math.dist([state.x, state.y, state.z], goal), 3) if state is not None else None,
+            "phase_s": {
+                "pre_reveal_s": round((reveal - START_TICK) / 60, 3),
+                "commit_latency_s": round((emitted_move["tick"] - START_TICK) / 60, 3) if emitted_move else None,
+                "rotation_lead_s": round((reveal - emitted_move["tick"]) / 60, 3) if emitted_move else None,
+                "travel_after_reveal_s": round(first_near / 60, 3) if first_near is not None else None,
+                "defuse_work_s": round(defuse_work, 3),
+            },
+        }
     return {
-        "home_site": home_id, "other_site": other, "own_reset": [x, y, z],
+        "home_site": home_id, "other_site": other, "own_reset": reset,
         "trigger": scenario, "observed_loss_tick": loss_tick if saw_loss else None,
         "support_until_tick": support_until, "commitment": committed, "movement_emitted": emitted_move,
+        "objective": objective_result,
         "expected_guard_observed": _rotation_guard(scenario, committed, emitted_move, other, plan, fixture),
         "errors": errors,
     }
@@ -400,13 +504,13 @@ def _rotation_guard(scenario, commit, movement, other, plan, fixture):
     return commit["reason"] == "ally_down" and min_delay <= tick - loss_tick < support_ticks
 
 
-def _rotation_cases(policies, plans, mapping, nav, lever):
+def _rotation_cases(policies, plans, mapping, nav, lever, world=None, *, fuse_seconds=ROTATION_FUSE_SECONDS):
     decision_probe = {"ct_rotate_quiet_seconds": "quiet_short_window",
                       "ct_rotate_support_seconds": "support_contact_release"}.get(lever)
     scenarios = (*ROTATION_CASES, decision_probe) if decision_probe else ROTATION_CASES
     for scenario in scenarios:
-        fixture = _rotation_fixture(scenario, plans)
-        arms = {key: _rotation_probe(policy, mapping, plans[key], scenario, nav, fixture)
+        fixture = _rotation_fixture(scenario, plans, fuse_seconds=fuse_seconds)
+        arms = {key: _rotation_probe(policy, mapping, plans[key], scenario, nav, fixture, world=world)
                 for key, policy in policies.items()}
         changed = (scenario == decision_probe and bool(arms["reference"]["commitment"])
                    != bool(arms["candidate"]["commitment"]))
@@ -417,12 +521,13 @@ def _rotation_cases(policies, plans, mapping, nav, lever):
                          - before["committed_at"] + before["quiet_since"])
                 planned = plans["candidate"][lever] - plans["reference"][lever]
                 changed = abs(delta) >= 15 and delta * planned > 0
+        measured = all((arms[key].get("objective") or {}).get("status") for key in policies)
         yield {"map_id": mapping["id"], "scenario": scenario, "fixture": fixture, **arms,
-               "decision_changed": changed}
+               "evidence_level": "L3" if measured else "L2", "decision_changed": changed}
 
 
 def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=None, splits=("standard", "held_out"),
-                   reset_seed=RESET_SEED):
+                   reset_seed=RESET_SEED, fuse_seconds=ROTATION_FUSE_SECONDS):
     openings, rotations = [], []
     for record in records:
         world = env.World(record)
@@ -449,7 +554,8 @@ def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=Non
                         hold = getattr(policies[key], "CT_HOLDS", {}).get(world.identity, {}).get(tuple(case["goal"]))
                         if hold:
                             case = nav.ct_setup_case(case, hold)
-                    treatments[key] = _opening_run(policies[key], world, case, role, nav)
+                    treatments[key] = _opening_run(policies[key], world, case, role, nav,
+                                                   fuse_seconds=fuse_seconds)
                 declared = all((result["emitted_decision"] or {}).get("site") == result["selected_site"]
                                for result in treatments.values())
                 commands = [treatments[key]["first_objective_command"] for key in ("reference", "candidate")]
@@ -463,54 +569,29 @@ def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=Non
                         if not delay_delta else bool(tick_delta and tick_delta * delay_delta > 0)),
                 })
         if lever == "expect_site":
-            rotations.extend(_rotation_cases(policies, plans, mapping, nav, lever))
+            rotations.extend(_rotation_cases(policies, plans, mapping, nav, lever, world=world,
+                                             fuse_seconds=fuse_seconds))
     return openings, rotations
 
 
 def _objective_delta(rows):
-    wins = []
-    losses = []
-    completions_added = []
-    completions_lost = []
-    defuses_added = []
-    defuses_lost = []
-    times = []
-    retake_times = {}
-    for row in rows:
-        before, after = row["reference"], row["candidate"]
-        if bool(before.get("arrived")) != bool(after.get("arrived")):
-            (completions_added if after["arrived"] else completions_lost).append(row["id"])
-            (wins if after["arrived"] else losses).append(row["id"])
-        elif before.get("arrived"):
-            delta = round(after["elapsed_s"] - before["elapsed_s"], 3)
-            times.append(delta)
-            if abs(delta) >= 1.:
-                (wins if delta < 0 else losses).append(row["id"])
-        for site, before_work in before.get("retakes", {}).items():
-            after_work = after["retakes"][site]
-            case_id = f"{row['id']}:plant-{site}"
-            before_completed = bool(before_work.get("objective_completed"))
-            after_completed = bool(after_work.get("objective_completed"))
-            if before_completed != after_completed:
-                (defuses_added if after_completed else defuses_lost).append(case_id)
-            if before_completed and after_completed:
-                retake_times[case_id] = round(after_work["elapsed_s"] - before_work["elapsed_s"], 3)
-    median_delta = round(statistics.median(times), 3) if times else None
-    retake_median = round(statistics.median(retake_times.values()), 3) if retake_times else None
-    opening_gain = bool(completions_added or (median_delta is not None and median_delta <= -1 and len(wins) > len(losses)))
-    retake_gain = retake_median is not None and retake_median <= -1
-    gain = not (completions_lost or defuses_lost) and bool(defuses_added or retake_gain or (
-        opening_gain and (retake_median is None or retake_median <= 0)))
-    return gain, {
-        "improved_pairs": wins, "worse_pairs": losses, "added_completions": completions_added,
-        "lost_completions": completions_lost, "added_defuses_after_setup": defuses_added,
-        "lost_defuses_after_setup": defuses_lost, "median_completed_pair_time_delta_s": median_delta,
-        "retake_time_delta_by_case_s": retake_times, "median_completed_retake_delta_s": retake_median,
-    }
+    summary = fps_plan_metrics.summarize_pairs(rows)
+    return fps_plan_metrics.gain(summary), summary
+
+
+def evaluator_identity():
+    """Stable identity for provenance-bound measured records."""
+    files = [Path(__file__), Path(__file__).with_name("gate_fps.py"), Path(__file__).with_name("fps_tactics.py"),
+             Path(__file__).with_name("fps_plan_metrics.py")]
+    from coach import fps_engine_env as env, fps_full_navigation as nav
+    files.extend(Path(module.__file__) for module in (env, nav, fps_engine_sim))
+    return {"schema": SCHEMA, "reset_seed": RESET_SEED,
+            "sha256": {file.name: _sha(file.read_bytes()) for file in files}}
 
 
 def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, fields=None, records=None,
-             study=None, splits=("standard", "held_out"), reset_seed=RESET_SEED) -> dict:
+             study=None, splits=("standard", "held_out"), reset_seed=RESET_SEED,
+             retake_fuse_seconds=ROTATION_FUSE_SECONDS) -> dict:
     """Measure the actual changed decisions across exact verified ZIPs."""
     archives = {"reference": reference_archive, "candidate": candidate_archive}
     identities = {key: fps_plan.verify(archive, study=study) for key, archive in archives.items()}
@@ -533,13 +614,11 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     result = {
         "schema": SCHEMA, "lever": lever, "identity": identity, "ok": False,
         "gain": False, "cases": [], "rotations": [], "limits": LIMITS,
+        "retake_fuse_seconds": retake_fuse_seconds,
     }
-    files = [Path(__file__), Path(__file__).with_name("gate_fps.py"), Path(__file__).with_name("fps_tactics.py")]
-    if lever not in BUY_LEVERS:
-        from coach import fps_engine_env as env, fps_full_navigation as nav
-        files.extend(Path(module.__file__) for module in (env, nav, fps_engine_sim))
-    identity["evaluator_sha256"] = {file.name: _sha(file.read_bytes()) for file in files}
+    identity["evaluator_sha256"] = evaluator_identity()["sha256"]
     try:
+        from coach import fps_engine_env as env, fps_full_navigation as nav
         with tempfile.TemporaryDirectory(prefix="fps-plan-evidence-") as directory:
             policies = {key: _load_policy(archive, Path(directory) / key) for key, archive in archives.items()}
             if lever in BUY_LEVERS:
@@ -558,11 +637,15 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
                     identity["maps"][map_id] = record["map_sha256"]
                 if lever in ROTATION_LEVERS:
                     rows = []
-                    rotations = [row for record in records
-                                 for row in _rotation_cases(policies, plans, record["map"], nav, lever)]
+                    rotations = []
+                    for record in records:
+                        world = env.World(record)
+                        rotations.extend(_rotation_cases(policies, plans, record["map"], nav, lever, world=world,
+                                                         fuse_seconds=retake_fuse_seconds))
                 else:
                     rows, rotations = _opening_cases(policies, plans, opening_field, records, nav, env,
-                                                     delay_field=delay_field, splits=splits, reset_seed=reset_seed)
+                                                     delay_field=delay_field, splits=splits, reset_seed=reset_seed,
+                                                     fuse_seconds=retake_fuse_seconds)
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         return {**result, "status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
 
@@ -571,7 +654,8 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
             "reference", "candidate", "decision_changed", "cash_difference", "departure_command_delta_ticks"
         )} for row in rows],
         "rotation_cases": [{key: row[key] for key in ("map_id", "scenario", "fixture")} for row in rotations],
-        "retake_reveal": {"sites": ("A", "B"), "tick": DEFUSE_REVEAL_TICK} if lever == "expect_site" else None,
+        "retake_reveal": ({"sites": ("A", "B"), "tick": DEFUSE_REVEAL_TICK,
+                           "fuse_seconds": retake_fuse_seconds} if lever == "expect_site" else None),
     })
     errors = []
     for index, row in enumerate(rows + rotations):
@@ -589,7 +673,68 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     paired = sum(
         all(row[key].get("status", "measured") == "measured" for key in policies) for row in decisions
     )
-    local_gain, score = _objective_delta(rows) if opening_field in OPENING_ROLES else (False, {})
+    objective_rows = opening_field in OPENING_ROLES
+    local_gain, score = _objective_delta(rows)
+    rotation_added, rotation_lost = [], []
+    rotation_completed, rotation_failed, rotation_retained = [], [], []
+    rotation_margins = {}
+    for row in rotations:
+        before = row["reference"].get("objective")
+        after = row["candidate"].get("objective")
+        if not before or not after:
+            continue
+        case_id = f"{row['map_id']}:{row['scenario']}"
+        if after.get("objective_completed"):
+            rotation_completed.append(case_id)
+        elif after.get("status") == "retained":
+            rotation_retained.append(case_id)
+        else:
+            rotation_failed.append(case_id)
+        if before["objective_completed"] != after["objective_completed"]:
+            (rotation_added if after["objective_completed"] else rotation_lost).append(case_id)
+        elif before["objective_completed"] and None not in (before.get("fuse_margin_s"), after.get("fuse_margin_s")):
+            rotation_margins[case_id] = round(after["fuse_margin_s"] - before["fuse_margin_s"], 3)
+    rotation_objective = bool(rotation_completed or rotation_failed or rotation_retained)
+    if rotation_added or rotation_lost:
+        score["added_defuses_after_setup"] = list(score.get("added_defuses_after_setup") or []) + rotation_added
+        score["lost_defuses_after_setup"] = list(score.get("lost_defuses_after_setup") or []) + rotation_lost
+    if rotation_objective:
+        score["rotation_outcomes"] = {
+            "objective_cases": [f"{row['map_id']}:{row['scenario']}" for row in rotations
+                                if row["reference"].get("objective")],
+            "decision_only_cases": [f"{row['map_id']}:{row['scenario']}" for row in rotations
+                                    if not row["reference"].get("objective")],
+            "completed": rotation_completed, "failed": rotation_failed, "retained": rotation_retained,
+            "added_defuses": rotation_added, "lost_defuses": rotation_lost,
+            "fuse_margin_delta_s": rotation_margins,
+            "median_fuse_margin_delta_s": fps_plan_metrics.median(rotation_margins.values()),
+        }
+        score["rotation_coverage"] = {
+            "measured_pairs": sum(bool(row["reference"].get("objective")) for row in rotations),
+            "decision_only_pairs": sum(not row["reference"].get("objective") for row in rotations),
+            "required_pairs": len(rotations),
+        }
+    if objective_rows or rotation_added or rotation_lost:
+        local_gain = fps_plan_metrics.gain(score)
+    else:
+        local_gain = False
+    score["evidence_level"] = "L3" if objective_rows or rotation_objective else "L2"
+    score["evidence_levels"] = {
+        "L1_compatibility": "package integrity, protected members and legal actions",
+        "L2_tactical": "emitted decisions, guards and commanded timing",
+        "L3_local_objective": ("timed completion, defuse work and fuse margins" if objective_rows or rotation_objective
+                               else "not measured by this lever"),
+        "L4_contextual": "blocked: the supplied simulators omit opponent combat, damage and reactions",
+        "L5_official": "not collected: hosted official evidence requires separately authorized operation",
+    }
+    if not objective_rows:
+        decision_only = (len(rows) if lever in BUY_LEVERS else
+                         sum(1 for row in rotations if not row["reference"].get("objective")))
+        score["decision_only_cases"] = decision_only
+        measured = len(rows) if lever in BUY_LEVERS else score.get("rotation_coverage", {}).get("measured_pairs", 0)
+        score["coverage"] = {"measured_pairs": measured,
+                             "not_run_pairs": 0, "unavailable_pairs": 0, "error_pairs": 0,
+                             "required_pairs": len(rows if lever in BUY_LEVERS else rotations)}
     if delay_field:
         score["departure_command_delta_ticks"] = {row["id"]: row["departure_command_delta_ticks"] for row in rows}
     if lever in BUY_LEVERS:
@@ -607,10 +752,13 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
         reason = "A paired measurement, emitted decision, rotation guard, or action check failed."
     elif objective_losses:
         reason = "Paired decisions were legal. A matched opening or retake lost completion."
-        if selected_map_id or lever == "expect_site":
+        if selected_map_id or lever == "expect_site" or rotation_lost:
             ok = False
     return {
         **result, "status": "measured", "ok": ok, "gain": ok and local_gain, "reason": reason,
         "cases": rows, "rotations": rotations, "errors": errors,
+        "admissible": bool(ok and fps_plan_metrics.admissible(score)) if objective_rows or rotation_objective else False,
+        "evidence": {"level": score["evidence_level"], "levels": score["evidence_levels"],
+                     "coverage": score.get("coverage"), "rotation_coverage": score.get("rotation_coverage")},
         "summary": {"paired_cases": paired, "decision_changes": changed, **score},
     }

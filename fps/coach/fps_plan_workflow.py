@@ -2,23 +2,44 @@
 
 import copy
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import time
 from pathlib import Path
 
 from coach import (fps_contribution, fps_ct_hold_baseline, fps_match_data, fps_match_situation, fps_peek_preaim_baseline, fps_plan, fps_plan_guidance,
-                   fps_top_frag, outcomes, series, source_file, training, validation_policy)
-from coach.omlx import OmlxError, OmlxTransportError
+                   fps_top_frag, outcomes, series, source_file, training, validation_policy, fps_plan_lifecycle)
+from coach.omlx import (OmlxError, OmlxJsonConflict, OmlxMalformedJsonError, OmlxOutputBudgetError,
+                        OmlxOutputExhaustedError, OmlxPromptBudgetError, OmlxTransportError,
+                        prompt_usage)
 from coach.prompts import fps_measured_messages, fps_plan_messages
 
 STAGE = 'fps_plan_experiment'
 SCHEMA = 5
+POLICY_VERSION = fps_plan_lifecycle.POLICY_VERSION
 # Legacy session status read during upgrade.
 WIN_HOLD = 'held_after_win'
 RUNTIME_HOLD = 'held_for_manual_runtime'
 EVIDENCE_HOLD = 'awaiting_played_evidence'
-DEFERRED = {'no_change', 'manual_review', 'need_evidence', 'duplicate', 'rejected'}
+DEFERRED = {'no_change', 'manual_review', 'need_evidence', 'duplicate', 'rejected', 'budget_exhausted',
+            'monitoring_only', 'inference_blocked'}
+PROMPT_BYTE_LIMIT = 60_000
+PROPOSAL_MAX_TOKENS = 1000
+RECOVERY_MAX_TOKENS = 3000
+DETAILED_EVIDENCE = ('round_situation', 'peek_preaim_plan')
+RECOVERY_CONTRACT = (
+    'Your previous reply spent the entire output allowance without a visible answer. '
+    'Do not think at length. Return now exactly one compact JSON object for the single strongest '
+    'supported hypothesis: name, thesis (one sentence), observed_weakness, expected_improvement, '
+    'falsifier, evidence_rounds (two or three verified round numbers) and the changed field from '
+    'allowed_choices, or {"decision":"no_change","reason":"..."}. No prose and no second object.')
+
+
+class _InferenceBlocked(RuntimeError):
+    def __init__(self, detail, *, kinds):
+        super().__init__(detail)
+        self.kinds = kinds
 
 
 def winning_match(state, focus=None):
@@ -116,11 +137,45 @@ def _selected_plan(state, reference_sha=None):
     return {}
 
 
+@functools.lru_cache(maxsize=1)
+def _evaluator_key():
+    from coach import fps_plan_evidence
+
+    identity = fps_plan_evidence.evaluator_identity()
+    return {key: identity.get(key) for key in ('schema', 'sha256', 'reset_seed')}
+
+
+@functools.lru_cache(maxsize=1)
+def _fixture_key():
+    from coach import fps_engine_maps
+
+    return hashlib.sha256(json.dumps([(row['map']['id'], row['map_sha256'])
+                                      for row in fps_engine_maps.maps()], sort_keys=True).encode()).hexdigest()
+
+
+def archive_dependency(state, focus):
+    """Identity of the exact played ZIPs currently restorable for this match.
+
+    A restored archive changes this key even when the match id and replay
+    checksum do not, so an archive hold is reconsidered on restoration.
+    """
+    if not focus.get('match_id'):
+        return None
+    try:
+        return sorted([str(path), str(meta.get('bundle_sha256'))]
+                      for path, meta in (series.played_bundles(state, 'fps', focus) or []))
+    except (OSError, ValueError, TypeError, KeyError):
+        return 'unreadable_archive_dependency'
+
+
 def planning_context(cfg, state):
+    from coach import fps_live_budget, upload_control
+
     slot = state['B' if state.get('phase') == 'play_B' else 'A']
     focus = slot.get('last') or {}
     trace = focus.get('training') or {}
     files = ('fps_plan.py', 'fps_plan_evidence.py', 'fps_plan_workflow.py', 'fps_plan_guidance.py',
+             'fps_plan_metrics.py', 'fps_plan_lifecycle.py',
              'fps_match_data.py', 'fps_match_situation.py', 'fps_top_frag.py', 'prompts.py')
     policy = hashlib.sha256(b''.join(source_file(name).read_bytes() for name in files)).hexdigest()
     selected = _selected_plan(state).get('fps_plan') or {}
@@ -133,10 +188,17 @@ def planning_context(cfg, state):
     except (OSError, ValueError):
         pin = 'invalid_runtime_pin'
     reference_sha = pin.get('bundle_sha256') if isinstance(pin, dict) else None
-    return [SCHEMA, focus.get('match_id'), trace.get('sha256'), selected.get('bundle_sha256'),
+    trace_path = fps_live_budget._verified_release_trace(focus)
+    export = [trace.get(key) for key in ('status', 'sha256', 'file_size', 'file_mtime_ns')]
+    releases = hashlib.sha256(json.dumps(state.get('release_identities') or [], sort_keys=True).encode()).hexdigest()
+    return [SCHEMA, POLICY_VERSION, focus.get('match_id'), trace.get('sha256'), selected.get('bundle_sha256'),
             getattr(cfg, 'llm_provider', None), getattr(cfg, 'omlx_model', None), policy, replay, situation_key,
             fps_peek_preaim_baseline.identity(), fps_ct_hold_baseline.identity(reference_sha), pin,
-            outcomes.outcome('fps', focus)]
+            outcomes.outcome('fps', focus), archive_dependency(state, focus), export,
+            str(trace_path) if trace_path is not None else None, releases,
+            _evaluator_key(), _fixture_key(), validation_policy.view('fps'),
+            state.get('fps_retry_generation'), state.get('improvement_plan_generation'),
+            bool(upload_control.local_rsi_enabled('fps')), bool(upload_control.monitoring_only())]
 
 
 def _played_plan(state, focus, reference, hosted):
@@ -196,6 +258,155 @@ def _decision_text(raw, key):
     return text.strip()
 
 
+def _compact_prompt_evidence(hosted):
+    """Swap detailed local artifacts for references when the prompt exceeds its byte limit."""
+    evidence = dict(hosted)
+    omitted = []
+    trace = str(evidence.get('trace_path') or evidence.get('match_id') or '')
+    for key in DETAILED_EVIDENCE:
+        if key in evidence:
+            evidence[key] = {'omitted_for_prompt_budget': True, 'artifact': trace}
+            omitted.append(key)
+    review = evidence.get('match_review')
+    rows = review.get('own_live_rounds') if isinstance(review, dict) else None
+    if isinstance(rows, list) and len(rows) > 20:
+        anchors = [row for row in rows
+                   if any(fps_plan_guidance.supports(lever, row)
+                          for lever in fps_plan_guidance.PLAN_SIGNALS)]
+        keep = {row['round']: row for row in anchors + rows[-10:]}
+        evidence['match_review'] = {**review, 'own_live_rounds': [keep[key] for key in sorted(keep)]}
+        omitted.append(f'own_live_rounds:{len(rows)}->{len(keep)}')
+    return evidence, omitted
+
+
+def _spent_tokens(usage):
+    if not isinstance(usage, dict):
+        return 0
+    tokens = usage.get('completion_tokens')
+    if type(tokens) is not int:
+        details = usage.get('completion_tokens_details') or {}
+        tokens = details.get('reasoning_tokens') if isinstance(details, dict) else 0
+    return tokens if type(tokens) is int else 0
+
+
+def _record_attempt(inference, record):
+    inference['attempts'].append(record)
+    inference['calls'] += 1
+    inference['prompt_bytes'] += record.get('prompt_bytes') or 0
+    inference['max_tokens'] += record.get('max_tokens') or 0
+    inference['seconds'] = round(inference['seconds'] + (record.get('seconds') or 0), 3)
+    if record.get('input_tokens') is not None:
+        inference['input_tokens'] += record['input_tokens']
+    inference['retry_tokens'] += record.get('retry_tokens') or 0
+
+
+def _proposal_call(cfg, messages, max_tokens, stage, inference):
+    from coach import loop
+
+    record = {'stage': stage, 'max_tokens': max_tokens,
+              **prompt_usage(cfg, cfg.omlx_model, messages)}
+    started = time.monotonic()
+    try:
+        raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model, messages, cfg.omlx_key,
+                             max_tokens=max_tokens, think=False, label='fps · tactical plan')
+    except OmlxError as exc:
+        record.update(kind=getattr(exc, 'kind', 'model_error'), error=str(exc)[:300],
+                      seconds=round(time.monotonic() - started, 3),
+                      retry_tokens=_spent_tokens(getattr(exc, 'usage', None)))
+        _record_attempt(inference, record)
+        raise
+    record.update(seconds=round(time.monotonic() - started, 3),
+                  response_bytes=len(json.dumps(raw, ensure_ascii=False).encode()))
+    _record_attempt(inference, record)
+    return raw
+
+
+def _bounded_raw(cfg, plan, choices, hosted, history, qualification, feedback, inference):
+    """Normal request, then bounded compaction or reduced-contract recovery.
+
+    The model stays the configured model; only the contract and, for input
+    overflow, the optional detailed artifacts change between attempts.
+    """
+    messages = fps_plan_messages(plan, choices, hosted, history, qualification, feedback)
+    measured = prompt_usage(cfg, cfg.omlx_model, messages)
+    if measured['prompt_bytes'] > PROMPT_BYTE_LIMIT:
+        evidence, omitted = _compact_prompt_evidence(hosted)
+        compact = fps_plan_messages(plan, choices, evidence, history, qualification, feedback)
+        compact_bytes = prompt_usage(cfg, cfg.omlx_model, compact)['prompt_bytes']
+        if omitted and compact_bytes < measured['prompt_bytes']:
+            messages = compact
+            inference['prompt_compaction'] = {
+                'omitted': omitted, 'bytes_before': measured['prompt_bytes'],
+                'bytes_after': compact_bytes,
+            }
+    try:
+        return _proposal_call(cfg, messages, PROPOSAL_MAX_TOKENS, 'normal', inference)
+    except OmlxPromptBudgetError:
+        evidence, omitted = _compact_prompt_evidence(hosted)
+        compact = fps_plan_messages(plan, choices, evidence, history, qualification, feedback)
+        compact_bytes = prompt_usage(cfg, cfg.omlx_model, compact)['prompt_bytes']
+        if not omitted or compact_bytes >= measured['prompt_bytes']:
+            raise _InferenceBlocked(
+                'the model rejected the input budget and no optional artifact could be removed',
+                kinds=['input_overflow'])
+        inference.setdefault('prompt_compaction', {'omitted': omitted,
+                                                   'bytes_before': measured['prompt_bytes'],
+                                                   'bytes_after': compact_bytes})
+        try:
+            return _proposal_call(cfg, compact, PROPOSAL_MAX_TOKENS, 'input_recovery', inference)
+        except OmlxPromptBudgetError as again:
+            raise _InferenceBlocked('the model rejected the input budget after compaction',
+                                    kinds=['input_overflow']) from again
+    except (OmlxOutputBudgetError, OmlxOutputExhaustedError) as exc:
+        try:
+            return _proposal_call(cfg, messages + [{'role': 'user', 'content': RECOVERY_CONTRACT}],
+                                  RECOVERY_MAX_TOKENS, 'reduced_contract', inference)
+        except (OmlxOutputBudgetError, OmlxOutputExhaustedError) as again:
+            raise _InferenceBlocked('the reduced contract exhausted its output budget too',
+                                    kinds=[exc.kind, again.kind]) from again
+    except OmlxTransportError as exc:
+        if not getattr(exc, 'retryable', True):
+            raise _InferenceBlocked(str(exc)[:300], kinds=[exc.kind]) from exc
+        try:
+            return _proposal_call(cfg, messages, PROPOSAL_MAX_TOKENS, 'transient_retry', inference)
+        except OmlxTransportError as again:
+            raise _InferenceBlocked(
+                f'{exc.kind} persisted after one bounded retry: {str(again)[:200]}',
+                kinds=[exc.kind, again.kind]) from again
+
+
+def _fallback_target(choices, plan, map_id, review):
+    """Deterministic one-field hypothesis when bounded inference is blocked.
+
+    It cites verified supporting rounds and still passes the normal apply,
+    scope, assess and attempt-record path; it never bypasses qualification.
+    """
+    fields = plan['map_profiles'][map_id]
+    for lever in sorted(choices):
+        rounds = [row['round'] for row in review['own_live_rounds']
+                  if fps_plan_guidance.supports(lever, row)]
+        if len(rounds) < 2:
+            continue
+        current = fields[lever]
+        value = next((item for item in choices[lever] if item != current), None)
+        if value is None:
+            continue
+        raw = {
+            'map_id': map_id, lever: value, 'evidence_rounds': rounds[:3],
+            'name': f'fallback {lever}',
+            'thesis': f'Change {lever} from {current} to {value}; measure the paired effect on the cited rounds.',
+            'observed_weakness': f'The cited verified rounds recur on {lever}.',
+            'expected_improvement': f'Paired trials should show a gain after {lever}={value}.',
+            'falsifier': f'No paired gain, or a lost completion or defuse, after {lever}={value}.',
+        }
+        try:
+            _guided_target(raw, review)
+        except ValueError:
+            continue
+        return raw
+    return None
+
+
 def contribution(focus):
     evidence = fps_contribution.benchmark(focus)
     if evidence['status'] != 'verified':
@@ -213,28 +424,28 @@ def contribution(focus):
     return evidence
 
 
-def _reviewed_baseline(reference, metadata):
+def _reviewed_baseline(reference, metadata, *, study=None):
     if metadata.get('schema') == 1:
         return reference.book, reference.bundle
     baseline = metadata.get('baseline')
     if not isinstance(baseline, dict) or baseline.keys() != {'book', 'bundle_sha256', 'plan_sha256'}:
         raise ValueError('FPS plan lacks the reviewed tactical baseline')
     book = baseline['book']
-    archive = fps_plan.build(book, source=reference.members['agent.py'])
-    identity = fps_plan.verify(archive, book=book, digest=baseline['bundle_sha256'])
+    archive = fps_plan.build(book, source=reference.members['agent.py'], study=study)
+    identity = fps_plan.verify(archive, book=book, digest=baseline['bundle_sha256'], study=study)
     if (identity['bundle_sha256'] != baseline['bundle_sha256']
             or identity['plan_sha256'] != baseline['plan_sha256']):
         raise ValueError('FPS tactical baseline changed since review')
     return book, archive
 
 
-def scope(snapshot, archive=None):
+def scope(snapshot, archive=None, *, study=None):
     """Join the saved book, source, receipt and actual candidate ZIP."""
     book = snapshot['strategy']
     metadata = snapshot.get('fps_plan') or {}
     schema = metadata.get('schema')
-    reference = fps_plan.plan_reference(schema=schema)
-    base_book, _ = _reviewed_baseline(reference, metadata)
+    reference = fps_plan.plan_reference(schema=schema, study=study)
+    base_book, _ = _reviewed_baseline(reference, metadata, study=study)
     target = _target(schema, base_book, book)
     if metadata.get('lever') != target['lever']:
         raise ValueError('FPS plan contract or effective lever differs from the selected draft')
@@ -245,7 +456,7 @@ def scope(snapshot, archive=None):
         if files.get('bundle_sha256') != metadata.get('bundle_sha256') or not files.get('archive'):
             raise ValueError('Selected FPS plan has no matching reviewed archive')
         archive = Path(files['archive']).read_bytes()
-    identity = fps_plan.verify(archive, book=book, digest=metadata.get('bundle_sha256'))
+    identity = fps_plan.verify(archive, book=book, digest=metadata.get('bundle_sha256'), study=study)
     expected = {**identity, **target}
     if schema != 1:
         expected['baseline'] = metadata['baseline']
@@ -254,13 +465,15 @@ def scope(snapshot, archive=None):
     return archive, identity
 
 
-def assess(snapshot, focus, *, archive=None, study=None):
+def assess(snapshot, focus, *, archive=None, study=None, splits=None):
     from coach import fps_engine_maps, fps_live_budget, fps_obstruction_trial, fps_plan_evidence, loop
 
-    archive, identity = scope(snapshot, archive)
+    archive, identity = scope(snapshot, archive, study=study)
     book, code = snapshot['strategy'], snapshot['code']
-    passed, gate_report = loop.validate_candidate(
-        'fps', code, book, archive=archive, preserve_peek=True, plan_only=True, study=study)
+    kwargs = {'archive': archive, 'preserve_peek': True, 'plan_only': True}
+    if study is not None:
+        kwargs['study'] = study
+    passed, gate_report = loop.validate_candidate('fps', code, book, **kwargs)
     report = ['PASS fps_plan_scope: ' + json.dumps(identity, sort_keys=True), gate_report]
     if not passed:
         return False, '\n'.join(report), {}
@@ -283,11 +496,13 @@ def assess(snapshot, focus, *, archive=None, study=None):
                                                                  sort_keys=True))
         return False, '\n'.join(report), {'preservation': preserved, 'reason': json.dumps(failure)}
     report.append('PASS fps_plan_preservation: ' + json.dumps(preservation_detail, sort_keys=True))
-    reference = fps_plan.plan_reference(schema=identity['schema'])
-    base_book, baseline_archive = _reviewed_baseline(reference, snapshot['fps_plan'])
+    reference = fps_plan.plan_reference(schema=identity['schema'], study=study)
+    base_book, baseline_archive = _reviewed_baseline(reference, snapshot['fps_plan'], study=study)
     report.append('NOTE fps_reference_qualification: ' + json.dumps(reference.qualification, sort_keys=True))
     metadata = snapshot['fps_plan']
     kwargs = {'fields': metadata['fields']} if 'fields' in metadata else {}
+    if splits is not None:
+        kwargs['splits'] = tuple(splits)
     tactical = fps_plan_evidence.evaluate(baseline_archive, archive, lever=metadata['lever'], records=records, **kwargs)
     if metadata.get('level') == 'L2':
         map_id = metadata['map_id']
@@ -296,7 +511,8 @@ def assess(snapshot, focus, *, archive=None, study=None):
         for field in metadata['fields']:
             constituent = fps_plan.apply_proposal(base_book, {'map_id': map_id, field: values[field]})
             tactical['constituents'][field] = fps_plan_evidence.evaluate(
-                baseline_archive, fps_plan.build(constituent), lever=field, fields=[field], records=records)
+                baseline_archive, fps_plan.build(constituent), lever=field, fields=[field], records=records,
+                **({'splits': tuple(splits)} if splits is not None else {}))
         if any(row.get('status') != 'measured' or row.get('errors') for row in tactical['constituents'].values()):
             tactical.update(ok=False, reason='A constituent could not be measured on the same incumbent.')
     passed = tactical['ok'] and (validation_policy.experimental('fps') or bool(tactical['gain']))
@@ -306,12 +522,16 @@ def assess(snapshot, focus, *, archive=None, study=None):
 
 
 def research_measured(cfg, state, focus, measured, map_id, *, selection='llm'):
-    """Select one evaluator-measured candidate and re-assess its exact ZIP.
+    """Select one verified measurement record and re-assess its exact ZIP.
 
     Local-only: requires the operator's local RSI opt-in and a verified inactive
-    study release, never writes a publication receipt, and never uploads.
+    study release, never writes a publication receipt, and never uploads. Caller
+    metadata is not trusted: every record is digest-checked, candidate bytes are
+    rebuilt, and the `safe` flag and outcome vector are recomputed before any
+    candidate can be ranked or selected. Development selection stays on the
+    declared development split so final holdout outcomes are not exposed.
     """
-    from coach import loop, upload_control
+    from coach import fps_research, loop, upload_control
 
     if not upload_control.local_rsi_enabled('fps'):
         raise ValueError('Local FPS RSI has not been enabled.')
@@ -320,74 +540,71 @@ def research_measured(cfg, state, focus, measured, map_id, *, selection='llm'):
     schema = reference.identity['schema']
     if not fps_plan.is_map_schema(schema) or map_id not in reference.book['map_profiles']:
         raise ValueError('Measured research requires an approved public map_id')
-    rows = measured['candidates']
-    safe = [row for row in rows if row['safe'] and row['map_id'] == map_id]
+    pool = fps_research.verify_pool(measured['candidates'], reference, map_id=map_id)
     table = {'map_id': map_id, 'baseline': reference.book['map_profiles'][map_id],
-             'candidates': [{key: row[key] for key in
-                             ('id', 'map_id', 'lever', 'fields', 'value', 'safe', 'measured')}
-                            for row in rows if row['map_id'] == map_id]}
+             'candidates': fps_research.selection_table(pool['eligible']),
+             'rejected': pool['rejected']}
     evidence_sha = hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()
+    eligible_ids = {row['id'] for row in table['candidates']}
     attempts = [{key: row[key] for key in
                  ('lever', 'fields', 'value', 'accepted', 'selection', 'gain', 'result', 'measured')
                  if key in row} for row in (state.get('fps_plan_attempts') or [])[-6:]]
     cost = {'selection_calls': 0, 'prompt_bytes': 0, 'response_bytes': 0, 'selection_seconds': 0.0}
     feedback = None
-    choice = None
     experiment = None
-    for _ in range(2):
-        if selection == 'greedy':
-            choice = safe[0]['id'] if safe else None
-            break
-        messages = fps_measured_messages(map_id, table['baseline'], table['candidates'], attempts,
-                                         reference.qualification, feedback)
-        started = time.monotonic()
-        try:
-            raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model, messages, cfg.omlx_key,
-                                 max_tokens=1000, think=False, label='fps · measured plan')
-        except OmlxTransportError as exc:
-            if 'output budget' not in str(exc):
-                raise
-            raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model, messages, cfg.omlx_key,
-                                 max_tokens=3000, think=False, label='fps · measured plan')
-        cost['selection_calls'] += 1
-        cost['prompt_bytes'] += len(json.dumps(messages, ensure_ascii=False).encode())
-        cost['response_bytes'] += len(json.dumps(raw, ensure_ascii=False).encode())
-        cost['selection_seconds'] = round(cost['selection_seconds'] + time.monotonic() - started, 3)
-        try:
-            if isinstance(raw, dict) and set(raw) == {'decision', 'reason'} and raw['decision'] == 'no_change':
-                reason = _decision_text(raw, 'reason')
-                return (None, 'NOTE fps_plan_tactics: ' + reason,
-                        {'status': 'measured_no_change', 'map_id': map_id, 'cost': cost}, 'no_change')
-            if not isinstance(raw, dict) or raw.get('decision') != 'select':
-                raise ValueError('Return select with a measured candidate_id or no_change')
-            if raw.get('candidate_id') not in {row['id'] for row in safe}:
-                raise ValueError('Choose a candidate_id whose safe flag is true')
-            experiment = {key: _decision_text(raw, key) for key in
-                          ('name', 'thesis', 'expected_improvement', 'falsifier')}
-            if len(experiment['name']) > 48:
-                raise ValueError('Keep the experiment name to 48 characters')
-            choice = raw['candidate_id']
-            break
-        except (TypeError, ValueError) as exc:
-            feedback = str(exc)
-    else:
+
+    def chooser(payload):
+        nonlocal feedback, experiment
+        for _ in range(2):
+            messages = fps_measured_messages(map_id, table['baseline'], payload['candidates'], attempts,
+                                             reference.qualification, feedback)
+            started = time.monotonic()
+            try:
+                raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model, messages, cfg.omlx_key,
+                                     max_tokens=1000, think=False, label='fps · measured plan')
+            except OmlxTransportError as exc:
+                if not (isinstance(exc, (OmlxOutputBudgetError, OmlxOutputExhaustedError))
+                        or 'output budget' in str(exc)):
+                    raise
+                raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model, messages, cfg.omlx_key,
+                                     max_tokens=RECOVERY_MAX_TOKENS, think=False, label='fps · measured plan')
+            cost['selection_calls'] += 1
+            cost['prompt_bytes'] += len(json.dumps(messages, ensure_ascii=False).encode())
+            cost['response_bytes'] += len(json.dumps(raw, ensure_ascii=False).encode())
+            cost['selection_seconds'] = round(cost['selection_seconds'] + time.monotonic() - started, 3)
+            try:
+                if isinstance(raw, dict) and set(raw) == {'decision', 'reason'} and raw['decision'] == 'no_change':
+                    return None
+                if not isinstance(raw, dict) or raw.get('decision') != 'select':
+                    raise ValueError('Return select with a verified candidate_id or no_change')
+                if raw.get('candidate_id') not in eligible_ids:
+                    raise ValueError('Choose a candidate_id from the verified eligible list')
+                experiment = {key: _decision_text(raw, key) for key in
+                              ('name', 'thesis', 'expected_improvement', 'falsifier')}
+                if len(experiment['name']) > 48:
+                    raise ValueError('Keep the experiment name to 48 characters')
+                return raw['candidate_id']
+            except (TypeError, ValueError) as exc:
+                feedback = str(exc)
         raise OmlxError('FPS measured selection failed validation: ' + str(feedback))
-    if choice is None:
-        return (None, 'NOTE fps_plan_tactics: No measured candidate is safe to select.',
-                {'status': 'measured_no_change', 'map_id': map_id, 'cost': cost}, 'no_change')
-    picked = next(row for row in safe if row['id'] == choice)
+
+    choice = fps_research.select(pool, reference, mode='deterministic' if selection == 'greedy' else 'llm',
+                                 chooser=chooser, table=table['candidates'])
+    if choice['status'] != 'selected':
+        return (None, 'NOTE fps_plan_tactics: ' + choice['reason'],
+                {'status': 'measured_' + choice['status'], 'map_id': map_id, 'cost': cost,
+                 'rejected': choice.get('rejected') or []}, choice['status'])
+    picked = choice['item']
+    record = picked['record']
     if experiment is None:
-        experiment = {'name': f"measured {picked['lever']}",
-                      'thesis': 'Highest-ranked safe candidate measured on the development split.',
+        experiment = {'name': f"measured {record['lever']}",
+                      'thesis': 'Highest-ranked verified candidate measured on the development split.',
                       'expected_improvement': 'A reproduced paired improvement with no lost completion or defuse.',
                       'falsifier': 'The independent final-split trial shows no gain or a lost completion.'}
-    full = picked['candidate_book']
-    book = fps_plan.validate_book(copy.deepcopy(full))
-    archive = fps_plan.build(full)
-    identity = fps_plan.verify(archive, book=full)
-    if identity['bundle_sha256'] != picked['bundle_sha256']:
-        raise ValueError('Measured candidate bytes changed before assessment')
-    base_identity = fps_plan.verify(reference.bundle, book=reference.book)
+    full = copy.deepcopy(picked['book'])
+    archive = picked['archive']
+    identity = picked['identity']
+    base_identity = fps_plan.verify(reference.bundle, book=reference.book, study=reference)
     target = _target(schema, reference.book, full)
     snapshot = {'strategy': full, 'code': reference.members['agent.py'].decode(), 'author': 'omlx',
                 'peek_preservation_required': True, 'validation_stage': STAGE, 'match_validated': False,
@@ -396,33 +613,42 @@ def research_measured(cfg, state, focus, measured, map_id, *, selection='llm'):
                                           'plan_sha256': base_identity['plan_sha256']}},
                 'source_match_id': measured.get('evidence_id'),
                 'revision': int((state.get('draft') or {}).get('revision') or 0) + 1,
-                'experiment': {**target, 'value': picked['value'], 'hypothesis': experiment['thesis'],
-                               **experiment, 'measured_candidate': picked['id'], 'selection_source': selection,
+                'experiment': {**target, 'value': record['value'], 'hypothesis': experiment['thesis'],
+                               **experiment, 'measured_candidate': record['id'], 'selection_source': selection,
                                'measured_evidence_sha256': evidence_sha},
-                'measured': {'map_id': map_id, 'candidate_id': picked['id'], 'evidence_sha256': evidence_sha,
-                             'selection': selection, 'cost': cost},
+                'measured': {'map_id': map_id, 'candidate_id': record['id'], 'evidence_sha256': evidence_sha,
+                             'measurement_sha256': record['measurement_sha256'], 'selection': selection,
+                             'verification': {'measured': len(measured['candidates']),
+                                              'verified': len(pool['verified']),
+                                              'eligible': len(pool['eligible']),
+                                              'rejected': len(pool['rejected'])},
+                             'cost': cost},
                 'upload_requested': False, 'at': datetime.now(timezone.utc).isoformat()}
     snapshot['id'] = loop.draft_id(snapshot)
     started = time.monotonic()
-    passed, report, tactical = assess(snapshot, {}, archive=archive, study=reference)
+    passed, report, tactical = assess(snapshot, {}, archive=archive, study=reference,
+                                      splits=(fps_research.SELECTION_SPLIT,))
     cost['assess_seconds'] = round(time.monotonic() - started, 3)
     cost['evaluation_pairs'] = (1 + len(tactical.get('constituents') or {})) if tactical.get('status') else 0
     snapshot.update(ready=passed, report=report, assessment=tactical,
                     publication={'eligible': False, 'reason': 'Local measured research is not publication evidence'})
     state['fps_plan_attempts'] = (state.get('fps_plan_attempts') or []) + [{
-        'draft_id': snapshot['id'], **target, 'value': picked['value'], 'accepted': passed,
+        'draft_id': snapshot['id'], **target, 'value': record['value'], 'accepted': passed,
         'blockers': sorted(loop.failed_checks(report)),
         'reference_sha256': reference.identity['reference']['bundle_sha256'],
         'baseline_plan_sha256': base_identity['plan_sha256'], 'bundle_sha256': identity['bundle_sha256'],
         'candidate_plan_sha256': identity['plan_sha256'], 'source_match_id': snapshot['source_match_id'],
         'experiment': snapshot['experiment'], 'incumbent': reference.book,
         'selection': 'research_only' if passed else 'rejected',
-        'measured': {'candidate_id': picked['id'], 'evidence_sha256': evidence_sha, 'selection': selection,
-                     'safe_candidates': len(safe), 'measured_candidates': len(rows)},
+        'measured': {'candidate_id': record['id'], 'evidence_sha256': evidence_sha, 'selection': selection,
+                     'measurement_sha256': record['measurement_sha256'],
+                     'safe_candidates': len(pool['eligible']), 'measured_candidates': len(measured['candidates']),
+                     'verified_candidates': len(pool['verified']),
+                     'rejected_candidates': pool['rejected'][:8]},
         'cost': cost, 'gain': tactical.get('gain'), 'summary': tactical.get('summary'),
         'result': tactical.get('reason') or report.splitlines()[-1][:500]}]
     hosted = {'status': 'measured_research', 'match_id': measured.get('evidence_id'), 'map_id': map_id,
-              'selection': selection, 'candidate_id': picked['id'], 'cost': cost}
+              'selection': selection, 'candidate_id': record['id'], 'cost': cost}
     return (snapshot if passed else None), report, hosted, 'implemented' if passed else 'rejected'
 
 
@@ -436,7 +662,9 @@ def propose(cfg, state, client, focus, *, local_review=False):
         client = None
     if upload_control.monitoring_only() and not local_review:
         return (None, 'NOTE fps_plan_tactics: Tactical research is suspended in monitoring-only mode.',
-                {'status': 'monitoring_only', 'match_id': focus.get('match_id')}, 'no_change')
+                {'status': 'monitoring_only', 'match_id': focus.get('match_id'),
+                 'research_status': fps_plan_lifecycle.wait_state('monitoring_only', {'status': 'monitoring_only'})},
+                'monitoring_only')
 
     outcome = outcomes.outcome('fps', focus)
     if focus.get('status') == 'failed':
@@ -559,6 +787,8 @@ def propose(cfg, state, client, focus, *, local_review=False):
     previous = [row for row in attempts if row.get('reference_sha256') == reference_sha]
     plan = fps_plan.validate_book(base_book)
     choices = fps_plan.plan_choices(schema)
+    epoch_rows, stale_rows, epoch = [], [], fps_plan_lifecycle.evidence_epoch(hosted)
+    budget = None
     if guided:
         map_id = review['map_id']
         plan = {'map_profiles': {map_id: plan['map_profiles'][map_id]}}
@@ -590,90 +820,150 @@ def propose(cfg, state, client, focus, *, local_review=False):
                     'qualification_test': 'Replay the cited own-seat contact prefixes and verify the firing decision against weapon readiness.',
                     'evidence_rounds': [row['round'] for row in stalled],
                 }
+                hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                    'manual_review', hosted, choices=choices, rows=epoch_rows)
                 return None, 'NOTE fps_plan_tactics: First-contact firing needs manual qualification.', hosted, 'manual_review'
+            hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                'no_change', hosted, choices=choices, rows=epoch_rows)
             return None, 'NOTE fps_plan_tactics: Verified rounds show no recurring actionable tactical weakness.', hosted, 'no_change'
-        if any(row.get('source_match_id') == hosted['match_id'] for row in previous):
-            return None, 'NOTE fps_plan_tactics: A trial already evaluated this match; wait for new official evidence.', hosted, 'no_change'
+        epoch_rows, stale_rows, epoch = fps_plan_lifecycle.epoch_attempts(state, hosted, reference_sha)
+        duplicate_rows = [row for row in state.get('fps_plan_duplicates') or []
+                          if row.get('evidence_epoch') == epoch and row.get('match_id') == hosted['match_id']]
+        budget = fps_plan_lifecycle.budget_status(epoch_rows, duplicates=len(duplicate_rows))
+        hosted['research_budget'] = budget
+        hosted['stale_attempts'] = len(stale_rows)
+        if budget['exhausted']:
+            hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                'budget_exhausted', hosted, budget=budget, choices=choices, rows=epoch_rows,
+                stale=len(stale_rows))
+            return None, ('NOTE fps_plan_tactics: This evidence epoch exhausted its bounded research budget; '
+                          'it reopens when new official evidence arrives.'), hosted, 'budget_exhausted'
     feedback = None
     cited = None
     experiment = {}
     history = [{key: row[key] for key in ('source_match_id', 'map_id', 'lever', 'fields', 'value',
                                           'accepted', 'selection', 'gain', 'result') if key in row}
                for row in previous[-6:]]
-    for _ in range(2):
-        try:
-            raw = loop.chat_json(cfg.omlx_url, cfg.omlx_model,
-                                 fps_plan_messages(plan, choices, hosted, history,
-                                                   reference.qualification, feedback),
-                                 cfg.omlx_key, max_tokens=1000, think=False, label='fps · tactical plan')
-        except OmlxTransportError:
-            raise
-        except OmlxError as exc:
-            if not str(exc).startswith('oMLX JSON failed:'):
-                raise
-            feedback = 'Return one valid JSON object containing the plan delta.'
-            continue
-        if isinstance(raw, dict) and set(raw) == {'decision', 'reason'} and raw['decision'] == 'no_change':
-            reason = raw['reason']
-            if isinstance(reason, str) and reason.strip():
-                return None, 'NOTE fps_plan_tactics: ' + reason[:500], hosted, 'no_change'
-        if guided and isinstance(raw, dict) and raw.get('decision') == 'manual_review':
-            keys = {'decision', 'component', 'observed_weakness', 'qualification_test', 'evidence_rounds'}
-            if set(raw) == keys:
-                try:
-                    finding = {key: _decision_text(raw, key) for key in keys - {'decision', 'evidence_rounds'}}
-                    if (not isinstance(raw['evidence_rounds'], list) or not raw['evidence_rounds']
-                            or len(raw['evidence_rounds']) > 3
-                            or any(type(n) is not int or n not in reviewed_rounds for n in raw['evidence_rounds'])):
-                        raise ValueError('Manual review requires verified round citations')
-                except (TypeError, ValueError) as exc:
-                    feedback = str(exc)
-                    continue
-                hosted['foundation_review'] = {**finding, 'level': 'L3', 'evidence_rounds': raw['evidence_rounds']}
-                return None, 'NOTE fps_plan_tactics: Manual review. ' + finding['observed_weakness'], hosted, 'manual_review'
-        try:
-            experiment = {}
-            if guided:
-                cited = _guided_target(raw, review)
-                if (raw.keys() & fps_plan_guidance.PLAN_SIGNALS.keys()) - choices.keys():
-                    raise ValueError('Choose only fields with verified recurring signals')
-                experiment = {key: _decision_text(raw, key) for key in
-                              ('observed_weakness', 'expected_improvement', 'falsifier')}
-                related = raw.get('coordination')
-                if len(raw.keys() & choices.keys()) == 2:
-                    experiment['coordination'] = _decision_text(raw, 'coordination')
-                elif related is not None:
-                    raise ValueError('Coordination is reserved for an L2 pair')
-                raw = {key: value for key, value in raw.items()
-                       if key not in {'evidence_rounds', *experiment}}
-            book = fps_plan.apply_proposal(base_book, raw)
-            break
-        except (ValueError, TypeError, KeyError) as exc:
-            feedback = str(exc)
-    else:
-        raise OmlxError('FPS plan proposal failed validation: ' + str(feedback))
-    target = _target(schema, base_book, book)
-    lever = target['lever']
-    fields = target.get('fields', [lever])
-    if guided:
-        values = {field: fps_plan.map_fields(book, map_id)[field] for field in fields}
-        value = values[lever] if len(fields) == 1 else values
-    else:
-        value = book[lever]
-    code = reference.members['agent.py'].decode()
-    archive = fps_plan.build(book, source=code)
-    identity = fps_plan.verify(archive, book=book)
-    repeated = guided and any(all(field in row['signals'] for field in fields) for row in corroboration)
-    equivalent = [row for row in previous
-                  if row.get('candidate_plan_sha256') == identity['plan_sha256']
-                  or (not row.get('candidate_plan_sha256')
-                      and row.get('baseline_plan_sha256') == base_identity['plan_sha256']
-                      and row.get('value') == value and all(row.get(k) == v for k, v in target.items()))]
-    if equivalent and not (repeated and all(row.get('accepted') is True and not row.get('official_outcomes')
-                                           for row in equivalent)):
-        return None, 'NOTE fps_plan_tactics: This effective plan was already evaluated on the foundation.', hosted, 'duplicate'
-    if guided and not repeated and any(row.get('baseline_plan_sha256') == identity['plan_sha256'] for row in previous):
-        return None, 'NOTE fps_plan_tactics: Restoring a previous incumbent requires corroborating match evidence.', hosted, 'no_change'
+    inference = {'calls': 0, 'prompt_bytes': 0, 'input_tokens': 0, 'max_tokens': 0,
+                 'seconds': 0.0, 'retry_tokens': 0, 'attempts': []}
+    for round_index in range(fps_plan_lifecycle.MAX_PROPOSAL_ROUNDS):
+        cited = None
+        experiment = {}
+        for _ in range(2):
+            try:
+                raw = _bounded_raw(cfg, plan, choices, hosted, history, reference.qualification,
+                                   feedback, inference)
+            except _InferenceBlocked as exc:
+                inference['blocked'] = {'reason': str(exc), 'kinds': exc.kinds}
+                hosted['inference'] = inference
+                hosted['reason'] = 'inference blocked: ' + str(exc)
+                fallback = _fallback_target(choices, plan, map_id, review) if guided else None
+                if fallback is None:
+                    hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                        'inference_blocked', hosted, budget=budget,
+                        choices=choices if guided else None,
+                        rows=epoch_rows if guided else (), stale=len(stale_rows) if guided else 0)
+                    return (None, 'NOTE fps_plan_tactics: Inference is blocked by the configured model; '
+                            'the incumbent is retained. ' + str(exc), hosted, 'inference_blocked')
+                lever = next(iter(fallback.keys() & fps_plan_guidance.PLAN_SIGNALS.keys()))
+                inference['fallback'] = {'reason': str(exc), 'kinds': exc.kinds, 'lever': lever}
+                raw = fallback
+            except OmlxError as exc:
+                if not str(exc).startswith('oMLX JSON failed:'):
+                    raise
+                feedback = 'Return one valid JSON object containing the plan delta.'
+                continue
+            hosted['inference'] = inference
+            if isinstance(raw, dict) and set(raw) == {'decision', 'reason'} and raw['decision'] == 'no_change':
+                reason = raw['reason']
+                if isinstance(reason, str) and reason.strip():
+                    hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                        'no_change', hosted, budget=budget if guided else None,
+                        choices=choices if guided else None, rows=epoch_rows if guided else (),
+                        stale=len(stale_rows) if guided else 0)
+                    return None, 'NOTE fps_plan_tactics: ' + reason[:500], hosted, 'no_change'
+            if guided and isinstance(raw, dict) and raw.get('decision') == 'manual_review':
+                keys = {'decision', 'component', 'observed_weakness', 'qualification_test', 'evidence_rounds'}
+                if set(raw) == keys:
+                    try:
+                        finding = {key: _decision_text(raw, key) for key in keys - {'decision', 'evidence_rounds'}}
+                        if (not isinstance(raw['evidence_rounds'], list) or not raw['evidence_rounds']
+                                or len(raw['evidence_rounds']) > 3
+                                or any(type(n) is not int or n not in reviewed_rounds for n in raw['evidence_rounds'])):
+                            raise ValueError('Manual review requires verified round citations')
+                    except (TypeError, ValueError) as exc:
+                        feedback = str(exc)
+                        continue
+                    hosted['foundation_review'] = {**finding, 'level': 'L3', 'evidence_rounds': raw['evidence_rounds']}
+                    hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                        'manual_review', hosted, budget=budget, choices=choices, rows=epoch_rows,
+                        stale=len(stale_rows))
+                    return None, 'NOTE fps_plan_tactics: Manual review. ' + finding['observed_weakness'], hosted, 'manual_review'
+            try:
+                experiment = {}
+                if guided:
+                    cited = _guided_target(raw, review)
+                    if (raw.keys() & fps_plan_guidance.PLAN_SIGNALS.keys()) - choices.keys():
+                        raise ValueError('Choose only fields with verified recurring signals')
+                    experiment = {key: _decision_text(raw, key) for key in
+                                  ('observed_weakness', 'expected_improvement', 'falsifier')}
+                    related = raw.get('coordination')
+                    if len(raw.keys() & choices.keys()) == 2:
+                        experiment['coordination'] = _decision_text(raw, 'coordination')
+                    elif related is not None:
+                        raise ValueError('Coordination is reserved for an L2 pair')
+                    raw = {key: value for key, value in raw.items()
+                           if key not in {'evidence_rounds', *experiment}}
+                book = fps_plan.apply_proposal(base_book, raw)
+                break
+            except (ValueError, TypeError, KeyError) as exc:
+                feedback = str(exc)
+        else:
+            raise OmlxError('FPS plan proposal failed validation: ' + str(feedback))
+        target = _target(schema, base_book, book)
+        lever = target['lever']
+        fields = target.get('fields', [lever])
+        if guided:
+            values = {field: fps_plan.map_fields(book, map_id)[field] for field in fields}
+            value = values[lever] if len(fields) == 1 else values
+        else:
+            value = book[lever]
+        code = reference.members['agent.py'].decode()
+        archive = fps_plan.build(book, source=code)
+        identity = fps_plan.verify(archive, book=book)
+        repeated = guided and any(all(field in row['signals'] for field in fields) for row in corroboration)
+        equivalent = [row for row in previous
+                      if row.get('candidate_plan_sha256') == identity['plan_sha256']
+                      or (not row.get('candidate_plan_sha256')
+                          and row.get('baseline_plan_sha256') == base_identity['plan_sha256']
+                          and row.get('value') == value and all(row.get(k) == v for k, v in target.items()))]
+        if equivalent and not (repeated and all(row.get('accepted') is True and not row.get('official_outcomes')
+                                               for row in equivalent)):
+            entry = fps_plan_lifecycle.duplicate_entry(
+                {**target, 'value': value}, identity, hosted, epoch,
+                'This effective plan was already evaluated on the foundation.')
+            state.setdefault('fps_plan_duplicates', []).append(entry)
+            hosted['duplicate'] = entry
+            tried = [row.get('fields') for row in duplicate_rows] + [entry.get('fields')]
+            allowed = fps_plan_lifecycle.alternatives(choices, epoch_rows, tried) if guided else []
+            budget = fps_plan_lifecycle.budget_status(
+                epoch_rows, duplicates=len([row for row in state.get('fps_plan_duplicates') or []
+                                            if row.get('evidence_epoch') == epoch
+                                            and row.get('match_id') == hosted['match_id']]))
+            hosted['research_budget'] = budget
+            if guided and allowed and not budget['exhausted'] and round_index + 1 < fps_plan_lifecycle.MAX_PROPOSAL_ROUNDS:
+                feedback = ('That effective plan was already evaluated this epoch. Choose a different supported '
+                            f'hypothesis among {allowed}, or return no_change.')
+                continue
+            hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                'duplicate', hosted, budget=budget, choices=choices, rows=epoch_rows,
+                stale=len(stale_rows))
+            return None, 'NOTE fps_plan_tactics: This effective plan was already evaluated on the foundation.', hosted, 'duplicate'
+        if guided and not repeated and any(row.get('baseline_plan_sha256') == identity['plan_sha256'] for row in previous):
+            hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                'no_change', hosted, budget=budget, choices=choices, rows=epoch_rows, stale=len(stale_rows))
+            return None, 'NOTE fps_plan_tactics: Restoring a previous incumbent requires corroborating match evidence.', hosted, 'no_change'
+        break
     snapshot = {'strategy': book, 'code': code, 'author': 'omlx', 'peek_preservation_required': True,
                 'validation_stage': STAGE, 'match_validated': False,
                 'fps_plan': {**identity, **target,
@@ -683,6 +973,10 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 'revision': int((state.get('draft') or {}).get('revision') or 0) + 1,
                 'experiment': {**target, 'value': value, 'hypothesis': book.get('thesis'), **experiment},
                 'at': datetime.now(timezone.utc).isoformat(), 'upload_requested': False}
+    snapshot['inference'] = inference
+    if inference.get('fallback'):
+        snapshot['experiment'].update(selection_source='deterministic_fallback',
+                                      inference_blocked=inference['fallback']['reason'])
     if cited:
         snapshot['experiment'].update(side=fps_plan_guidance.PLAN_SIGNALS[lever][0],
             evidence_rounds=cited, round_evidence=[row for row in review['own_live_rounds'] if row['round'] in cited], played_evidence={
@@ -707,9 +1001,18 @@ def propose(cfg, state, client, focus, *, local_review=False):
                         'research_only' if passed else 'rejected',
            'incumbent': base_book, 'played_version_id': hosted.get('version_id'), 'validation': {
                'report': report, 'summary': tactical.get('summary'),
-           }, 'publication': snapshot.get('publication'),
+           }, 'publication': snapshot.get('publication'), 'evidence_epoch': epoch,
            'gain': tactical.get('gain'), 'summary': tactical.get('summary'),
            'result': tactical.get('reason') or report.splitlines()[-1][:500]}
+    row['inference'] = {key: inference[key] for key in
+                        ('calls', 'prompt_bytes', 'input_tokens', 'max_tokens', 'seconds',
+                         'retry_tokens', 'prompt_compaction', 'blocked', 'fallback') if key in inference}
+    if guided:
+        row['research_budget'] = fps_plan_lifecycle.budget_status(epoch_rows + [row])
+        if not passed:
+            hosted['research_status'] = fps_plan_lifecycle.wait_state(
+                'rejected', hosted, budget=row['research_budget'], choices=choices,
+                rows=epoch_rows + [row], stale=len(stale_rows))
     state['fps_plan_attempts'] = attempts + [row]
     fixed = {'fps_mirage_seat2_obstruction', 'fps_ct_hold_baseline', 'fps_plan_preservation',
              fps_peek_preaim_baseline.CHECK}

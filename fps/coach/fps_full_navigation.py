@@ -240,6 +240,7 @@ def outcome(case,elapsed,arrived,motion,allowance,end,**extra):
     if not arrived:flags.append('objective_incomplete')
     if elapsed>allowance:flags.append('over_time_allowance')
     if motion.max_dwell>2:flags.append('prolonged_dwell')
+    if extra.get('fuse_expired'):flags.append('fuse_expired')
     return {**{k:v for k,v in case.items() if k!='waypoints'},'arrived':bool(arrived),
             'within_allowance':bool(arrived and elapsed<=allowance),
             'without_prolonged_dwell':motion.max_dwell<=2,
@@ -326,7 +327,8 @@ def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=
         obs['map']=observation_map(world.map)
         carrier=case.get('carrying_bomb',case['side']=='T')
         obs['me'].update(carrying_bomb=carrier,has_kit=has_kit)
-        obs['bomb']=({'state':'planted','position':case['goal'],'site':case['target'],'fuse_end_tick':start_tick+2400}
+        obs['bomb']=({'state':'planted','position':case['goal'],'site':case['target'],
+                      'fuse_end_tick':start_tick+case.get('fuse_ticks',2400)}
                      if case['mode']=='retake' else {'state':'carried','carrier_seat':seat,'position':case['start']}
                      if carrier else {'state':'held'})
         if hold_watch is not None:
@@ -359,8 +361,17 @@ def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=
             problem=action_error(action)
             if problem:raise ValueError('Invalid setup action: '+problem)
             for k in range(3):world.mover.step(state,action,speed,world.physics,tick=start_tick+k)
-            obs.pop('map',None);start_tick+=3;obs['bomb']['fuse_end_tick']=start_tick+2400
-    for index in range(int(limit/DT)):
+            obs.pop('map',None);start_tick+=3;obs['bomb']['fuse_end_tick']=start_tick+case.get('fuse_ticks',2400)
+    fuse_ticks=case.get('fuse_ticks',2400) if case['mode']=='retake' else None
+    fuse_end=start_tick+fuse_ticks if fuse_ticks is not None else None
+    fuse_expired=False
+    steps=int(limit/DT)
+    if fuse_end is not None:
+        steps=min(steps+1,int(MAX_SECONDS/DT))
+    for index in range(steps):
+        if fuse_end is not None and start_tick+index*3>=fuse_end:
+            fuse_expired=True
+            break
         before=[state.x,state.y,state.z];old_distance=math.dist(before,case['goal'])
         try:
             if learner:
@@ -436,8 +447,11 @@ def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=
             if learner:previous=action_index
             if arrived:break
         except Exception as exc:error=type(exc).__name__+': '+str(exc)[:180];break
-    result=outcome(case,(index+1)*DT,arrived,motion,allowance,[state.x,state.y,state.z],
+    elapsed_ticks=index if fuse_expired else index+1
+    result=outcome(case,elapsed_ticks*DT,arrived,motion,allowance,[state.x,state.y,state.z],
                    status='measured',first_near_goal_s=first_near,objective_work_s=round(held*DT,3) if not learner else None,
+                   fuse_expired=fuse_expired if fuse_end is not None else None,
+                   fuse_margin_s=(round(fuse_ticks/60.-elapsed_ticks*DT,3) if fuse_end is not None else None),
                    max_consecutive_objective_work_s=round(max_held*DT,3) if not learner else None,
                    route_arrived=route_arrival is not None,route_arrival_s=route_arrival,
                    objective_completed=bool(arrived) if not learner and case['mode']!='setup' else None,

@@ -228,7 +228,7 @@ def _extension_function(node, *, method=False):
 def _apply_extensions(parent, source, plan, artifact):
     declared = extensions(parent['code'], plan)
     modules, pace_imports = racing_driver.package_support(parent['code'])
-    supplied = {key: artifact.get(key, {}) for key in declared}
+    supplied = {key: artifact.get(key) or {} for key in declared}
     if any(not isinstance(supplied[key], dict) or set(supplied[key]) != set(names)
            for key, names in declared.items()):
         raise ValueError('Implementation must supply exactly the declared strategy extensions')

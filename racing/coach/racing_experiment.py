@@ -1373,9 +1373,32 @@ def command(argv):
     settings.add_argument('--maximum-trial-games', type=int, choices=range(2, 25), default=6)
     settings.add_argument('--maximum-plans-per-evidence', type=int, choices=range(1, 11), default=3)
     settings.add_argument('--simulation-budget-s', type=float, default=240.)
+    review = modes.add_parser('review')
+    review.add_argument('candidate', type=Path)
+    review.add_argument('--parent', type=Path)
+    review.add_argument('--hypothesis', default='')
+    review.add_argument('--expected', default='')
+    review.add_argument('--falsifier', default='')
+    review.add_argument('--track')
+    review.add_argument('--weather')
+    review.add_argument('--plan', type=Path)
+    review.add_argument('--artifact', type=Path)
+    review.add_argument('--evidence', type=Path, action='append', default=[])
+    review.add_argument('--output', type=Path)
     args = parser.parse_args(argv)
     if args.mode == 'status':
         print(json.dumps(view(loop.load_state('racing')), ensure_ascii=False, indent=2))
+        return
+    if args.mode == 'review':
+        from coach import racing_external_review
+        plan = json.loads(args.plan.read_text()) if args.plan else None
+        artifact = json.loads(args.artifact.read_text()) if args.artifact else None
+        packet = racing_external_review.review(
+            loop.load_state('racing'), args.candidate, args.parent, hypothesis=args.hypothesis,
+            expected=args.expected, falsifier=args.falsifier,
+            track=args.track, weather=args.weather, plan=plan, artifact=artifact,
+            evidence=args.evidence, output=args.output)
+        print(json.dumps(packet, ensure_ascii=False, indent=2))
         return
     with (loop.STATE / 'coach.lock').open('a') as lock:
         try:

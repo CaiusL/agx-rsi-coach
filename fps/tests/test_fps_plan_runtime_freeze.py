@@ -12,6 +12,7 @@ import pytest
 
 from coach import fps_plan, fps_plan_workflow, loop, training
 from coach.fps_tactics import base_observation
+from coach.omlx import OmlxMalformedJsonError, OmlxOutputExhaustedError
 
 
 AGENT_ID = '7e814cca-e78e-42ba-9fb3-4c351f591a5c'
@@ -212,8 +213,9 @@ def test_stale_draft_yields_to_the_approved_map_baseline(old_plan, monkeypatch, 
     assert candidate['experiment']['evidence_rounds'] == [22, 23]
     assert candidate['experiment']['played_evidence']['sha256'] == focus['training']['sha256']
     assert state['draft'] == old_plan[0]
-    result, _, _, decision = fps_plan_workflow.propose(cfg, state, None, focus)
-    assert result is None and decision == 'no_change'
+    result, _, hosted, decision = fps_plan_workflow.propose(cfg, state, None, focus)
+    assert result is None and decision == 'duplicate'
+    assert hosted['research_status']['state'] == 'duplicate_hypothesis'
 
     state.pop('fps_plan_attempts')
     model.side_effect = None
@@ -224,6 +226,87 @@ def test_stale_draft_yields_to_the_approved_map_baseline(old_plan, monkeypatch, 
     assert candidate is None and decision == 'manual_review'
     assert hosted['protected_runtime_blockers'] == ['fps_mirage_seat2_obstruction']
     assert release.prepare.call_count == 1
+
+
+def test_output_budget_falls_back_to_a_qualified_deterministic_candidate(old_plan, monkeypatch, tmp_path):
+    state, focus = state_for(old_plan[0])
+    reference = fps_plan.active_reference(AGENT_ID)
+    record_played_loss(focus, reference, tmp_path, monkeypatch)
+    exhausted = OmlxOutputExhaustedError(finish_reason='length', usage={'completion_tokens': 1000})
+    model = Mock(side_effect=exhausted)
+    monkeypatch.setattr(loop, 'chat_json', model)
+
+    assess = Mock(side_effect=lambda snapshot, _focus, *, archive: (
+        True, 'PASS paired fixture', {'selection': snapshot['experiment'].get('selection_source')}))
+    monkeypatch.setattr(fps_plan_workflow, 'assess', assess)
+    from coach import release
+    monkeypatch.setattr(release, 'prepare', Mock(return_value={'reviewed': True}))
+    cfg = SimpleNamespace(omlx_url='local', omlx_model='test', omlx_key='')
+
+    candidate, _, hosted, decision = fps_plan_workflow.propose(cfg, state, None, focus)
+
+    assert decision == 'implemented' and candidate is not None
+    assert model.call_count == 2
+    assert hosted['inference']['calls'] == 2
+    assert hosted['inference']['fallback']['lever'] == 'expect_site'
+    assert candidate['experiment']['selection_source'] == 'deterministic_fallback'
+    assert candidate['ready'] is True
+    assess.assert_called_once()
+    assert state['fps_plan_attempts'][-1]['inference']['fallback']['lever'] == 'expect_site'
+    assert candidate['upload_requested'] is False
+
+
+def test_persistent_output_exhaustion_returns_a_truthful_blocked_status(old_plan, monkeypatch, tmp_path):
+    state, focus = state_for(old_plan[0])
+    reference = fps_plan.active_reference(AGENT_ID)
+    record_played_loss(focus, reference, tmp_path, monkeypatch)
+    model = Mock(side_effect=OmlxOutputExhaustedError(finish_reason='length'))
+    monkeypatch.setattr(loop, 'chat_json', model)
+    monkeypatch.setattr(fps_plan_workflow, '_fallback_target', Mock(return_value=None))
+    from coach import release
+    prepare = Mock()
+    monkeypatch.setattr(release, 'prepare', prepare)
+    cfg = SimpleNamespace(omlx_url='local', omlx_model='test', omlx_key='')
+
+    candidate, report, hosted, decision = fps_plan_workflow.propose(cfg, state, None, focus)
+
+    assert candidate is None and decision == 'inference_blocked'
+    assert hosted['research_status']['state'] == 'inference_blocked'
+    assert hosted['research_status']['operator_required'] is True
+    assert hosted['inference']['blocked']['kinds'] == ['output_budget', 'output_budget']
+    assert 'blocked' in report.lower()
+    assert state['draft'] == old_plan[0]
+    assert 'fps_plan_attempts' not in state
+    prepare.assert_not_called()
+
+
+def test_malformed_json_is_retried_once_with_feedback_on_the_normal_path(old_plan, monkeypatch, tmp_path):
+    state, focus = state_for(old_plan[0])
+    reference = fps_plan.active_reference(AGENT_ID)
+    record_played_loss(focus, reference, tmp_path, monkeypatch)
+    map_id = 'borgo-r3-v54'
+    good = {'map_id': map_id, 'expect_site': 'A', 'evidence_rounds': [22, 23],
+            'name': 'Borgo A opening',
+            'thesis': 'Compare settling at A against the B opening in rounds 22 and 23.',
+            'observed_weakness': 'Took damage after movement and before fire in both rounds.',
+            'expected_improvement': 'Reach a settled position sooner.',
+            'falsifier': 'Matched routes arrive later or lose objective access.'}
+    model = Mock(side_effect=[OmlxMalformedJsonError('oMLX JSON failed: truncated object'),
+                              good])
+    monkeypatch.setattr(loop, 'chat_json', model)
+    monkeypatch.setattr(fps_plan_workflow, 'assess', Mock(return_value=(True, 'PASS paired fixture', {})))
+    from coach import release
+    monkeypatch.setattr(release, 'prepare', Mock(return_value={'reviewed': True}))
+    cfg = SimpleNamespace(omlx_url='local', omlx_model='test', omlx_key='')
+
+    candidate, _, hosted, decision = fps_plan_workflow.propose(cfg, state, None, focus)
+
+    assert decision == 'implemented' and candidate is not None
+    assert model.call_count == 2
+    retry_packet = json.loads(model.call_args_list[1].args[2][1]['content'])
+    assert 'valid JSON object' in retry_packet['validation_feedback']
+    assert hosted['inference']['calls'] == 2
+    assert [row['stage'] for row in hosted['inference']['attempts']] == ['normal', 'normal']
 
 
 @pytest.mark.parametrize('before_activation', [False, True])

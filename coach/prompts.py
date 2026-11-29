@@ -200,12 +200,13 @@ def fps_measured_messages(map_id, baseline_plan, measured, attempts, qualificati
     return [
         {"role": "system", "content": (
             "Select one tactical experiment for the admitted AGX FPS game policy from candidates that the "
-            "frozen paired evaluator already measured on the development split. You cannot invent a value: "
-            "choose one candidate_id whose safe flag is true, or return no_change with a reason. "
+            "frozen paired evaluator already measured on the development split and that a verifier rebuilt "
+            "from their exact bytes. You cannot invent a value: choose one candidate_id from the verified "
+            "eligible list, or return no_change with a reason. "
             "Prefer candidates that add objective completions or defuses and report no lost completion, no "
             "lost defuse and no rotation-guard failure. The median deltas are candidate minus reference; "
-            "negative is faster. A smaller measured set is not proof of match gains. If every candidate is "
-            "unsafe or no measured change is meaningful, return {\"decision\":\"no_change\",\"reason\":\"...\"}. "
+            "negative is faster. A smaller measured set is not proof of match gains. If the verified eligible "
+            "list is empty or no measured change is meaningful, return {\"decision\":\"no_change\",\"reason\":\"...\"}. "
             "Otherwise return exactly {\"decision\":\"select\",\"candidate_id\":\"...\",\"name\":\"...\","
             "\"thesis\":\"...\",\"expected_improvement\":\"...\",\"falsifier\":\"...\"} with name at most 48 "
             "characters and the other fields at most 500 characters. State the observable decision the "
