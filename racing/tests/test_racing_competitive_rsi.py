@@ -383,6 +383,29 @@ class CompetitiveRSITests(unittest.TestCase):
         self.assertEqual(row['lineage_status'], 'rolled_back_lineage')
         self.assertEqual(racing_experiment.champion(self.state)['bundle_sha256'], self.base['release_files']['bundle_sha256'])
 
+    def test_authoring_contract_names_missing_extra_and_forbidden_dependencies(self):
+        plan = self.plan('traffic', 'crossover', 'wetting', ['tracking_error'],
+                         helpers=['rsi_traffic_adjustment'])
+        parent = {**self.base, 'bundle_sha256': self.base['release_files']['bundle_sha256']}
+        _, packet, _, _ = racing_experiment.implementation_context(parent, plan, [])
+        self.assertEqual(packet['artifact_contract']['exact_keys']['helpers'], ['rsi_traffic_adjustment'])
+        self.assertIn('getattr', packet['artifact_contract']['forbidden_names'])
+        artifact = {'name': 'bad helper', 'methods': {'tracking_error':
+                    'def tracking_error(self):\n    return self.rsi_traffic_adjustment()'},
+                    'helpers': {'rsi_wrong': 'def rsi_wrong(self):\n    return 0.'}}
+        with self.assertRaisesRegex(ValueError, "helpers missing=.*rsi_traffic_adjustment.*unexpected=.*rsi_wrong"):
+            racing_strategy.apply(parent, plan, artifact)
+        artifact['helpers'] = {'rsi_traffic_adjustment':
+                               'def rsi_traffic_adjustment(self):\n    return getattr(self, "wet")'}
+        with self.assertRaisesRegex(ValueError, 'unsupported dependency: getattr.*rsi_traffic_adjustment'):
+            racing_strategy.apply(parent, plan, artifact)
+        artifact['helpers'] = {'rsi_traffic_adjustment': 'def rsi_traffic_adjustment(self):\n    return 0.1'}
+        candidate = racing_strategy.apply(parent, plan, artifact)
+        self.assertIn('rsi_traffic_adjustment', racing_driver.methods(racing_driver.unpack(candidate['code'])[1]))
+        artifact['methods'] = {'steering': 'def steering(self):\n    return 0.'}
+        with self.assertRaisesRegex(ValueError, 'methods missing=.*tracking_error.*unexpected=.*steering'):
+            racing_strategy.apply(parent, plan, artifact)
+
     def test_authored_module_rejects_top_level_side_effects_and_protected_names(self):
         plan = self.plan('traffic', 'crossover', 'dry', ['tracking_error'], modules=['rsi_traffic'])
         artifact = {'name': 'bad module', 'methods': {'tracking_error':

@@ -315,7 +315,8 @@ def evidence_records(research, track, weather, parent_sha, *, current=None):
         plan = row.get('plan') or {}
         indexes['experiments'][ref] = {**fields(row, 'scope', 'verdict'), **fields(plan, 'objective')}
         add('experiment_history', ref, {
-            **fields(row, 'scope', 'verdict', 'changes', 'official_matches', 'parent_sha256'),
+            **fields(row, 'scope', 'verdict', 'changes', 'official_matches', 'parent_sha256', 'rejection_category'),
+            **({'lesson': str(row['lesson'])[:350]} if row.get('lesson') else {}),
             **fields(plan, 'objective', 'hypothesis', 'mechanism')}, row)
         if performance:
             sim_ref = 'simulation:' + identifier

@@ -101,15 +101,18 @@ def _validate_body(node, previous):
         if isinstance(item, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef)):
             raise ValueError('Strategy method cannot import modules or change global/class state')
         if isinstance(item, ast.Name) and (item.id in FORBIDDEN_NAMES or item.id.startswith('__')):
-            raise ValueError(f'Protected dependency in strategy method: {item.id}')
+            raise ValueError(f'Protected dependency in strategy method: {item.id} '
+                             f'({node.name}, line {item.lineno})')
         if isinstance(item, ast.Attribute) and (item.attr.startswith(('__', '_rsi_')) or
                 item.attr in {'load', 'save', 'dump', 'dumps', 'fromfile', 'tofile', 'memmap', 'ctypeslib', 'lib', 'f2py'}):
-            raise ValueError(f'Protected attribute in strategy method: {item.attr}')
+            raise ValueError(f'Protected attribute in strategy method: {item.attr} '
+                             f'({node.name}, line {item.lineno})')
         if isinstance(item, (ast.Attribute, ast.Subscript)) and isinstance(item.ctx, (ast.Store, ast.Del)):
             if protected(item) or _written_attribute(item) in PROTECTED_METHODS:
                 raise ValueError('Strategy method writes protected vehicle or track state')
         if isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id in FORBIDDEN_NAMES:
-            raise ValueError('Strategy method calls an unsupported dependency')
+            raise ValueError(f'Strategy method calls an unsupported dependency: {item.func.id} '
+                             f'({node.name}, line {item.lineno}). Use only permitted dependencies.')
         if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute):
             if item.func.attr in {'update', 'pop', 'popitem', 'clear', 'setdefault', 'fill', 'resize', 'sort', 'put', 'itemset'}:
                 if protected(item.func.value):
@@ -225,13 +228,46 @@ def _extension_function(node, *, method=False):
     _validate_body(node, ast.Pass())
 
 
+def _exact_mapping(artifact, key, names, message, *, source=False):
+    """Report the exact contract violation; never invent or drop a source edit."""
+    raw = artifact.get(key)
+    # Historically empty lists were accepted for unused extension fields.
+    supplied = {} if raw is None or raw == [] else raw
+    if not isinstance(supplied, dict):
+        raise ValueError(f'{message}: {key} must be an object keyed by {sorted(names)}; '
+                         f'received {type(supplied).__name__}')
+    expected, actual = set(names), set(supplied)
+    if actual != expected:
+        raise ValueError(f'{message}: {key} missing={sorted(expected - actual)}, '
+                         f'unexpected={sorted(actual - expected)}')
+    if source:
+        for name, value in supplied.items():
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f'{key}.{name} must contain nonempty Python source')
+    return supplied
+
+
+def validate_artifact(plan, artifact):
+    """Cheap exact-key preflight before parsing or composing candidate source."""
+    if not isinstance(artifact, dict):
+        raise ValueError('Implementation must return one JSON object')
+    return {
+        'methods': _exact_mapping(artifact, 'methods', plan.get('methods') or [],
+                                  'Implementation must supply exactly the planned methods', source=True),
+        'parameters': _exact_mapping(artifact, 'parameters', plan.get('parameters') or [],
+                                     'Implementation must supply exactly the planned parameters'),
+        **{key: _exact_mapping(artifact, key, plan.get(key) or [],
+                               'Implementation must supply exactly the declared strategy extensions', source=True)
+           for key in ('helpers', 'modules')},
+    }
+
+
 def _apply_extensions(parent, source, plan, artifact):
     declared = extensions(parent['code'], plan)
     modules, pace_imports = racing_driver.package_support(parent['code'])
-    supplied = {key: artifact.get(key) or {} for key in declared}
-    if any(not isinstance(supplied[key], dict) or set(supplied[key]) != set(names)
-           for key, names in declared.items()):
-        raise ValueError('Implementation must supply exactly the declared strategy extensions')
+    supplied = {key: _exact_mapping(artifact, key, names,
+                'Implementation must supply exactly the declared strategy extensions', source=True)
+                for key, names in declared.items()}
     if not any(declared.values()):
         return source, modules, pace_imports
     edits = list((artifact.get('methods') or {}).values())
@@ -279,9 +315,8 @@ def apply(parent, plan, artifact):
     requested = plan.get('methods') or []
     if scoped and 'plan_energy_windows' in requested:
         raise ValueError('Constructor-only energy planning needs a shared scope')
-    edits = artifact.get('methods') or {}
-    if not isinstance(edits, dict) or set(edits) != set(requested):
-        raise ValueError('Implementation must supply exactly the planned methods')
+    mappings = validate_artifact(plan, artifact)
+    edits = mappings['methods']
     source, modules, pace_imports = _apply_extensions(parent, source, plan, artifact)
     old = racing_driver.methods(source)
     for name, replacement in edits.items():
@@ -298,7 +333,10 @@ def apply(parent, plan, artifact):
         if _statement_dump(node.body) == _statement_dump(previous):
             raise ValueError(f'Driver.{name} did not change')
         # replace_method enforces the calling convention and symbol contract.
-        racing_driver.replace_method(source, name, replacement)
+        try:
+            racing_driver.replace_method(source, name, replacement)
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError(f'Driver.{name}: {exc}') from exc
         if scoped:
             node.body = [ast.If(test=ast.parse(_guard(change_scope, launch=launch), mode='eval').body,
                               body=node.body, orelse=old[name].body)]
@@ -308,9 +346,7 @@ def apply(parent, plan, artifact):
                 node.body = [ast.If(test=branch.test, body=branch.body, orelse=node.body)]
             replacement = ast.unparse(ast.fix_missing_locations(node))
         source = racing_driver.replace_method(source, name, replacement)
-    parameters = artifact.get('parameters') or {}
-    if not isinstance(parameters, dict) or set(parameters) != set(plan.get('parameters') or []):
-        raise ValueError('Implementation must supply exactly the planned parameters')
+    parameters = mappings['parameters']
     book = _parameters(parent['strategy'], parameters, change_scope)
     if launch and parameters:
         raise ValueError('Launch-only coverage requires launch-scoped methods')

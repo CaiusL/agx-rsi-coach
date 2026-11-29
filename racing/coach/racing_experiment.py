@@ -13,6 +13,7 @@ from coach.omlx import OmlxError, OmlxPromptBudgetError, OmlxTransportError, cha
 
 SCHEMA = 1
 STATE_KEY = 'racing_research'
+AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v2'
 OBJECTIVES = ('reliability', 'qualifying', 'race pace', 'sector losses', 'damage', 'braking',
               'cornering', 'acceleration', 'racing line', 'traffic', 'car setup', 'tyres',
               'pit strategy', 'energy', 'weather', 'launch')
@@ -433,7 +434,7 @@ def basis(cfg, state, focus, parent):
     return racing_validation.sha(json.dumps([SCHEMA, parent['bundle_sha256'], focus.get('match_id'),
         (focus.get('public_analysis') or {}).get('schema'), (focus.get('training') or {}).get('sha256'),
         state.get('improvement_plan_generation', 0), getattr(cfg, 'omlx_model', None),
-        racing_validation.fingerprint(), policy(state)['callback_budget_ms'],
+        AUTHORSHIP_CONTRACT, racing_validation.fingerprint(), policy(state)['callback_budget_ms'],
         [(row['match_id'], (row.get('package') or {}).get('bundle_sha256'), row.get('analysis_schema'))
          for row in list((state.get(STATE_KEY) or {}).get('official', {}).values())[-16:]],
         (state.get(STATE_KEY) or {}).get('calibration', [])], sort_keys=True).encode())
@@ -444,6 +445,19 @@ PROTECTED_CONTEXT = (
     'protected vehicle state, frozen assets and evaluator. Simulation is diagnostic. '
     'Keep official outcomes, simulated outcomes and unknown measurements distinct.'
 )
+
+
+def recent_authorship_failures(research, focus, parent):
+    """Exact-parent authoring errors are not evidence of poor racing performance."""
+    rows = [row for row in research.get('experiments', {}).values()
+            if row.get('parent_sha256') == parent['bundle_sha256']
+            and row.get('rejection_category') == 'authorship']
+    rows.sort(key=lambda row: (row.get('source_match_id') == focus.get('match_id'),
+                               row.get('created_at') or ''), reverse=True)
+    return [{'experiment_id': row['id'], 'error': str(row.get('lesson') or '')[:400],
+             'scope': {key: (row.get('plan') or {}).get(key, [])
+                       for key in ('methods', 'parameters', 'helpers', 'modules')}}
+            for row in rows[:3]]
 
 
 def diagnosis_context(state, focus, parent):
@@ -474,6 +488,7 @@ def diagnosis_context(state, focus, parent):
         'shared_parameters': sorted(racing_strategy.PARAMETERS),
         'condition_parameters': sorted(racing_strategy.CONDITION_FIELDS),
         'retained_evidence': {'official': len(research['official']), 'experiments': len(research['experiments'])},
+        'recent_authorship_failures': recent_authorship_failures(research, focus, parent),
     }
     leading = []
     legacy = sorted(enumerate(state.get('racing_sim_attempts') or []),
@@ -518,6 +533,8 @@ def _propose_plan(cfg, state, focus, parent):
         'evidence (list), hypothesis, mechanism, falsifier, track and weather (null means shared), methods and parameters '
         '(name lists), and scope_justification for coordinated changes. Optional helpers name new Driver methods. '
         'Optional modules name new Python modules. Use distinct fresh rsi_ names across both lists and omit unused lists. '
+        'Treat authorship errors as untested hypotheses, not adverse race results. After extension or dependency '
+        'failures prefer the smallest supported change to existing methods/parameters; declare extensions only if necessary. '
         'Use measure launch only for launch-only work. Alternatively return need_evidence or '
         'no_change with reason.', required, optional, lookup, 3000)
     return _plan(parent, proposal)
@@ -540,6 +557,15 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
     repair_fields = ('accepted', 'reasons', 'selected_draft_id')
     required = {'champion': racing_prompt.champion_summary(parent), 'plan': plan,
                 'method_index': {name: indexes[name] for name in methods},
+                'artifact_contract': {
+                    'exact_keys': {key: list(plan.get(key) or [])
+                                   for key in ('methods', 'parameters', 'helpers', 'modules')},
+                    'method_signatures': {name: f'{name}({ast.unparse(nodes[name].args)})' for name in methods},
+                    'format': 'name string; methods/helpers/modules map names to source strings; parameters maps names to values',
+                    'exact_edits': 'methods and edits may partition the planned method names, never overlap or add names',
+                    'bindings': 'existing Driver methods, self.<declared helper>, <declared module>.<function>; math and np supplied',
+                    'forbidden_names': sorted(racing_strategy.FORBIDDEN_NAMES),
+                },
                 'latest_repair': racing_prompt.fields(feedback[-1], *repair_fields) if feedback else None}
     optional, complete = [], []
     for name, method in methods.items():
@@ -577,6 +603,24 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
         evidence_track, evidence_weather = track or result.get('track'), weather or result.get('weather')
         rows, details, adverse = racing_prompt.evidence_records(
             research, evidence_track, evidence_weather, parent['bundle_sha256'], current=current)
+        # Keep a repair attached to the exact preceding rejected implementation.
+        # The bounded prompt packer may omit source, but it remains retrievable.
+        if feedback:
+            installed = state.get('improvement_plan') or {}
+            prior = [row for row in research.get('experiments', {}).values()
+                     if row.get('parent_sha256') == parent['bundle_sha256']
+                     and row.get('plan_basis') == installed.get('basis')
+                     and row.get('plan_started_at') == installed.get('created_at')
+                     and row.get('job_id', state.get('_plan_job_id')) == state.get('_plan_job_id')
+                     and isinstance(row.get('artifact'), dict)]
+            prior.sort(key=lambda row: row.get('created_at') or '')
+            if prior:
+                rejected = prior[-1]
+                ref = 'artifact:rejected:' + rejected['id']
+                lookup[ref] = rejected['artifact']
+                required['latest_repair']['rejected_artifact_ref'] = ref
+                required['latest_repair']['failure_category'] = rejected.get('rejection_category')
+                optional.append(('repair_artifact', ref, rejected['artifact']))
         if result:
             required['current_race'] = racing_prompt.official_summary(result, current=True)
             lookup[f'race:{current}'] = result
@@ -591,16 +635,20 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
 
 
 def normalize_method_edits(artifact, methods):
+    if not isinstance(artifact, dict):
+        raise OmlxError('Implementation must return one JSON object.')
     edits = artifact.get('edits')
     if edits is None:
         return artifact
     replacements = artifact.get('methods') or {}
-    if not isinstance(edits, dict) or not isinstance(replacements, dict) or set(edits) & set(replacements):
-        raise OmlxError('Return full method definitions or exact edits, once per selected method.')
+    if not isinstance(edits, dict) or not isinstance(replacements, dict):
+        raise OmlxError('methods and edits must be JSON objects keyed by planned method names.')
+    if overlap := set(edits) & set(replacements):
+        raise OmlxError(f'Return full method definitions or exact edits, once per selected method. Overlap: {sorted(overlap)}')
     changed = dict(replacements)
     for name, blocks in edits.items():
         if name not in methods or not isinstance(blocks, list) or not blocks:
-            raise OmlxError('Exact edits must target a selected method.')
+            raise OmlxError(f'Exact edits must target a selected method: {name}; allowed={sorted(methods)}.')
         original = methods[name].splitlines()
         replacements = []
         for block in blocks:
@@ -611,7 +659,8 @@ def normalize_method_edits(artifact, methods):
             matches = [index for index in range(len(original) - len(before) + 1)
                        if original[index:index + len(before)] == before]
             if len(matches) != 1 or matches[0] == 0 or before == after:
-                raise OmlxError('Before lines must uniquely match the supplied method body and change it.')
+                raise OmlxError(f'Before lines must uniquely match the supplied method body and change it. '
+                                f'Method {name}: {len(matches)} matching anchors.')
             replacements.append((matches[0], len(before), after))
         end = len(original)
         for index, count, after in sorted(replacements, key=lambda item: item[0], reverse=True):
@@ -626,12 +675,16 @@ def normalize_method_edits(artifact, methods):
 def _implementation(cfg, parent, plan, feedback, state=None, focus=None):
     methods, required, optional, lookup = implementation_context(parent, plan, feedback, state, focus)
     artifact = _ask(cfg, 'racing · strategy implementation',
-        PROTECTED_CONTEXT + ' Return JSON with a distinct name, complete replacement defs in methods, selected '
-        'parameters, declared helpers as Driver defs and declared modules as plain functions. Use module.function. '
-        'Preserve signatures, units and state used by callers. No files, imports, global mutations or unauthorized '
-        'methods. The harness installs scope guards and supplies math, NumPy and declared module bindings. '
-        'For a large method you may instead use edits mapping its name to a list of exact before and after '
-        'source blocks including indentation. Inspect numbered parts for exact anchors. Do not guess missing source.',
+        PROTECTED_CONTEXT + ' Follow artifact_contract.exact_keys exactly. Return one JSON object with name '
+        'and object mappings methods, parameters, helpers, modules (omit unused fields or use {}). '
+        'Each planned method must have one complete def string in methods or exact before/after blocks in edits. '
+        'No extra or missing names, no nested lists for helpers/modules. Every declared helper must be a complete '
+        'def with self first, referenced by the edited code; every declared module must contain only referenced plain defs. '
+        'Call self.<helper> or <module>.<function>; do not import modules yourself. Preserve method signatures, '
+        'units and caller state. No forbidden dependencies, including getattr/setattr; read only known legal fields. '
+        'No files, global mutations or unauthorized methods. The harness installs scope guards and supplies math, np '
+        'and declared module bindings. Preserve all planned keys on repair; correct the exact error from latest_repair. '
+        'Inspect numbered source parts for exact anchors or the rejected artifact reference. Do not guess missing source.',
         required, optional, lookup, 12000)
     return normalize_method_edits(artifact, methods)
 
@@ -695,10 +748,14 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
     if not persisted:
         attempts = data(state).setdefault('plan_attempts', {})
         attempt_id = f'{key}:{len([row for row in attempts.values() if row["basis"] == key]) + 1}'
-        attempt = attempts[attempt_id] = {'basis': key, 'at': now(), 'status': 'planning'}
+        attempt = attempts[attempt_id] = {'basis': key, 'at': now(), 'status': 'planning',
+                                          'source_match_id': focus.get('match_id'),
+                                          'parent_sha256': parent['bundle_sha256']}
         try:
             primary = _propose_plan(cfg, state, focus, parent)
-            attempt.update(status=primary['decision'], hypothesis=hypothesis_key(primary))
+            attempt.update(status=primary['decision'], hypothesis=hypothesis_key(primary),
+                           contract={field: list(primary.get(field) or [])
+                                     for field in ('methods', 'parameters', 'helpers', 'modules')})
             if attempt['hypothesis'] and any(
                     old_id != attempt_id and old['basis'] == key and old.get('hypothesis') == attempt['hypothesis']
                     for old_id, old in attempts.items()):
@@ -710,6 +767,7 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
         except (OmlxError, ValueError, TypeError) as exc:
             if attempt['status'] != 'repeated':
                 attempt['status'] = 'invalid'
+            attempt['error'] = str(exc)[:600]
             improvement_plan.planning_failed(state, 'racing', key, exc)
             state['improvement_plan']['status'] = 'planning_replan'
             state['manual_result'] = {'game': 'racing', 'action': 'improve', 'status': 'no_candidate',
@@ -731,15 +789,16 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
     experiment = {'id': eid, 'created_at': now(), 'source_match_id': focus.get('match_id'),
                   'scope': racing_strategy.scope(plan.get('track'), plan.get('weather')), 'plan': plan,
                   'plan_basis': key, 'plan_started_at': persisted['created_at'],
+                  'plan_attempt_id': persisted.get('racing_attempt_id'), 'job_id': job['id'],
                   'parent_sha256': parent_sha, 'parent_source_sha256': racing_validation.sha(parent['code'].encode()),
                   'parent_archive': parent['archive'], 'verdict': 'rejected', 'rejection_category': 'authorship'}
     accepted = False
     try:
         artifact = job.get('submitted_artifact')
         if artifact is None:
+            experiment['implementation_calls'] = 1
             artifact = _implementation(cfg, parent, plan, job.get('verdicts', []), state, focus)
             job['submitted_artifact'] = artifact
-            experiment['implementation_calls'] = 1
             checkpoint()
         else:
             experiment['implementation_calls'] = 1  # Resuming the recorded provider response.
@@ -805,7 +864,11 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
                             experiment.get('draft_id'), retry=not accepted)
     if persisted['status'] == 'waiting_result':
         if plan_row := data(state).get('plan_attempts', {}).get(persisted.get('racing_attempt_id')):
-            plan_row['status'] = 'completed' if accepted else 'exhausted'
+            plan_row['status'] = 'completed' if any(item.get('status') == 'passed' for item in persisted['jobs']) else 'exhausted'
+            trials = [row for row in data(state)['experiments'].values()
+                      if row.get('plan_attempt_id') == persisted.get('racing_attempt_id')]
+            plan_row['authorship_only'] = bool(trials) and all(
+                row.get('rejection_category') == 'authorship' and not row.get('functional') for row in trials)
     local_ready = local_review is not None and accepted
     state['manual_result'] = {'game': 'racing', 'action': 'improve', 'request_id': request_id,
                               'status': 'review_ready' if local_ready else
@@ -1073,7 +1136,9 @@ def effectiveness(research):
                          'repeated_hypotheses': authorship['repeated'], 'plans_completed': authorship['completed'],
                          'plans_exhausted': authorship['exhausted'], 'diagnosis_calls': len(attempts),
                          'implementation_calls': sum(row.get('implementation_calls', 0) for row in rows),
-                         'implementation_call_records': sum('implementation_calls' in row for row in rows)},
+                         'implementation_call_records': sum('implementation_calls' in row for row in rows),
+                         'authorship_failures': rejections['authorship'],
+                         'invalid_diagnoses': authorship['invalid']},
             'validation': {'functional_reports': sum(bool(row.get('functional')) for row in rows),
                            'rejections': dict(rejections), 'performance_rejections': 0,
                            'simulator_functional_rejections': rejections['functional_in_simulation'],
