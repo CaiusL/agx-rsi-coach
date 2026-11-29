@@ -136,14 +136,43 @@ class BoundedProposalTests(unittest.TestCase):
     def test_oversized_prompt_is_compacted_before_the_first_call(self):
         meter = inference()
         self.hosted = self.large_hosted()
-        with patch.object(fps_plan_workflow, 'PROMPT_BYTE_LIMIT', 2000), \
+        # Exercise a budget the compact representation can actually satisfy.
+        compact, _ = fps_plan_workflow._compact_prompt_evidence(self.hosted)
+        def size(hosted):
+            messages = fps_plan_workflow.fps_plan_messages(self.plan, self.choices, hosted, [], {}, None)
+            return fps_plan_workflow.prompt_usage(self.cfg, self.cfg.omlx_model, messages)['prompt_bytes']
+        limit = size(compact)
+        self.assertLess(limit, size(self.hosted))
+        with patch.object(fps_plan_workflow, 'PROMPT_BYTE_LIMIT', limit), \
                 patch('coach.loop.chat_json', return_value={'decision': 'no_change', 'reason': 'ok'}) as model:
             self.bounded(meter)
+        self.assertEqual(model.call_count, 1)
+        self.assertLessEqual(meter['prompt_bytes'], limit)
         packet = json.loads(model.call_args.args[2][1]['content'])
         self.assertTrue(packet['hosted_context']['round_situation']['omitted_for_prompt_budget'])
         compaction = meter['prompt_compaction']
         self.assertIn('round_situation', compaction['omitted'])
         self.assertGreater(compaction['bytes_before'], compaction['bytes_after'])
+
+    def test_compaction_cannot_bypass_a_hard_input_limit(self):
+        meter = inference()
+        self.hosted = self.large_hosted()
+        with patch.object(fps_plan_workflow, 'PROMPT_BYTE_LIMIT', 2000), \
+                patch('coach.loop.chat_json') as model:
+            with self.assertRaises(fps_plan_workflow._InferenceBlocked):
+                self.bounded(meter)
+        model.assert_not_called()
+        self.assertEqual(meter['calls'], 0)
+
+    def test_mixed_transport_failures_are_bounded(self):
+        meter = inference()
+        with patch('coach.loop.chat_json', side_effect=[
+                OmlxOutputExhaustedError(finish_reason='length'),
+                omlx.OmlxConnectionError('connection reset')]) as model:
+            with self.assertRaises(fps_plan_workflow._InferenceBlocked):
+                self.bounded(meter)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(meter['calls'], 2)
 
     def test_deterministic_fallback_satisfies_the_guided_contract(self):
         review = {'map_id': 'borgo-r3-v54', 'own_live_rounds': review_rows()}

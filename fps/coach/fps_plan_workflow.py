@@ -565,8 +565,9 @@ def active_measured_choices(state, focus, reference, map_id):
 def research_measured(cfg, state, focus, measured, map_id, *, selection='llm', allow_active=False):
     """Select one verified measurement record and re-assess its exact ZIP.
 
-    Local-only: requires the operator's local RSI opt-in and a verified inactive
-    study release, never writes a publication receipt, and never uploads. Caller
+    Local-only: requires the operator's local RSI opt-in, and either a verified
+    inactive study release or explicit exact-pin verified match evidence.
+    Never writes a publication receipt and never uploads. Caller
     metadata is not trusted: every record is digest-checked, candidate bytes are
     rebuilt, and the `safe` flag and outcome vector are recomputed before any
     candidate can be ranked or selected. Development selection stays on the

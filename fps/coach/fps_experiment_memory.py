@@ -228,9 +228,9 @@ def classify(*, status="measured", ok=False, gain=False, reason="", summary=None
     if (coverage.get("measured_pairs") != coverage.get("required_pairs") or coverage.get("not_run_pairs")
             or summary.get("evidence_level") != "L3" or summary.get("objective_measurable") is not True):
         return "insufficient_evidence", "Coverage or evidence level is incomplete."
-    if summary.get("lost_completions") or summary.get("lost_defuses_after_setup") \
-            or summary.get("rotation_guard_failures"):
-        return "measured_regression", "The candidate loses a completion, defuse or rotation guard."
+    if (summary.get("lost_completions") or summary.get("lost_defuses_after_setup")
+            or summary.get("rotation_guard_failures") or summary.get("material_retake_regressions")):
+        return "measured_regression", "The candidate loses a completion, defuse, rotation guard or material retake margin."
     if not ok:
         return "insufficient_evidence", reason or "The measurement did not pass its behavior checks."
     if gain:

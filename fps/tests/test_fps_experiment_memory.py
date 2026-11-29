@@ -185,6 +185,20 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(len(view["experiments"]), 1)
             self.assertEqual(view["duplicates"][0]["record_id"], first["record_id"])
 
+    def test_truncated_multibyte_tail_recovery_preserves_prior_record(self):
+        reference = study()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memory.jsonl"
+            first = metadata_row(reference)
+            first["note"] = "日本語"
+            path.write_bytes((json.dumps(first, ensure_ascii=False) + "\n").encode("utf-8"))
+            with path.open("ab") as handle:
+                handle.write(b'{"note":"' + "日本語".encode("utf-8")[:-1])
+            self.assertEqual(memory.load(path), [first])
+            second = metadata_row(reference, lever="expect_site")
+            memory.append(path, [second])
+            self.assertEqual(memory.load(path), [first, second])
+
     def test_late_result_does_not_override_the_newer_result(self):
         reference = study()
         with tempfile.TemporaryDirectory() as directory:

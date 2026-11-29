@@ -60,13 +60,34 @@ class MapSelectionTests(unittest.TestCase):
 
 
 class MeasuredBranchTests(unittest.TestCase):
-    def test_production_reference_never_uses_the_measured_branch(self):
+    def test_unapproved_schema_never_uses_the_measured_branch(self):
         with patch('coach.fps_plan.active_reference', return_value=production_reference()), \
                 patch('coach.fps_experiment_memory.run_measured') as run, \
                 patch('coach.fps_plan_workflow.research_measured') as measured:
             self.assertIsNone(fps_local_rsi._measured(Mock(), {}, {}, MAP))
         run.assert_not_called()
         measured.assert_not_called()
+
+    def test_active_reference_requires_verified_choices_before_measuring(self):
+        from coach import fps_plan
+        fixture = schema4_fixture.reference()
+        reference = fps_plan.Reference(fixture.bundle, fixture.members, fixture.book,
+            {**fixture.identity, 'reference': {**fixture.identity['reference'], 'study_reference': False}})
+        focus = {'match_id': 'm-1'}
+        with patch('coach.fps_plan.active_reference', return_value=reference), \
+                patch('coach.fps_plan_workflow.active_measured_choices', return_value=None), \
+                patch('coach.fps_experiment_memory.run_measured') as run:
+            self.assertIsNone(fps_local_rsi._measured(Mock(), {}, focus, MAP))
+            run.assert_not_called()
+        expected = (Mock(), 'PASS', {}, 'implemented')
+        with patch('coach.fps_plan.active_reference', return_value=reference), \
+                patch('coach.fps_plan_workflow.active_measured_choices', return_value={'expect_site': ('A', 'B')}), \
+                patch('coach.fps_experiment_memory.run_measured',
+                      return_value={'status': 'selected', 'measurements': [{'id': 'm'}]}) as run, \
+                patch('coach.fps_plan_workflow.research_measured', return_value=expected) as measured:
+            self.assertEqual(fps_local_rsi._measured(Mock(), {}, focus, MAP), expected)
+            self.assertEqual(run.call_args.kwargs['levers'], ['expect_site'])
+            self.assertTrue(measured.call_args.kwargs['allow_active'])
 
     def test_selected_run_is_handed_to_the_normal_measured_workflow(self):
         study = schema4_fixture.reference()
