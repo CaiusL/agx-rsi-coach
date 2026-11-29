@@ -503,20 +503,27 @@ def assess(snapshot, focus, *, archive=None, study=None, splits=None):
     kwargs = {'fields': metadata['fields']} if 'fields' in metadata else {}
     if splits is not None:
         kwargs['splits'] = tuple(splits)
+    if study is not None:
+        kwargs['study'] = study
     tactical = fps_plan_evidence.evaluate(baseline_archive, archive, lever=metadata['lever'], records=records, **kwargs)
     if metadata.get('level') == 'L2':
         map_id = metadata['map_id']
         values = fps_plan.map_fields(book, map_id)
         tactical['constituents'] = {}
         for field in metadata['fields']:
-            constituent = fps_plan.apply_proposal(base_book, {'map_id': map_id, field: values[field]})
+            study_kwargs = {'study': study} if study is not None else {}
+            constituent = fps_plan.apply_proposal(base_book, {'map_id': map_id, field: values[field]}, **study_kwargs)
             tactical['constituents'][field] = fps_plan_evidence.evaluate(
-                baseline_archive, fps_plan.build(constituent), lever=field, fields=[field], records=records,
-                **({'splits': tuple(splits)} if splits is not None else {}))
+                baseline_archive, fps_plan.build(constituent, **study_kwargs), lever=field, fields=[field], records=records,
+                **study_kwargs, **({'splits': tuple(splits)} if splits is not None else {}))
         if any(row.get('status') != 'measured' or row.get('errors') for row in tactical['constituents'].values()):
             tactical.update(ok=False, reason='A constituent could not be measured on the same incumbent.')
-    passed = tactical['ok'] and (validation_policy.experimental('fps') or bool(tactical['gain']))
-    verdict = {key: tactical.get(key) for key in ('lever', 'gain', 'reason', 'identity', 'summary')}
+    qualified = bool(tactical.get('ok') and tactical.get('gain') and tactical.get('admissible'))
+    tactical['qualified_improvement'] = qualified
+    tactical['experimental_trial'] = bool(tactical.get('ok') and not qualified and validation_policy.experimental('fps'))
+    passed = qualified or tactical['experimental_trial']
+    verdict = {key: tactical.get(key) for key in ('lever', 'gain', 'admissible', 'qualified_improvement',
+                                                  'experimental_trial', 'reason', 'identity', 'summary')}
     report.append(('PASS' if passed else 'FAIL') + ' fps_plan_tactics: ' + json.dumps(verdict, sort_keys=True))
     return passed, '\n'.join(report), {**tactical, 'preservation': preserved}
 

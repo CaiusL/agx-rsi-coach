@@ -35,7 +35,8 @@ class MetricContractTests(unittest.TestCase):
                                            "B": {"objective_completed": True, "elapsed_s": 25.10}}
         gain, summary = fps_plan_evidence._objective_delta(rows)
         self.assertEqual(summary["median_completed_retake_delta_s"], -1.225)
-        self.assertTrue(gain)
+        self.assertFalse(gain)  # A +15.1 s site regression cannot qualify via the median.
+        self.assertEqual(summary["material_retake_regressions"], ["borgo:plant-B"])
 
     def test_both_failed_is_a_measured_failure_not_success(self):
         summary = metrics.summarize_pairs([pair("m", False, False)])

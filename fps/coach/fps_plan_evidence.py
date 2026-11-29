@@ -51,7 +51,7 @@ LIMITS = (
     "Both CT opening arms face the same A and B planted-bomb reveals at a fixed tick. "
     "Each reveal starts from that arm's settled opening endpoint and replays the same own-observation prefix. "
     "Rotation decision probes hold the supplied own pose fixed and report commitment and movement commands; "
-    "objective rotation probes apply the supplied movement simulator from the first emitted movement and time a "
+    "objective rotation probes advance committed movement and all post-reveal actions and time a "
     "closed-loop retake of the other site, including defuse work, after the same plant reveal on both arms. "
     "The declared fuse is enforced: work that would end after fuse expiry is not counted as a completed objective. "
     "Objective rotation outcomes depend on when the plant lands relative to the emitted route; a plant during a "
@@ -408,14 +408,16 @@ def _rotation_probe(policy, mapping, plan, scenario, nav, fixture, world=None):
         obs.pop("map", None)
         memory = policy.MEM.get("ct_rotation") or {}
         support_until = memory.get("support_until", support_until)
-        if committed is None and memory.get("target"):
+        if tick <= fixture["end_tick"] and committed is None and memory.get("target"):
             committed = {key: memory.get(key) for key in ("target", "reason", "committed_at", "planned_length_m", "quiet_since")}
-        if emitted_move is None and committed is not None and _moves(action):
+        if tick <= fixture["end_tick"] and emitted_move is None and committed is not None and _moves(action):
             emitted_move = {"tick": tick, "action": action}
             if not objective:
                 break
             moving = True
-        if not (objective and moving and state is not None):
+        # A legal ordinary retake after the reveal does not require a pre-plant
+        # rotation commitment. Never suppress its physical movement or objective work.
+        if not (objective and state is not None and (moving or tick >= reveal)):
             continue
         before = [state.x, state.y, state.z]
         distance = math.dist(before, goal)
@@ -674,50 +676,9 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
         all(row[key].get("status", "measured") == "measured" for key in policies) for row in decisions
     )
     objective_rows = opening_field in OPENING_ROLES
-    local_gain, score = _objective_delta(rows)
-    rotation_added, rotation_lost = [], []
-    rotation_completed, rotation_failed, rotation_retained = [], [], []
-    rotation_margins = {}
-    for row in rotations:
-        before = row["reference"].get("objective")
-        after = row["candidate"].get("objective")
-        if not before or not after:
-            continue
-        case_id = f"{row['map_id']}:{row['scenario']}"
-        if after.get("objective_completed"):
-            rotation_completed.append(case_id)
-        elif after.get("status") == "retained":
-            rotation_retained.append(case_id)
-        else:
-            rotation_failed.append(case_id)
-        if before["objective_completed"] != after["objective_completed"]:
-            (rotation_added if after["objective_completed"] else rotation_lost).append(case_id)
-        elif before["objective_completed"] and None not in (before.get("fuse_margin_s"), after.get("fuse_margin_s")):
-            rotation_margins[case_id] = round(after["fuse_margin_s"] - before["fuse_margin_s"], 3)
-    rotation_objective = bool(rotation_completed or rotation_failed or rotation_retained)
-    if rotation_added or rotation_lost:
-        score["added_defuses_after_setup"] = list(score.get("added_defuses_after_setup") or []) + rotation_added
-        score["lost_defuses_after_setup"] = list(score.get("lost_defuses_after_setup") or []) + rotation_lost
-    if rotation_objective:
-        score["rotation_outcomes"] = {
-            "objective_cases": [f"{row['map_id']}:{row['scenario']}" for row in rotations
-                                if row["reference"].get("objective")],
-            "decision_only_cases": [f"{row['map_id']}:{row['scenario']}" for row in rotations
-                                    if not row["reference"].get("objective")],
-            "completed": rotation_completed, "failed": rotation_failed, "retained": rotation_retained,
-            "added_defuses": rotation_added, "lost_defuses": rotation_lost,
-            "fuse_margin_delta_s": rotation_margins,
-            "median_fuse_margin_delta_s": fps_plan_metrics.median(rotation_margins.values()),
-        }
-        score["rotation_coverage"] = {
-            "measured_pairs": sum(bool(row["reference"].get("objective")) for row in rotations),
-            "decision_only_pairs": sum(not row["reference"].get("objective") for row in rotations),
-            "required_pairs": len(rotations),
-        }
-    if objective_rows or rotation_added or rotation_lost:
-        local_gain = fps_plan_metrics.gain(score)
-    else:
-        local_gain = False
+    score = fps_plan_metrics.summarize_pairs(rows if objective_rows else [])
+    fps_plan_metrics.merge_rotation_objectives(score, rotations, rotation_only=lever in ROTATION_LEVERS)
+    rotation_objective = bool((score.get("rotation_coverage") or {}).get("required_pairs"))
     score["evidence_level"] = "L3" if objective_rows or rotation_objective else "L2"
     score["evidence_levels"] = {
         "L1_compatibility": "package integrity, protected members and legal actions",
@@ -727,14 +688,9 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
         "L4_contextual": "blocked: the supplied simulators omit opponent combat, damage and reactions",
         "L5_official": "not collected: hosted official evidence requires separately authorized operation",
     }
-    if not objective_rows:
-        decision_only = (len(rows) if lever in BUY_LEVERS else
-                         sum(1 for row in rotations if not row["reference"].get("objective")))
-        score["decision_only_cases"] = decision_only
-        measured = len(rows) if lever in BUY_LEVERS else score.get("rotation_coverage", {}).get("measured_pairs", 0)
-        score["coverage"] = {"measured_pairs": measured,
-                             "not_run_pairs": 0, "unavailable_pairs": 0, "error_pairs": 0,
-                             "required_pairs": len(rows if lever in BUY_LEVERS else rotations)}
+    score["rotation_fixture_scope"] = "fixed_scenario_reproducibility_only" if rotations else None
+    score["decision_only_cases"] = (len(rows) if lever in BUY_LEVERS else
+                                    (score.get("rotation_coverage") or {}).get("decision_only_pairs", 0))
     if delay_field:
         score["departure_command_delta_ticks"] = {row["id"]: row["departure_command_delta_ticks"] for row in rows}
     if lever in BUY_LEVERS:
@@ -745,6 +701,7 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     ]
     score["rotation_guard_failures"] = guard_failures
     objective_losses = score.get("lost_completions", []) + score.get("lost_defuses_after_setup", [])
+    local_gain = fps_plan_metrics.gain(score)
     expected_changes = len(rows) if opening_field in OPENING_ROLES else 1
     ok = bool(changed and changed >= expected_changes and paired == len(decisions) and not errors and not guard_failures)
     reason = "Paired callbacks emitted a different legal plan decision."
@@ -752,7 +709,7 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
         reason = "A paired measurement, emitted decision, rotation guard, or action check failed."
     elif objective_losses:
         reason = "Paired decisions were legal. A matched opening or retake lost completion."
-        if selected_map_id or lever == "expect_site" or rotation_lost:
+        if selected_map_id or lever == "expect_site" or lever in ROTATION_LEVERS:
             ok = False
     return {
         **result, "status": "measured", "ok": ok, "gain": ok and local_gain, "reason": reason,

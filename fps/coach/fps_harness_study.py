@@ -151,8 +151,11 @@ def candidate_rows(study):
 def score(result, split):
     rows = [row for row in result.get("cases", []) if row.get("reset") == split]
     summary = fps_plan_metrics.summarize_pairs(rows)
+    fps_plan_metrics.merge_rotation_objectives(summary, result.get("rotations", []),
+                                               rotation_only=result.get("lever") in fps_plan_evidence.ROTATION_LEVERS)
     guard = [f"{row['map_id']}:{row['scenario']}" for row in result.get("rotations", [])
              if not all(row[key]["expected_guard_observed"] for key in ("reference", "candidate"))]
+    summary["rotation_guard_failures"] = guard
     counts = summary["coverage"]
     return {
         "measured_rows": counts["measured_pairs"], "objective_measurable": summary["objective_measurable"],

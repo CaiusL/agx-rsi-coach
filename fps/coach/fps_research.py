@@ -171,7 +171,8 @@ def _outcome(summary):
         "added_completions", "lost_completions", "added_defuses_after_setup", "lost_defuses_after_setup",
         "median_completed_pair_time_delta_s", "median_completed_retake_delta_s",
         "decision_changes", "rotation_guard_failures", "rotation_outcomes", "rotation_coverage",
-        "evidence_level", "coverage")}
+        "evidence_level", "coverage", "retake_coverage", "rotation_guard_coverage",
+        "retake_margin_by_case_s", "material_retake_regressions", "retake_time_delta_by_case_s")}
 
 
 def _safe(summary, result):
@@ -183,6 +184,7 @@ def _safe(summary, result):
         and level == "L3" and summary.get("objective_measurable") is True
         and coverage.get("measured_pairs", 0) >= 1
         and coverage.get("required_pairs") == coverage.get("measured_pairs")
+        and fps_plan_metrics.admissible(summary)
         and not coverage.get("not_run_pairs") and not coverage.get("unavailable_pairs")
         and not coverage.get("error_pairs")
         and not summary.get("lost_completions") and not summary.get("lost_defuses_after_setup")
@@ -224,6 +226,7 @@ def measure(reference, candidate, *, map_record, evaluate_fn=None, split=SELECTI
         "reference": _reference_record(reference), "evaluator": evaluator,
         "status": result.get("status"), "ok": bool(result.get("ok")), "gain": bool(result.get("gain")),
         "reason": result.get("reason"), "summary": summary, "outcome": outcome,
+        "errors": _canonical(result.get("errors") or []),
         "safe": safe, "eligible": bool(safe and result.get("gain")),
         "measured": result.get("status") == "measured", "at": _now(),
     }
