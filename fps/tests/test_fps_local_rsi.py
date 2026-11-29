@@ -85,13 +85,15 @@ class MeasuredBranchTests(unittest.TestCase):
             {'source_hash': study.identity['bundle_sha256'], 'evidence_id': 'm-1',
              'candidates': [{'id': 'm'}]}, MAP, selection='greedy')
 
-    def test_no_eligible_measurement_falls_back_to_authoring(self):
+    def test_no_eligible_measurement_returns_explicit_no_change(self):
         study = schema4_fixture.reference()
         with patch('coach.fps_plan.active_reference', return_value=study), \
                 patch('coach.fps_experiment_memory.run_measured',
                       return_value={'status': 'no_change'}) as execute, \
                 patch('coach.fps_plan_workflow.research_measured') as measured:
-            self.assertIsNone(fps_local_rsi._measured(Mock(), {}, {}, MAP))
+            candidate, _, _, decision = fps_local_rsi._measured(Mock(), {}, {}, MAP)
+            self.assertIsNone(candidate)
+            self.assertEqual(decision, 'no_change')
         execute.assert_called_once()
         measured.assert_not_called()
 
@@ -205,9 +207,19 @@ class EndToEndMemoryTests(unittest.TestCase):
         self.assertTrue(all(row.get('publication', {}).get('eligible') is not True for row in rows))
         self.assertEqual(len(evaluator.archives), 2)  # one measurement plus its reassessment
 
+    def test_failed_full_assessment_is_not_retained_as_success(self):
+        from coach import fps_plan_workflow
+        with patch.object(fps_plan_workflow, 'research_measured',
+                          return_value=(None, 'FAIL preservation', {}, 'rejected')):
+            self.assertIsNone(self.run_evaluator(Evaluator(gain=True), budget=1)[0])
+        row = self.experiments()[0]
+        self.assertEqual(row['classification'], 'qualification_rejected')
+        self.assertEqual(row['status'], 'reject')
+        self.assertEqual(row['qualification']['status'], 'rejected')
+
     def test_unsuccessful_run_is_retained_with_its_disposition(self):
         evaluator = Evaluator(gain=False)
-        self.assertIsNone(self.run_evaluator(evaluator, budget=1))
+        self.assertIsNone(self.run_evaluator(evaluator, budget=1)[0])
         rows = self.rows()
         experiments = self.experiments()
         self.assertEqual(len(experiments), 1)
@@ -221,14 +233,14 @@ class EndToEndMemoryTests(unittest.TestCase):
 
     def test_second_run_under_identical_dependencies_does_not_repeat_settled_evaluations(self):
         first = Evaluator()
-        self.assertIsNone(self.run_evaluator(first, budget=2))
+        self.assertIsNone(self.run_evaluator(first, budget=2)[0])
         second = Evaluator()  # a restart that only knows the memory file
-        self.assertIsNone(self.run_evaluator(second, budget=2))
+        self.assertIsNone(self.run_evaluator(second, budget=2)[0])
         self.assertEqual(len(first.archives), 2)
         self.assertEqual(len(second.archives), 2)
         self.assertTrue(set(first.archives).isdisjoint(second.archives))
         third = Evaluator()
-        self.assertIsNone(self.run_evaluator(third, budget=1))
+        self.assertIsNone(self.run_evaluator(third, budget=1)[0])
         self.assertEqual(len(third.archives), 1)
         self.assertTrue(set(first.archives + second.archives).isdisjoint(third.archives))
         cycles = [row for row in self.rows() if row['kind'] == memory.CYCLE_KIND]
@@ -243,11 +255,11 @@ class EndToEndMemoryTests(unittest.TestCase):
             detail='other map evidence')
         memory.append(self.memory_path, [seeded])
         first = Evaluator()
-        self.assertIsNone(self.run_evaluator(first, budget=1))
+        self.assertIsNone(self.run_evaluator(first, budget=1)[0])
         changed = {**fps_plan_evidence.evaluator_identity(), 'sha256': 'd' * 64}
         reopened = Evaluator()
         with patch('coach.fps_plan_evidence.evaluator_identity', return_value=changed):
-            self.assertIsNone(self.run_evaluator(reopened, budget=1))
+            self.assertIsNone(self.run_evaluator(reopened, budget=1)[0])
         self.assertEqual(len(reopened.archives), 1)
         self.assertEqual(reopened.archives, first.archives)
         experiments = self.experiments()

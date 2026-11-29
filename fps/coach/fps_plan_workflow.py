@@ -524,7 +524,45 @@ def assess(snapshot, focus, *, archive=None, study=None, splits=None):
     return passed, '\n'.join(report), {**tactical, 'preservation': preserved}
 
 
-def research_measured(cfg, state, focus, measured, map_id, *, selection='llm'):
+def active_measured_choices(state, focus, reference, map_id):
+    """Verified exact-pin match signals for on-demand active-package research.
+
+    Inactive study references have a separate explicit offline path. Do not
+    infer active-package diagnosis from an unrelated historical replay.
+    """
+    from coach import fps_live_budget
+    agent_id = shared_agent_id(state)
+    if not agent_id:
+        return None
+    pin = fps_plan.protected_runtime_pin(agent_id)
+    provenance = reference.identity.get('reference') or {}
+    if (not pin or pin.get('bundle_sha256') != reference.identity.get('bundle_sha256')
+            or pin.get('agx_version_id') != provenance.get('agx_version_id')
+            or reference.identity.get('schema') != fps_plan.TACTICAL_SCHEMA):
+        return None
+    fps_plan.require_protected_runtime(agent_id, reference.identity)
+    if outcomes.outcome('fps', focus) not in ('win', 'loss', 'draw'):
+        return None
+    hosted = hosted_context(state, focus, reference)
+    if (hosted.get('status') != 'verified_runtime_observation'
+            or hosted.get('source_hash') != reference.identity['bundle_sha256']
+            or hosted.get('version_id') != pin.get('agx_version_id')
+            or hosted.get('round_wins') != focus.get('round_wins')):
+        return None
+    path = fps_live_budget._verified_release_trace(focus)
+    if path is None or type(focus.get('team')) is not int or focus['team'] not in (0, 1):
+        return None
+    try:
+        review = fps_plan_guidance.match_review(path, focus['team'], hosted['round_wins'],
+                                                reference.book, provenance['bundle_sha256'])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if review is None or review.get('map_id') != map_id:
+        return None
+    return fps_plan_guidance.available_choices(review, fps_plan.plan_choices(reference.identity['schema']))
+
+
+def research_measured(cfg, state, focus, measured, map_id, *, selection='llm', allow_active=False):
     """Select one verified measurement record and re-assess its exact ZIP.
 
     Local-only: requires the operator's local RSI opt-in and a verified inactive
@@ -539,11 +577,22 @@ def research_measured(cfg, state, focus, measured, map_id, *, selection='llm'):
     if not upload_control.local_rsi_enabled('fps'):
         raise ValueError('Local FPS RSI has not been enabled.')
     reference = fps_plan.active_reference(shared_agent_id(state))
-    fps_plan.require_study_reference(reference, measured['source_hash'])
+    study = reference if (reference.identity.get('reference') or {}).get('study_reference') is True else None
+    active_choices = None
+    if study is not None or not allow_active:
+        fps_plan.require_study_reference(reference, measured['source_hash'])
+    else:
+        active_choices = active_measured_choices(state, focus, reference, map_id)
+        if (not active_choices or measured['source_hash'] != reference.identity['bundle_sha256']
+                or measured.get('evidence_id') != focus.get('match_id')):
+            raise ValueError('Active measured research needs exact-pin verified match evidence and supported levers')
     schema = reference.identity['schema']
     if not fps_plan.is_map_schema(schema) or map_id not in reference.book['map_profiles']:
         raise ValueError('Measured research requires an approved public map_id')
     pool = fps_research.verify_pool(measured['candidates'], reference, map_id=map_id)
+    if active_choices is not None:
+        pool['eligible'] = [item for item in pool['eligible']
+                            if set(item['record']['fields']) <= set(active_choices)]
     table = {'map_id': map_id, 'baseline': reference.book['map_profiles'][map_id],
              'candidates': fps_research.selection_table(pool['eligible']),
              'rejected': pool['rejected']}
@@ -629,8 +678,12 @@ def research_measured(cfg, state, focus, measured, map_id, *, selection='llm'):
                 'upload_requested': False, 'at': datetime.now(timezone.utc).isoformat()}
     snapshot['id'] = loop.draft_id(snapshot)
     started = time.monotonic()
-    passed, report, tactical = assess(snapshot, {}, archive=archive, study=reference,
+    runtime_focus = ({key: focus[key] for key in ('training', 'match_id', 'seat')} if study is None else {})
+    passed, report, tactical = assess(snapshot, runtime_focus, archive=archive, study=study,
                                       splits=(fps_research.SELECTION_SPLIT,))
+    if tactical.get('qualified_improvement') is False:
+        passed = False
+        report += '\nFAIL fps_measured_qualification: Final assessment did not establish an admissible gain.'
     cost['assess_seconds'] = round(time.monotonic() - started, 3)
     cost['evaluation_pairs'] = (1 + len(tactical.get('constituents') or {})) if tactical.get('status') else 0
     snapshot.update(ready=passed, report=report, assessment=tactical,

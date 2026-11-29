@@ -138,7 +138,7 @@ class ClassificationTests(unittest.TestCase):
                                      summary={**fake()["summary"], "lost_completions": ["x"]})
         success = memory.classify(status="measured", ok=True, gain=True, summary=fake()["summary"])
         categories = [category for category, _ in cases.values()] + [regression[0], success[0]]
-        self.assertEqual(set(categories), set(memory.CATEGORIES) - {"superseded_evidence",
+        self.assertEqual(set(categories), set(memory.CATEGORIES) - {"superseded_evidence", "qualification_rejected",
                                                                    "officially_evaluated_result"})
 
     def test_transient_failure_is_bounded_and_never_permanent(self):

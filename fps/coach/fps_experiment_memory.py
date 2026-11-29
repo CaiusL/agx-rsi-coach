@@ -19,6 +19,8 @@ re-run against unchanged evidence.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+from functools import wraps
 import fcntl
 import hashlib
 import json
@@ -36,7 +38,7 @@ POLICY = fps_research.POLICY
 CATEGORIES = (
     "invalid_proposal", "duplicate", "ineffective_configuration", "measured_regression",
     "evaluator_limitation", "infrastructure_failure", "timeout", "insufficient_evidence",
-    "superseded_evidence", "successful_local_experiment", "officially_evaluated_result",
+    "superseded_evidence", "qualification_rejected", "successful_local_experiment", "officially_evaluated_result",
 )
 RETAINED = ("successful_local_experiment", "officially_evaluated_result")
 NEGATIVE_MEASURED = ("ineffective_configuration", "measured_regression")
@@ -53,6 +55,7 @@ REVISIT_ON = {
     "timeout": ["evaluator", "fixture"],
     "insufficient_evidence": ["fixture", "evaluator"],
     "superseded_evidence": [],
+    "qualification_rejected": ["foundation", "evaluator", "rules", "context", "fixture"],
     "successful_local_experiment": [],
     "officially_evaluated_result": [],
 }
@@ -228,6 +231,8 @@ def classify(*, status="measured", ok=False, gain=False, reason="", summary=None
     if summary.get("lost_completions") or summary.get("lost_defuses_after_setup") \
             or summary.get("rotation_guard_failures"):
         return "measured_regression", "The candidate loses a completion, defuse or rotation guard."
+    if not ok:
+        return "insufficient_evidence", reason or "The measurement did not pass its behavior checks."
     if gain:
         return "successful_local_experiment", "The verified measurement meets the gain policy."
     return "ineffective_configuration", "The configuration is measured but does not meet the gain policy."
@@ -435,15 +440,15 @@ def load(path):
     path = Path(path)
     if not path.is_file():
         return []
-    raw = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
     rows, lines = [], raw.splitlines()
     present = [index for index, line in enumerate(lines) if line.strip()]
     for index in present:
         line = lines[index]
         try:
             value = json.loads(line)
-        except json.JSONDecodeError:
-            if index == present[-1] and not line.rstrip().endswith("}"):
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if index == present[-1] and not raw.endswith(b"\n") and not line.rstrip().endswith(b"}"):
                 continue
             raise MemoryError_(f"Experiment memory is corrupt at line {index + 1}")
         if value.get("schema") == SCHEMA and value.get("kind") in (KIND, CYCLE_KIND):
@@ -470,25 +475,61 @@ def append(path, rows):
     with open(lock_path, "a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            with open(path, "a+", encoding="utf-8") as handle:
+            with open(path, "a+b") as handle:
                 handle.seek(0)
                 raw = handle.read()
-                if raw and not raw.endswith("\n"):
-                    tail = raw[raw.rfind("\n") + 1:]
+                if raw and not raw.endswith(b"\n"):
+                    offset = raw.rfind(b"\n") + 1
+                    tail = raw[offset:]
                     try:
                         json.loads(tail)
-                        handle.write("\n")
-                    except json.JSONDecodeError:
+                        handle.write(b"\n")
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         handle.seek(0)
-                        handle.truncate(raw.rfind("\n") + 1)
+                        handle.truncate(offset)
                 handle.seek(0, os.SEEK_END)
                 for item in rows:
-                    handle.write(json.dumps(item, sort_keys=True) + "\n")
+                    handle.write((json.dumps(item, sort_keys=True) + "\n").encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     return path
+
+
+@contextmanager
+def run_lock(path):
+    """Serialize read/measure/qualify/record for one local experiment ledger.
+
+    Separate from the append lock; process exit releases the OS lock even
+    if a worker is interrupted. No AGX or production lock is acquired.
+    """
+    if path is None:
+        yield
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".run.lock"), "a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _serialized_run(function):
+    @wraps(function)
+    def wrapped(reference, map_id, *, memory_path=None, **kwargs):
+        with run_lock(memory_path):
+            if memory_path is not None and kwargs.get("rows") is not None:
+                # Preserve caller-supplied seed records, but never ignore
+                # newer records written by a preceding worker.
+                supplied = list(kwargs["rows"])
+                seen = {_sha(item) for item in supplied}
+                supplied.extend(item for item in load(memory_path) if _sha(item) not in seen)
+                kwargs["rows"] = supplied
+            return function(reference, map_id, memory_path=memory_path, **kwargs)
+    return wrapped
 
 
 def reconcile(rows):
@@ -719,6 +760,7 @@ def _skip_row(reference, hypothesis, decision, deps, *, source):
                detail=decision["reason"], source=source)
 
 
+@_serialized_run
 def cycle(reference, map_id, *, memory_path, cycle_index, budget, rows=None, evidence=None,
           mode="deterministic", chooser=None, evaluate_fn=None, map_record=None, frozen=None,
           source="local-rsi", sequence=None, replay=None):
@@ -852,8 +894,9 @@ def cycle(reference, map_id, *, memory_path, cycle_index, budget, rows=None, evi
     return record
 
 
+@_serialized_run
 def run_measured(reference, map_id, *, memory_path=None, budget=fps_research.DEFAULT_BUDGET, evidence=None,
-                 hypotheses=None, mode="deterministic", chooser=None, evaluate_fn=None, map_record=None,
+                 hypotheses=None, levers=None, mode="deterministic", chooser=None, evaluate_fn=None, map_record=None,
                  frozen=None, rows=None, source="local-rsi", sequence=None):
     """The normal measured local-RSI run with experiment-memory consultation first.
 
@@ -865,8 +908,8 @@ def run_measured(reference, map_id, *, memory_path=None, budget=fps_research.DEF
     rows = (load(memory_path) if memory_path else []) if rows is None else list(rows)
     map_record = map_record or fps_research._map_record(map_id, None)
     deps = dependencies(reference, map_sha256=map_record.get("map_sha256"))
-    hypotheses = hypotheses or fps_research.diagnosis(map_id, evidence=evidence)
-    generation = fps_research.generate(reference, map_id, hypotheses=hypotheses, budget=None)
+    hypotheses = hypotheses or fps_research.diagnosis(map_id, evidence=evidence, levers=levers)
+    generation = fps_research.generate(reference, map_id, levers=levers, hypotheses=hypotheses, budget=None)
     records, memory_skips, budget_skipped = [], [], []
     evaluations = 0
     for candidate in generation["candidates"]:
@@ -988,8 +1031,19 @@ def record_run(reference, run, *, memory_path, rows=None, source="local-rsi", se
     for item in entries:
         candidate_id = (item.get("candidate") or {}).get("id")
         if selected_id and candidate_id == selected_id:
-            item["status"] = "retain"
-            item["decision"] = {"action": "selected", "detail": "Selected from the verified eligible pool."}
+            qualification = run.get("qualification") or {"status": "not_run"}
+            item["qualification"] = _canon(qualification)
+            if qualification["status"] in ("rejected", "error"):
+                category = "qualification_rejected" if qualification["status"] == "rejected" else "infrastructure_failure"
+                item["classification"] = category
+                item["revisit"] = revisit_policy(category)
+                item["status"] = _disposition(category)
+                item["decision"] = {"action": "qualification_" + qualification["status"],
+                                    "detail": qualification.get("reason")}
+            else:
+                item["status"] = "retain"
+                item["decision"] = {"action": "selected", "detail": ("Passed full local assessment." if
+                    qualification["status"] == "passed" else "Measured selection only; full assessment not run.")}
         elif stale_id and candidate_id == stale_id:
             item["classification"] = "superseded_evidence"
             item["revisit"] = revisit_policy("superseded_evidence")
@@ -1013,6 +1067,7 @@ def record_run(reference, run, *, memory_path, rows=None, source="local-rsi", se
              "rejected": run.get("rejected") or [],
              "selected": selected_id if selection.get("status") == "selected" else None,
              "stale": stale_id,
+             "qualification": run.get("qualification") or {"status": "not_run"},
              "selection": {key: selection.get(key) for key in ("status", "reason")},
              "entries": [{"record_id": item["record_id"], "classification": item["classification"],
                           "status": item["status"]} for item in entries],
