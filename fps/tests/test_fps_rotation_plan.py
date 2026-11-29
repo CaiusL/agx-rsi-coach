@@ -2,8 +2,9 @@
 
 import unittest
 
-from coach import fps_plan, fps_rotation_plan
+import pytest
 
+from coach import fps_plan, fps_rotation_plan
 
 class FPSRotationPlanTests(unittest.TestCase):
     def test_rejects_untyped_and_multi_lever_plans(self):
@@ -13,6 +14,7 @@ class FPSRotationPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one CT rotation threshold"):
             fps_rotation_plan.evaluate(fps_rotation_plan.RotationPlan(12, 8))
 
+    @pytest.mark.fps_archive
     def test_default_actions_and_earlier_later_guarded_decisions(self):
         for field, value, scenario, rotate_earlier in (
             ("quiet_seconds", 12, "quiet_paired_window", True),
@@ -36,6 +38,7 @@ class FPSRotationPlanTests(unittest.TestCase):
                 for guard in ("quiet_uncovered", "support_expires_during_contact", "observed_non_site_loss"):
                     self.assertIsNone(cases[guard]["candidate"]["commit"])
 
+    @pytest.mark.fps_archive
     def test_versioned_runtime_uses_the_protected_plan_lane(self):
         try:
             reference = fps_plan.reference()

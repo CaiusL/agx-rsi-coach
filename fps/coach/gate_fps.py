@@ -635,6 +635,10 @@ def main():
     parser.add_argument('--contract-only', action='store_true')
     parser.add_argument('--preserve-peek', action='store_true')
     parser.add_argument('--plan-only', action='store_true')
+    parser.add_argument('--study-release', type=Path)
+    parser.add_argument('--study-bundle')
+    parser.add_argument('--study-version')
+    parser.add_argument('--study-submission')
     args = parser.parse_args()
     if not args.plan_only:
         return run_gate(args, args.folder)
@@ -646,22 +650,38 @@ def main():
     from coach.fps_mirage_seat2 import _package_folder
 
     path = args.package.resolve()
-    try:
-        archive = path.read_bytes()
-        identity = fps_plan.verify(archive)
-        args.package = path
-        args.preserve_peek = True
-        with _package_folder(path, archive) as candidate, fps_preservation_plan.workspace(candidate) as fixture:
-            identity['fixture_plan_sha256'] = fps_preservation_plan.STRATEGY_SHA256
-            identity['fixture_members_sha256'] = package_identity(fixture)['sha256']
-            previous = Path.cwd()
-            try:
-                os.chdir(fixture)
-                return run_gate(args, fixture, candidate=candidate, identity=identity)
-            finally:
-                os.chdir(previous)
-    except (OSError, ValueError, TypeError) as exc:
-        return finish([{'name': 'package_integrity', 'ok': False, 'detail': str(exc)}], {})
+    with _study_scope(args, parser):
+        try:
+            archive = path.read_bytes()
+            identity = fps_plan.verify(archive)
+            args.package = path
+            args.preserve_peek = True
+            with _package_folder(path, archive) as candidate, fps_preservation_plan.workspace(candidate) as fixture:
+                identity['fixture_plan_sha256'] = fps_preservation_plan.STRATEGY_SHA256
+                identity['fixture_members_sha256'] = package_identity(fixture)['sha256']
+                previous = Path.cwd()
+                try:
+                    os.chdir(fixture)
+                    return run_gate(args, fixture, candidate=candidate, identity=identity)
+                finally:
+                    os.chdir(previous)
+        except (OSError, ValueError, TypeError) as exc:
+            return finish([{'name': 'package_integrity', 'ok': False, 'detail': str(exc)}], {})
+
+
+def _study_scope(args, parser):
+    """Opt-in guard: assess an inactive release only when its identity is proven."""
+    from contextlib import nullcontext
+
+    if args.study_release is None:
+        return nullcontext()
+    if not (args.study_bundle and args.study_version and args.study_submission):
+        parser.error('--study-release requires --study-bundle, --study-version and --study-submission')
+    from coach import fps_plan
+    study = fps_plan.release_reference(args.study_release, expected_bundle=args.study_bundle,
+                                       expected_version=args.study_version,
+                                       expected_submission=args.study_submission)
+    return fps_plan.study_scope(study)
 
 
 def contract_actions(agent, folder, record):
@@ -693,7 +713,7 @@ def run_gate(args, folder, *, candidate=None, identity=None):
             record('runtime', False, traceback.format_exc(limit=4).strip())
             return finish(checks, facts)
         from coach import fps_ct_hold_baseline, fps_peek_preaim_baseline, fps_plan
-        if identity['schema'] == fps_plan.MAP_SCHEMA:
+        if fps_plan.is_map_schema(identity['schema']):
             holds = fps_ct_hold_baseline.check(candidate, identity)
             facts[fps_ct_hold_baseline.CHECK] = holds
             record(fps_ct_hold_baseline.CHECK, holds['ok'], holds['detail'])
@@ -706,7 +726,7 @@ def run_gate(args, folder, *, candidate=None, identity=None):
         from coach import fps_mirage_seat2, fps_plan
         name = 'fps_mirage_seat2_obstruction'
         replay = (fps_mirage_seat2.check_fixed_map_plan(args.package, identity)
-                  if identity and identity['schema'] == fps_plan.MAP_SCHEMA
+                  if identity and fps_plan.is_map_schema(identity['schema'])
                   else fps_mirage_seat2.check_packaged_agent(args.package or folder))
         facts[name] = replay
         detail = replay['detail']

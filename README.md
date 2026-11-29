@@ -1,5 +1,7 @@
 # AGX RSI Coach
 
+[Racing research workflow, controls, and verification](racing/RACING_RSI.md) describes the evidence-driven champion–challenger harness.
+
 A local strategy-improvement harness for [AGX](https://agx.cool/) racing and FPS competitions. It reads your match feedback, asks a language model for a focused revision, validates the result, and keeps a local draft before releasing it to AGX.
 
 Use **oMLX**, **OpenAI**, **OpenRouter**, or another **OpenAI-compatible Chat Completions API**. The submitted game agents never call the language model during a match.
@@ -21,7 +23,8 @@ Register for your competitions on AGX and put your own account API key in `.env`
 
 ```bash
 python -m coach self-check
-python -m unittest discover -s . -t . -q
+python -m pip install pytest
+python -m pytest -q
 ```
 
 The repository includes the public racing template and validated track assets. Checks do not require the original developer's account, local history, or `state/` directory.
@@ -92,6 +95,8 @@ The **Next submission** panel, between Round & activity and Racing, shows each g
 - **Upload to AGX** submits the selected snapshot immediately. A confirmed manual upload completes the current round's publication; enabled research continues for the next round. A stale selection or rejected manual upload leaves its schedule active.
 - **Test upload** sends the selected ZIP to a separate dummy AGX account for admission. Paste its API key and optionally reuse an existing dummy agent ID. The test uses the dummy account's daily allowance and leaves the live schedule and versions alone.
 
+The dashboard's **Uploads** panel selects the submission account for both games from `AGX_API_KEY`, `AGX_API_KEY_2` and `AGX_API_KEY_3`; the short comment immediately above each key is its display name. The chosen account must already have an agent registered for that game. The existing coach account remains the source of match data and research. **Pause all uploads** blocks automatic, manual and test submissions. Both games keep polling official results and verified evidence, and authorized research continues. A request already sent to AGX may still finish, so reconcile its receipt before retrying. Resuming invalidates old queued requests and requires fresh publication preflight. The coach and dashboard need one restart after installing this update.
+
 Each game has its own controls and queue. Between uploads, the live version keeps playing while research continues. Duplicate results and failed rounds leave the upload count unchanged. Missed release windows leave drafts local. Failed or interrupted admissions remain visible for review.
 
 Starting a session authorizes its scheduled upload and repeated model calls. Hosted calls use your provider's billing. The local cap allows up to **five bundle uploads per UTC day per API key**, shared across games that use that key. Manual uploads also use this allowance. Set `AGX_MAX_UPLOADS_PER_DAY` to 1–4 for a lower limit.
@@ -115,9 +120,9 @@ Pause the running coach before commands that modify strategy state, including `d
 
 Use `state/experiments/racing/` and `state/experiments/fps/` for new local trials. The `racing-pace-research --run` command writes each attempt under `state/experiments/racing/pace-research/`. It saves the tested source, strategy and result, and keeps an exact ZIP for a candidate that passes the full validation. For a one-off traffic replay, pass `--output state/experiments/racing/RUN/result.json` to `racing-traffic`. The coach's kit-simulation cache lives under `state/cache/kit-sim/`.
 
-After a manual FPS release, point `pin-fps-plan` at the trial directory containing `candidate.zip`, its `agx-receipt.json`, and `qualification.json`. The command checks the ZIP and qualification hashes against the admission and activation receipt, then updates the harness reference for that agent. It makes no AGX request.
+After a manual FPS release, point `pin-fps-plan` at the trial directory containing `candidate.zip` or `qualified.zip`, its `agx-receipt.json`, and `qualification.json`. The command checks the ZIP and qualification hashes against the admission and activation receipt, then updates the harness reference for that agent. It makes no AGX request.
 
-FPS tactical planning holds after a win. After a loss it waits for the exact played ZIP and verified own-seat export, then gives the model the played settings and observed trouble rounds. The model can propose one opening assignment or CT rotation timing change on the played map. It cites rounds from the affected side and states what a paired trial could disprove. The harness preserves every other package member, runs the paired trial and existing gameplay and CPU checks, and prepares a local ZIP only if it passes. When the evidence calls for a gameplay change, the harness records a manual-review recommendation with its evidence and proposed test.
+The FPS planner uses the exact played ZIP and a healthy verified own-seat export from a completed win, draw or loss. It researches repeated actionable weaknesses and can retain the incumbent after review. The prepared deterministic Schema 4 foundation adds per-side departure timing and qualified site-and-delay pairs. An operator can activate and pin it after reviewing the exact archive. See the [FPS architecture, qualification, and rollout guide](fps/docs/FPS_FOUNDATION_AND_RSI.md).
 
 Racing evaluates short closed-loop braking, cornering and recovery experiments using
 derived transitions from verified own-seat logs. Fits are separated by circuit,
@@ -214,11 +219,9 @@ A `round_authority` reservation can pin an explicitly direct-authored draft unti
 
 FPS candidates pass deterministic behavior fixtures. Verified observations are replayed chronologically in a separate subprocess to detect exceptions, invalid returns and errors swallowed into empty live actions. Own-log motion envelopes can calibrate the approximate route simulation. Large exports stream to temporary files in a background worker; only complete, verified logs enter evaluation.
 
-Routine FPS experiments start from a verified loss on the pinned gameplay version. The deployed map plan allows one change to the T or CT opening site, CT quiet rotation timer, or CT support window on that map. The planner compares reviewed T entry and opposite-site angles with the recorded opening, and compares the CT hold's arrival, cover and watch bearing with the recorded approach. First-visible bearing and uninterrupted contact time help distinguish an exposed opening from a late shot after contact. Firing and tracking issues go to manual gameplay review. A win pauses tactical replanning until the next loss.
+Routine FPS research cites at least two verified same-side rounds and tests the actual candidate treatment against the exact incumbent. L1 changes one field on the played map. L2 pairs a same-side site assignment and departure delay within Schema 4, with a single hypothesis and constituent trials. L3 records a foundation failure and a reproducible test for the operator. A win with repeated weakness can trigger research. Publication after a win, draw or strong individual loss needs corroboration and a measured paired benefit.
 
-Routine drafts replace `strategy.py` and verify every protected member. Generation and preflight bind both plan identities. Fixed checks preserve the reviewed holds, peeks and Molo moving-target fire-request timing. A release sends the reviewed ZIP and checks the AGX admission and publication identities.
-
-The fixed preservation fixtures use harness-owned objective assignments. Their failures block plan drafts in every admission mode. Tactical evidence runs the candidate at its chosen site, compares CT openings against matching A and B plant reveals, and compares emitted purchases across matched economies. Hosted evidence requires a healthy own-seat export with the AGX version and bundle hash. The standalone `python -m coach.fps_rotation_plan --quiet-seconds 12` or `--support-seconds 8` probes one rotation timing change locally. `python -m coach gate` checks the selected plan ZIP or the pinned defaults, and the FPS branch of `dry-run` creates a review artifact in isolation from the selected and live slots.
+Routine drafts replace `strategy.py` and verify every protected member. Functional gates and fixed route, hold, peek, combat, objective and CPU checks remain mandatory. The targeted trials measure emitted timing, setup and objectives. An experimental admission can validate local compatibility without establishing official improvement. Later official outcomes are joined to the evaluated ZIP by played version and hash.
 
 Selection uses up to five verified traces ordered by match date rather than download time. With at least three traces, the two oldest form a separate validation split whose examples are withheld from prompts. Applied controls and adjacent observations identify effective yaw/pitch response; sparse validation traces can inherit mechanics measured in development matches, explicitly marked as transferred. A one-step angular-control and firing-discipline audit rejects aim regressions, reload/switch conflicts and ineffective held-trigger requests. Extra fire commands alone cannot pass. Ineffective firing is compared by count over identical observations; percentages using each policy's own request count are diagnostic, preventing a shrinking denominator from falsely rejecting fewer bad requests. Navigation/objective response checks and all-seat functional fixtures remain protected. The fixture uses physics-tick observations, separate yaw/pitch rates and pistol/USP trigger cycling, and no longer mandates a peek pattern or seat-specific spawn delay.
 
@@ -234,7 +237,7 @@ Driver revisions are stored as immutable internal snapshots containing both disp
 
 FPS uses recorded-input replay and local fixtures. During diagnosis the planner can request one named cue-refresh scenario, inspect the measured baseline response, then revise or defer its plan. The release evaluator still checks the candidate independently. The experiment history records the deciding comparison against the live agent or the pending draft. Verified own-seat versions and source hashes link played results to releases.
 
-Racing uses the track's effective controller settings and stops for ML and diagnosis. For preview and latency changes, a paired probe compares target speeds at the same track positions under dry, damp and wet conditions. Fuel, wing, lap-time and finish effects require match evidence. Both games use local ML for advice. The submission contains the selected strategy and game code.
+Racing uses the track's effective controller settings and stops for ML and diagnosis. For preview and latency changes, a paired probe compares target speeds at the same track positions under dry, damp and wet conditions. Fuel, wing, lap-time and finish effects require match evidence. Racing uses its local ML adviser. The submission contains the selected strategy and game code.
 
 Racing candidate acceptance also replays the current verified own-seat trace through the packaged driver and assets. It checks control bounds, track binding during qualifying and racing, and driver exceptions. The dispatcher uses the observed public circuit length to distinguish tracks whose coordinates overlap. A harness wrapper update can refresh and validate the selected local draft before its scheduled release.
 
@@ -294,61 +297,20 @@ Racing can propose a bounded, informative one-lever experiment from an observed 
 
 Both games keep compact map-indexed facts after raw replay retention. Optional `map_profiles` carry separate settings with global defaults. FPS profiles require model-authored map-ID detection/cache and actual profile consumption in the agent; an unused profile book is rejected. Racing's wrapper applies per-track controller/stop overrides to the matching assets while preserving the exact selected driver revision. Fuel, wings, start tyres and other sealed car design fields remain global because the platform fixes them before in-game track detection. The latest match's map is never assumed to be the next one. Profile support does not establish a performance gain until a candidate is validated and played.
 
-The dashboard shows Local ML results above the reasoning feed, including per-map tests and checkpoint details. FPS improvement has priority. The queue displays active research separately from the selected submission and any next-round revision. FPS and Racing have no per-game improvement cycle cap; cutoffs apply to submission selection.
+FPS improvement has priority. The queue displays active research separately from the selected submission and any next-round revision. FPS and Racing have no per-game improvement cycle cap; cutoffs apply to submission selection.
 
-## Navigation learning with the supplied simulator
+## Historical FPS learning
 
-Run `python3 -m coach ml-engine --collect-maps` to collect checksum-verified public scenes already identified in match summaries, train locally and enable recurring learning. Later batches need `python3 -m coach ml-engine`. Install the supplied simulator and matching triangle files first using the instructions above. Reusable map geometry is separate from latest-match-only raw observations/events/frames; temporary scene downloads are removed after extraction.
-
-All five familiar maps train, including Mirage. Mirage receives four times the episodes of each other map, with additional sampling near historical own-stall points. The 44-input, 64/64-hidden-unit network learns 25 movement, yaw/pitch, crouch and jump controls. Every transition runs the supplied movement code at 60 Hz with 20 Hz decisions. Own state, a supplied waypoint and public geometry rays form its inputs; hidden actors and teacher future simulations are excluded.
-
-The teacher checks short control proposals in the simulator. Learner rollouts supply new visited states, rewards and failure-weighted labels, including near-goal stopping. This is simulator-guided imitation with learner-state aggregation, not full-game RL. Episodes cover 2–10 m local public-nav segments; global route choice, combat, utility, ladders and match objectives remain separate tasks.
-
-The tests split geometric segments while keeping reverse/duplicate edges together. Stream 0 generates training data; stream 1 selects checkpoints using fresh training-route resets. Streams 2 and 3 test fresh starts and disjoint held-out segments on every familiar map. Held-out segments never enter fitting, replay or checkpoint selection. The dashboard labels these **fresh starts** and **held-out routes**, not unseen maps.
-
-Artifacts live in ignored `state/ml/fps/engine_policy/`: `model.npz`, `dataset.npz`, `report.json` and progress. Replay is bounded to 100,000 rows, with actual state/action/reward/next-state plus separate termination/truncation flags. Checkpoint integrity, feature schema, map identity and training-route membership are verified before resuming. Ten-minute background batches use a separately locked process so simulator Python work does not block the publisher. Compact results and limitations reach the model. Learned weights remain local advisers; deployment requires a separately authored and validated agent revision. `ml-kit` explicitly switches back to the older layered learner.
-
-## Older layered learner from the supplied FPS kit
-
-Run `python3 -m coach ml-kit` to train on this device and enable continued kit-based learning. `python3 -m coach ml-status` shows the saved models and validation results. No Colab, API training service, PyTorch or additional dependency is required; the small neural network trains with NumPy on the local CPU.
-
-Environment v2 replaces the kit's flattened GridDuel transitions with a **layered public-floor reference**. Nodes retain `(x, y, z)`; overlapping floors stay separate, height transitions are directed, and unknown floor is not assumed traversable. Movement follows camera-relative forward/right and turning at 20 Hz. Swept bodies interact with height-bounded cover and a reference actor; standing/crouched clearance differs. Effective speed comes from verified own-seat motion where available. Body dimensions, rise/drop thresholds and coarse floor interpolation are declared reference assumptions, not AGX native physics.
-
-The base navigation policy has 179 inputs: a 7×7 crop of floor support/height/visible bodies, goal and waypoint displacement in the camera frame, facing, own speed/collision feedback, legally visible opponent information and previous action. Two 64-unit hidden layers choose among 17 movement/turn/crouch controls. A directed public graph explicitly provides route waypoints; the neural policy learns local control. Geometry masks never reveal hidden actors. An analytical teacher labels learner-visited controls; the reference actor is stationary, so this is not self-play.
-
-Training alternates teacher warm-up with learner rollouts, labels learner-visited states, and prioritizes failed progress or disagreement for replay. The compressed transition dataset records observations, teacher targets, executed actions, rewards, next observations, terminal flags, training episode IDs, map IDs and replay priorities. Weights and a buffer capped at 100,000 transitions resume between batches. Optimizer moments restart for each fitting pass; this is warm-start continuation, not an exact optimizer-state resume.
-
-In this older v2 protocol, Borgo, Dust2, Molo and Nevaio train the model. Mirage is withheld from this particular learner's fitting and replay, despite being familiar from real matches. Arrival rates cover connected reference routes of 8–32 directed floor edges. Native triangle collision, inertia, fine ramp dynamics, jumps and ladders remain unvalidated in v2. The v3 learner above trains on all five maps and uses held-out segments instead.
-
-Local artifacts are under `state/ml/fps/kit_policy/`: `model.npz`, `dataset.npz` and `report.json`, with source/geometry hashes, calibration provenance and per-map metrics. These remain private and ignored by Git. With the coach running, the background worker generates another batch every ten minutes independently of real-match arrivals. oMLX receives the model's scenario results and limitations. No synthetic score approves an upload, and this training does not replace the published FPS hotfix. The separate angular learner below remains available for combat-skill experiments. Racing ML remains an observational adviser; enabling driver revisions does not make the approximate simulator a full physical engine.
-
-## Simulation-first learning + oMLX (experimental)
-
-Enable simulation training (with optional calibration from verified local data):
+The archived engine, kit and synthetic learner remain reproducible with the installed simulator and retained inputs. Their checkpoints, frozen assets and reports remain in `state/ml/fps/` and `fps/assets/nav-ml/`. The shared background worker trains the Racing adviser. FPS learner batches are explicit local research commands.
 
 ```sh
-python3 -m coach ml-train
-python3 -m coach ml-status
+python3 -m coach ml-status --archive
+python3 -m coach ml-engine
+python3 -m coach ml-kit
 python3 -m coach ml-sim
 ```
 
-`ml-train` enables advisory mode in ignored `state/ml/config.json`. It extracts compact own-seat FPS features, fits a regularized logistic damage-risk model, fits per-track Gaussian-process racing setup models, and runs a simulation-generated neural training batch. Existing NumPy is the only dependency. Once the coach restarts, completed exports are captured automatically and a background worker refreshes real-data models when their source data changes and generates fresh simulation experience every ten minutes. oMLX receives reports in its evidence packet; it still authors the strategy. ML cannot approve, upload or replace a candidate, and no learned component is added to a submitted agent.
-
-FPS stores approximately 2 samples per living second: current legal observations and own action features, labelled with observed HP loss/death during the next second. Future state is used only for labels. Negatives without a complete observed horizon are censored. Independent matches, not correlated rows, determine readiness: fewer than five matches remain provisional. With sufficient data the two latest matches are excluded from fitting and normalization; the model must beat a constant-risk baseline and pass its stated discrimination checks on both. These minimums are early validation checks, not proof of improved gameplay. Racing uses only actual own played setups/results, never opponent private controls. It requires at least ten matches and outcome diversity per track and must outperform its leave-one-match-out baseline before suggesting numeric trials. Scores are not calibrated finish probabilities, and weather/traffic remain confounders.
-
-Compact compressed feature datasets under `state/ml/fps/matches/` survive raw-log cleanup. Before deleting an older raw FPS trace, retention waits for its compact dataset and checksum metadata to be durable. Markdown history and the latest-only raw retention rule remain in place. Models, derived datasets and reports are local and ignored by Git.
-
-`ml-sim` generates a synthetic transition dataset and trains a NumPy neural skill policy (17 inputs, two 32-unit hidden layers, aim/fire outputs). Environment v2 adds own/target elevation and stance, own aim punch, published weapon cadence/ammo/spread, movement-dependent inaccuracy and smoke/flash visibility windows. Catalogue facts are versioned in `fps/assets/training_contract.json`; recoil recovery, spread distribution and exposure timing remain reference assumptions. The loop is:
-
-1. Generate randomized stationary, moving, crouched/partial-target, occlusion/reacquisition, elevated-peek, smoke-crossing and flashed-entry scenarios. Verified own logs calibrate effective turn response where available.
-2. Collect teacher-labelled warm-up transitions, then roll out the learner itself. Save observation, target action, executed action, reward, next observation, terminal flag, episode ID and replay priority.
-3. Label learner-visited states with the analytical teacher. Increase sampling priority for action disagreement, missed firing opportunities and negative reward; retrain over a mix of broad coverage and difficult examples.
-4. Select checkpoints on a separate validation stream, then evaluate on fresh test scenarios that never enter the training buffer.
-5. Resume the selected model and bounded replay buffer in the next batch. While the coach runs, a background worker starts another batch every ten minutes even when no new real match arrives.
-
-A default batch generates 71,680 transitions across 1,792 short episodes; the replay buffer keeps at most 120,000 rows. Reports, checkpoint hashes and compressed datasets live in `state/ml/fps/sim_policy/`. The dashboard shows the generation and generated/retained transition counts. oMLX receives measured scenario gaps and uncertainty to guide its next code hypothesis. Real logs serve as calibration and independent transfer evidence; they do not limit synthetic dataset generation. The older parameter-search module remains available internally, but is no longer the primary learner.
-
-This is **DAgger-style imitation learning with failure replay**, not full-game reinforcement learning. The network controls coarse aiming; analytical fine aiming and a visibility/alignment/cooldown firing guard remain explicit. Scores use sampled reference damage plus alignment/latency costs; these are not real hits, kills or wins. The teacher is an analytical controller, not a top-player policy. Synthetic counts never increase real-match sample counts. Incompatible v1 checkpoints/buffers reset when v2 begins; compatible v2 batches resume normally. Racing remains an observational adviser. Learned weights remain local; real gameplay transfer is unvalidated and no synthetic score approves an AGX upload.
+`ml-train` enables the Racing adviser. Latest-only FPS retention continues to preserve compact historical measurements and Markdown summaries. See the [FPS architecture and evaluation dossier](fps/docs/FPS_FOUNDATION_AND_RSI.md) for package composition and the route, CPU and obstruction measurements.
 
 ## FPS utility-assisted entry experiments
 
@@ -377,7 +339,7 @@ Released utilities are also rechecked after a round transition without reinitial
 | [`tests/`](tests/) | Shared regression tests and test helpers |
 | `state/` | Private match history, caches and other local runtime data |
 
-Run `python -m coach` from the repository root. Existing module commands such as `python -m coach.fps_navigation_assets` still work. To run tests for one game, use `python -m unittest discover -s fps/tests -t . -q` or `python -m unittest discover -s racing/tests -t . -q`.
+Run `python -m coach` from the repository root. Existing module commands such as `python -m coach.fps_navigation_assets` still work. To run tests for one game, use `python -m pytest fps/tests -q` or `python -m pytest racing/tests -q`.
 
 ## Combat-focused revisions and KDA
 

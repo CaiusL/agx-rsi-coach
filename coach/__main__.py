@@ -16,6 +16,7 @@
     python3 -m coach fps-engine --check
     python3 -m coach racing-pace-research [--run]
     python3 -m coach racing-traffic SCENARIO PARENT CANDIDATE
+    python3 -m coach racing-multicar SUMMARY TRACE PARENT CANDIDATE OUTPUT
 """
 
 from __future__ import annotations
@@ -162,6 +163,21 @@ def rewrite(cfg) -> None:
 
 def main(argv: list[str]) -> None:
     command = argv[1] if len(argv) > 1 else "run"
+    if command == 'racing-rsi':
+        from coach import racing_experiment
+        try:
+            racing_experiment.command(argv[2:])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(str(exc)) from None
+        return
+    if command == 'racing-multicar':
+        from coach import racing_multicar
+
+        try:
+            racing_multicar.main(argv[2:])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f'Local multicar replay could not run: {exc}') from None
+        return
     if command == 'racing-traffic':
         from coach import racing_traffic
 
@@ -282,42 +298,23 @@ def main(argv: list[str]) -> None:
         import json
         from coach import hybrid_ml, ml_data
         if command=='ml-status':
-            print(json.dumps({game:hybrid_ml.report(game) for game in ('fps','racing')},indent=2));return
-        settings={**hybrid_ml.config(),'enabled':True,'mode':'advisory'}
-        settings.setdefault('simulation_learning',True)
-        settings.setdefault('primary_learning','simulation')
-        settings.setdefault('simulation_interval_seconds',600)
-        if command=='ml-kit':
-            settings.update(kit_simulation_learning=True,engine_simulation_learning=False,primary_learning='kit_simulation')
-            settings.setdefault('kit_training_interval_seconds',600)
-        if command=='ml-engine':
-            settings.update(engine_simulation_learning=True,kit_simulation_learning=False,primary_learning='engine_simulation')
-            settings.setdefault('engine_training_interval_seconds',600)
-            settings.setdefault('engine_map_weights',{'mirage':4})
-            if '--collect-maps' in argv[2:]:
+            fps = {'status': 'archived', 'recurring_training': False}
+            if '--archive' in argv[2:]:
+                fps.update(simulation_learning=hybrid_ml.simulation_report(), kit_learning=hybrid_ml.kit_report(),
+                           engine_learning=hybrid_ml.engine_report())
+            print(json.dumps({'fps': fps, 'racing': hybrid_ml.report('racing')},indent=2));return
+        if command=='ml-train':
+            ml_data.save_json(ml_data.STORE/'config.json',{**hybrid_ml.config(),'enabled':True,'mode':'advisory'})
+            result=hybrid_ml.train()
+        else:
+            if command=='ml-engine' and '--collect-maps' in argv[2:]:
                 from coach import fps_engine_maps
                 from coach.agx import Agx
                 cfg=load()
                 refs=json.loads((Path(__file__).resolve().parents[1]/'state/route-learning/fps.json').read_text())['maps']
                 fps_engine_maps.collect(Agx(cfg.base_url,cfg.api_key),refs)
-        ml_data.save_json(ml_data.STORE/'config.json',settings)
-        if command=='ml-engine':
-            result=hybrid_ml.train(force_engine=True)
-        elif command=='ml-kit':
-            result=hybrid_ml.train(force_kit=True)
-        elif command=='ml-sim':
-            result=hybrid_ml.train(force_simulation=True)
-        else:
-            from coach import training
-            for path in (training.STORE/'fps').glob('*.summary.json'):
-                try:
-                    data=json.loads(path.read_text());raw,_=training.paths('fps',data['match_id'],data['seat'])
-                    if data.get('status')!='verified' or not raw.exists():continue
-                    verified=training.summarize(raw,'fps',data['match_id'],data['seat']);stat=raw.stat()
-                    verified.update(file_size=stat.st_size,file_mtime_ns=stat.st_mtime_ns)
-                    hybrid_ml._capture(raw,verified)
-                except (OSError,ValueError,KeyError):continue
-            result=hybrid_ml.train()
+            result=hybrid_ml.train(force_engine=command=='ml-engine', force_kit=command=='ml-kit',
+                                   force_simulation=command=='ml-sim')
         print(json.dumps(result,indent=2));return
     if command == "ui":
         from coach.ui import serve

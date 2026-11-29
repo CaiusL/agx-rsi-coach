@@ -295,6 +295,8 @@ if __name__=='__main__':
         compare = options.pop('compare', None)
         data = simulate(Path(base), track_id, profile, options.pop('sector', None),
                         recorded_weather=weather, compare=Path(compare) if compare else None, **options)
+    elif args == ['--launch']:
+        data = simulate(Path(base), track_id, profile, end_tick=900)
     elif len(args) == 4:
         sector = tuple(map(float, args[:2]))
         candidate, target = Path(args[2]), json.loads(args[3])

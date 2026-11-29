@@ -234,6 +234,7 @@ def propose(cfg, state, book, code, target, ledger, sampling, *, selected_method
             'Copy the edit anchor from one visible excerpt. Leave omitted lines and data literals in place. '
             'Supply at most twelve replacement lines in after, retaining the original indentation and all unrelated logic. '
             'Name the final command that should change in control: steer, throttle, brake, gear, aero_mode or ers_mode. '
+            + ('For the assigned pit-request witness use pit_request as the control. ' if target.get('pit_request_witness') else '') +
             'Explain one testable causal effect in hypothesis and one measured failure in falsifier. Keep each under 400 characters. '
             'A timeout establishes a lap and distance deficit. Its cause needs evidence from the selected code and case. '
             'When previous_screen reports unchanged controls, follow the assigned command through the visible code '
@@ -250,7 +251,7 @@ def propose(cfg, state, book, code, target, ledger, sampling, *, selected_method
     if set(proposal) != fields:
         raise OmlxError('The distance proposal must contain exactly one method, one edit and its test criteria.')
     method = proposal['method']
-    if not isinstance(method, str) or method not in options or proposal['control'] not in CONTROLS:
+    if not isinstance(method, str) or method not in options or proposal['control'] not in (CONTROLS + (('pit_request',) if target.get('pit_request_witness') and method == 'Driver.pit' else ())):
         raise OmlxError('Use an offered method and name one driving control for the measured case.')
     if locked_sector and proposal['control'] != target['control']:
         raise OmlxError('Use the driving control assigned to this pace task.')
@@ -273,6 +274,8 @@ def propose(cfg, state, book, code, target, ledger, sampling, *, selected_method
                   'dry_hypothesis':'Preserve the passing dry controls and completion checks.',
                   'wet_hypothesis':f'Measure the proposed {proposal["control"]} response on {track} {profile}.',
                   'uncertainty':'Effect size and clean completion require Mac simulation.', 'simulation_effect_s':None}
+    if method == 'Driver.pit' and (target.get('pit_request_witness') or {}).get('status') == 'verified':
+        experiment['semantic_lever'] = 'pit_request_cancellation'
     if target.get('traffic_assignment'):
         experiment['traffic_assignment'] = target['traffic_assignment']
     if locked_sector:
@@ -281,7 +284,11 @@ def propose(cfg, state, book, code, target, ledger, sampling, *, selected_method
         experiment['ghost_control'] = target['control']
     elif require_sector:
         try:
-            experiment['test_target'] = racing_sector_screen.validate(proposal['test_target'], target['track_length_m'])
+            if method == 'Driver.pit' and target.get('pit_request_witness'):
+                from coach import racing_pit_witness
+                experiment['test_target'] = racing_pit_witness.canonical_target(target['pit_request_witness'], target['track_length_m'])
+            else:
+                experiment['test_target'] = racing_sector_screen.validate(proposal['test_target'], target['track_length_m'])
         except ValueError as exc:
             raise OmlxError(str(exc)) from exc
     if ledger.get('survival_priority'):

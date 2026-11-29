@@ -64,7 +64,7 @@ class DevelopmentProbeTests(unittest.TestCase):
               patch.object(loop.training, 'read', return_value={'status':'preparing'}) as queue,
               patch.object(loop, 'write_plan') as rewrite,
               patch.object(loop, 'chat_json', return_value={'decision':'no_change','reason':'Hold selection'}) as generate):
-            loop.manual_improve(load(), 'fps', state, None)
+            loop.manual_improve(load(), 'fps', state, Mock())
         queue.assert_called_once()
         rewrite.assert_not_called()
         generate.assert_called_once()

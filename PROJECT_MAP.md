@@ -24,7 +24,8 @@ Run `python -m coach` from this directory. Game modules on disk under `fps/coach
 
 | Path | Start here |
 | --- | --- |
-| [`fps/runtime/`](fps/runtime/) | [`agent.py`](fps/runtime/agent.py) is the packaged player. [`nav_geometry.py`](fps/runtime/nav_geometry.py), [`nav_budget.py`](fps/runtime/nav_budget.py), and [`nav_ml.py`](fps/runtime/nav_ml.py) support navigation. |
+| [`fps/runtime/`](fps/runtime/) | Legacy player source, deterministic geometry helpers and the historical ML adapter. The admitted package identified by the runtime lock supplies the protected members for tactical drafts. |
+| [FPS foundation and RSI](fps/docs/FPS_FOUNDATION_AND_RSI.md) | Trial 86 provenance and rollback, deterministic build, Schema 4 fields, evidence policy and rollout. |
 | [`fps/coach/`](fps/coach/) | [`fps_plan_workflow.py`](fps/coach/fps_plan_workflow.py) drives planning and preflight. [`fps_match_data.py`](fps/coach/fps_match_data.py) summarizes match evidence. [`fps_evaluation.py`](fps/coach/fps_evaluation.py) and [`gate_fps.py`](fps/coach/gate_fps.py) validate candidates. |
 | [`fps/assets/`](fps/assets/) | Packaged [navigation geometry](fps/assets/navigation.npz), [peek zones](fps/assets/fps_peek_zones.json), [training contract](fps/assets/training_contract.json), and [navigation model assets](fps/assets/nav-ml/). |
 | [`fps/agx-fps-kit/`](fps/agx-fps-kit/) | Public starter agent, map data, calibration, simulator, and packaging tools. See its [README](fps/agx-fps-kit/README.md). |
@@ -66,6 +67,7 @@ Run `python -m coach` from this directory. Game modules on disk under `fps/coach
 | `state/experiments/racing/` and `state/experiments/fps/` | Local trials organized by run. Racing pace research keeps the tested source and result, and retains an exact ZIP when the candidate passes validation. |
 | `state/cache/kit-sim/` | Regenerable coach kit-simulation results |
 | `state/releases/` | Local release archives and manifests |
+| `state/fps-architecture/` | Inference ablation, exact deterministic candidates, qualification manifests and replay scripts |
 | `state/ml/` and `state/simulators/` | Learned models and locally installed simulators |
 | `sim/out/` | Generated simulation results |
 
@@ -177,6 +179,7 @@ This index lists tracked files and non-ignored working-tree files present when t
 - [`fps_ml_traversal.py`](fps/coach/fps_ml_traversal.py) · [`fps_nav_env.py`](fps/coach/fps_nav_env.py) · [`fps_navigation.py`](fps/coach/fps_navigation.py) · [`fps_navigation_assets.py`](fps/coach/fps_navigation_assets.py)
 - [`fps_navigation_experiment.py`](fps/coach/fps_navigation_experiment.py) · [`fps_navigation_release.py`](fps/coach/fps_navigation_release.py) · [`fps_navigation_repair.py`](fps/coach/fps_navigation_repair.py) · [`fps_navigation_scope.py`](fps/coach/fps_navigation_scope.py)
 - [`fps_objectives.py`](fps/coach/fps_objectives.py) · [`fps_obstruction_trial.py`](fps/coach/fps_obstruction_trial.py) · [`fps_peek_seed.patch`](fps/coach/fps_peek_seed.patch) · [`fps_peek_seed.py`](fps/coach/fps_peek_seed.py)
+- [`fps_foundation.py`](fps/coach/fps_foundation.py) · [`fps_plan_guidance.py`](fps/coach/fps_plan_guidance.py)
 - [`fps_peek_zones.py`](fps/coach/fps_peek_zones.py) · [`fps_plan.py`](fps/coach/fps_plan.py) · [`fps_plan_evidence.py`](fps/coach/fps_plan_evidence.py) · [`fps_plan_runtime_lock.json`](fps/coach/fps_plan_runtime_lock.json)
 - [`fps_plan_workflow.py`](fps/coach/fps_plan_workflow.py) · [`fps_preservation_plan.py`](fps/coach/fps_preservation_plan.py) · [`fps_prior_validation.py`](fps/coach/fps_prior_validation.py) · [`fps_protected_baseline.json`](fps/coach/fps_protected_baseline.json)
 - [`fps_protected_baseline.py`](fps/coach/fps_protected_baseline.py) · [`fps_quality.py`](fps/coach/fps_quality.py) · [`fps_reference.py`](fps/coach/fps_reference.py) · [`fps_rotation_plan.py`](fps/coach/fps_rotation_plan.py)

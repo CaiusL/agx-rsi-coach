@@ -20,10 +20,16 @@ class RacingAssignmentTests(unittest.TestCase):
             def scenario(desc, **kwargs):
                 return root, 1, desc['match_id'], None
             def rows(path):
+                yield {'observation': {'tick': 0, 'phase': 'race', 'self': {
+                    'status': 'racing', 'pit_state': 0, 'lap': 1, 's': 1900., 'speed_mps': 35.},
+                    'weather': {'track_wetness': .9}, 'rivals': []}}
                 yield {'observation': {'tick': 120, 'phase': 'race', 'self': {
                     'status': 'racing', 'pit_state': 0, 'lap': 1, 's': 2100., 'speed_mps': 35.},
                     'weather': {'track_wetness': .9}, 'rivals': [
                         {'gap_m': 30., 'dn': 1., 'speed_mps': 20.}]}}
+                yield {'observation': {'tick': 240, 'phase': 'race', 'self': {
+                    'status': 'racing', 'pit_state': 0, 'lap': 1, 's': 2250., 'speed_mps': 35.},
+                    'weather': {'track_wetness': .9}, 'rivals': []}}
             focus = {'match_id': ids[0], 'public_analysis': {'track': {'id': 'crossover'}}}
             target = {'station_m': [2000, 2200], 'laps': [1], 'wetness': [.8, 1.]}
             with patch('coach.racing_field_gate.scenario', side_effect=scenario), patch('coach.public_match_data.rows', side_effect=rows):

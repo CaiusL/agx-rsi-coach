@@ -93,6 +93,7 @@ def _fingerprint(scope):
     track = scope.split(':', 1)[0]
     paths = (Path(__file__), RUNNER, Path(racing_incident.__file__), Path(racing_pace.__file__),
              Path(racing_sector_screen.__file__), racing_sector_screen.PROBE,
+             Path(__file__).with_name('racing_pit_witness.py'), Path(__file__).with_name('racing_pit_witness_runner.py'),
              Path(__file__).with_name('racing_ghost_tasks.py'),
              Path(__file__).with_name('racing_field_gate.py'),
              SIM/'sim/ref/model.py', SIM/'sim/ref/track.py',
@@ -148,6 +149,11 @@ def _failed_edit_paths(info):
     keys = (identity, identity + [info['test_target'], info['trace_sha256']])
     return tuple(root/(hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()+'.json')
                  for key in keys)
+
+
+def _traffic_objective(candidate, ghost_task=None):
+    experiment = candidate.get('experiment') or {}
+    return bool(experiment.get('traffic_assignment') is not None and not ghost_task)
 
 
 def assess(state, candidate, baseline, focus, *, diagnose=False, change_parent=None, distance_target=None,
@@ -217,6 +223,12 @@ def assess(state, candidate, baseline, focus, *, diagnose=False, change_parent=N
         if not diagnose and (extra := _asset_changes(io.BytesIO(blob), io.BytesIO(parent_blob), units[0])):
             return {**info, 'status': 'scope_hold', 'changes': units + extra,
                     'reason': 'The bundle changes files outside the selected lever.'}
+        traffic_objective = bool(test_target and _traffic_objective(candidate, ghost_task) and not distance_target)
+        if not diagnose and assignment is None:
+            from coach import racing_traffic_release
+            if racing_traffic_release.traffic_change(parent_blob, blob):
+                from coach.racing_cycle import traffic_assignment
+                assignment = traffic_assignment(focus, test_target) or {'primary': None, 'holdout': None, 'missing_holdout': True}
         replay_control = parent if (distance_target or test_target) and not diagnose else baseline
         if (distance_target or test_target) and not diagnose:
             info['regression_baseline_sha256'] = replay_control['bundle_sha256']
@@ -257,6 +269,23 @@ def assess(state, candidate, baseline, focus, *, diagnose=False, change_parent=N
         with tempfile.TemporaryDirectory(prefix='racing-mac-screen-') as folder:
             package = Path(folder)/'candidate.zip'
             package.write_bytes(blob)
+            # A stop-cancellation claim must reach the actual pit_request, not merely
+            # alter an approach speed after the request has already been made.
+            from coach import racing_pit_witness
+            if not diagnose and racing_pit_witness.cancellation(candidate):
+                witness = racing_pit_witness.anchor(focus, raw)
+                info['pit_witness'] = witness
+                info['pit_parent_sha256'] = hashlib.sha256(parent_blob).hexdigest()
+                if witness.get('status') != 'verified':
+                    return {**info, 'status': witness['status'], 'reason': 'Official pit-entry/request evidence is unavailable.'}
+                if units != ['Driver.pit']:
+                    return {**info, 'status': 'wrong_pit_lever', 'reason': 'Stop cancellation must change Driver.pit, which controls pit_request; the recorded request is on a different semantic lever.'}
+                if test_target and not racing_pit_witness.target_contains(test_target, witness):
+                    return {**info, 'status': 'wrong_pit_target', 'reason': 'The proposed sector, zero-based lap or wetness excludes the recorded pit-request witness.'}
+                preflight = racing_pit_witness.preflight(Path(parent['archive']), package, raw, witness)
+                info['pit_preflight'] = preflight
+                if not preflight['ok']:
+                    return {**info, 'status': preflight['status'], 'reason': preflight['reason']}
             with racing_coverage.sim_slot():
                 process = subprocess.run([
                     '/usr/bin/nice', '-n','10',sys.executable, '-I', str(RUNNER), str(SIM/'sim/ref'), scope, str(raw),
@@ -281,6 +310,12 @@ def assess(state, candidate, baseline, focus, *, diagnose=False, change_parent=N
                                   reason='Paired regression replay passed for the distance trial.')
                 elif result['ok']:
                     result.update(ok=False,status='regression',reason='The distance trial regressed in the recorded control windows.')
+            elif traffic_objective and not (failure or incident):
+                if _control_replay_passed(result):
+                    result.update(ok=True, status='screen_passed', objective='traffic_field',
+                                  reason='Clean matched control; target gain must be established in the recorded traffic field.')
+                else:
+                    result.update(ok=False, status='regression', reason='The matched clean control did not pass.')
             elif test_target and (ghost_task or not (failure or incident)):
                 if _control_replay_passed(result):
                     parent_zip, track = Path(parent['archive']), scope.split(':')[0]
@@ -303,7 +338,6 @@ def assess(state, candidate, baseline, focus, *, diagnose=False, change_parent=N
                     result.update(ok=False, status='regression',
                                   reason='The patch regressed in the recorded control windows.')
             if not diagnose and result['ok']:
-                assignment = (candidate.get('experiment') or {}).get('traffic_assignment')
                 if assignment is not None:
                     from coach import racing_field_gate
                     field = racing_field_gate.screen(Path(parent['archive']), package, assignment,
@@ -491,8 +525,11 @@ def release_issue(state, draft, focus):
             or not files.get('bundle_sha256') or review.get('bundle_sha256') != files['bundle_sha256']):
         return 'The exact draft needs a passing one-change Mac CPU test against the current circuit/weather baseline.'
     if test_target := (draft.get('experiment') or {}).get('test_target'):
+        traffic_target = (review.get('objective') == 'traffic_field' and _traffic_objective(draft, (draft.get('experiment') or {}).get('ghost_task_id')))
+        if traffic_target and (review.get('traffic_field') or {}).get('test_target') != test_target:
+            return 'The recorded traffic witness must match the assigned lap, sector and wetness.'
         sector = review.get('sector_screen') or {}
-        if (sector.get('test_target') != test_target or not sector.get('ok') or not sector.get('exercised')
+        if not traffic_target and (sector.get('test_target') != test_target or not sector.get('ok') or not sector.get('exercised')
                 or not (review.get('sector_preflight') or {}).get('exercised')
                 or sector.get('bundle_sha256') != review['bundle_sha256']
                 or sector.get('baseline_sha256') != (review.get('change_parent_sha256') or review['baseline_sha256'])):

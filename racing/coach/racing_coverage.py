@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from coach import racing_pace, racing_resources, racing_rules, racing_simulator, training
 from coach.config import ROOT
@@ -16,12 +17,24 @@ RUNNER = Path(__file__).with_name('racing_distance_runner.py')
 
 
 @contextmanager
-def sim_slot(root=None):
+def sim_slot(root=None, *, deadline=None):
     root = root or training.STORE/'racing-coverage'
     root.mkdir(parents=True,exist_ok=True)
     with (root/'sim.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        racing_resources.wait_for_capacity()
+        if deadline is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            racing_resources.wait_for_capacity()
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('Simulation slot did not become available during the evaluation budget')
+                    time.sleep(min(.25, remaining))
+            racing_resources.wait_for_capacity(deadline)
         yield
 
 
@@ -38,33 +51,41 @@ def fingerprint():
     return hashlib.sha256(b''.join(p.read_bytes() for p in paths)).hexdigest()
 
 
-def measure(package, root=None):
+def measure(package, root=None, *, scenarios=None, short=False, deadline=None):
     root = (root or training.STORE)/'racing-coverage'
     identity = hashlib.sha256(package.read_bytes()).hexdigest()
     evaluator = fingerprint()
     folder = root/evaluator/identity
     folder.mkdir(parents=True,exist_ok=True)
     cases = []
-    for profile in PROFILES:
-        for track in TRACKS:
-            path = folder/f'{track}-{profile}.json'
+    full = scenarios is None
+    scenarios = [(track, profile) for profile in PROFILES for track in TRACKS] if full else scenarios
+    for track, profile in scenarios:
+        if track not in TRACKS or profile not in PROFILES:
+            raise ValueError('Unknown Racing simulation scenario')
+        path = folder / f'{track}-{profile}{"-launch" if short else ""}.json'
+        if path.exists():
+            cases.append(json.loads(path.read_text()))
+            continue
+        with (sim_slot(root) if deadline is None else sim_slot(root, deadline=deadline)):
             if path.exists():
-                cases.append(json.loads(path.read_text()))
-                continue
-            with sim_slot(root):
-                if path.exists():
-                    row = json.loads(path.read_text())
-                else:
-                    proc = subprocess.run(['/usr/bin/nice','-n','10',sys.executable,'-I',str(RUNNER),
-                                           str(package.resolve()),track,profile],capture_output=True,text=True,
-                                          env=racing_resources.environment(),check=True,timeout=900)
-                    row = json.loads(proc.stdout)
-                    if (row['track'],row['profile']) != (track,profile):
-                        raise ValueError('Full-distance case identity changed.')
-                    training._save(path,row)
-            cases.append(row)
+                row = json.loads(path.read_text())
+            else:
+                args = ['--launch'] if short else []
+                timeout = 900 if deadline is None else min(900, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError('Simulation evaluation budget exhausted')
+                proc = subprocess.run(['/usr/bin/nice','-n','10',sys.executable,'-I',str(RUNNER),
+                                       str(package.resolve()),track,profile,*args],capture_output=True,text=True,
+                                      env=racing_resources.environment(),check=True,timeout=timeout)
+                row = json.loads(proc.stdout)
+                if (row['track'],row['profile']) != (track,profile):
+                    raise ValueError('Full-distance case identity changed.')
+                training._save(path,row)
+        cases.append(row)
     report = {'bundle_sha256':identity,'evaluator':evaluator,'cases':cases,'folder':str(folder)}
-    training._save(folder/'report.json', report)
+    if full and not short:
+        training._save(folder/'report.json', report)
     return report
 
 

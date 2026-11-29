@@ -42,7 +42,8 @@ def package_identity(folder):
 
 def _load(folder):
     folder=Path(folder);sys.dont_write_bytecode=True
-    for name in HELPERS:sys.modules.pop(name,None)
+    for name in set(HELPERS) | {path.stem for path in folder.glob('*.py')}:
+        sys.modules.pop(name,None)
     sys.path.insert(0,str(folder))
     try:
         spec=importlib.util.spec_from_file_location('strategy',folder/'strategy.py')

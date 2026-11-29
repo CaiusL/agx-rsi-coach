@@ -5,12 +5,14 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import pytest
+
 from coach import (bundle, fps_engine_maps, fps_live_budget, fps_obstruction_trial,
                    fps_plan, fps_plan_evidence, fps_plan_workflow, loop, release, training, validation_policy)
 from coach.strategies import seed
 from tests.test_draft_upload import state_for
 
-
+@pytest.mark.fps_archive
 class RuntimePreflightTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

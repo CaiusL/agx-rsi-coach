@@ -14,6 +14,9 @@ def action_error(action):
         value = action.get(key)
         if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
             return f'{key} must be finite and in [{low}, {high}]'
+    for key, low, high in (('ers_mode', 0, 3), ('aero_mode', 0, 1)):
+        if key in action and (type(action[key]) is not int or not low <= action[key] <= high):
+            return f'{key} must be an integer in [{low}, {high}]'
     for key in ('override','aid','pit_request'):
         if key in action and type(action[key]) is not bool:return key+' must be boolean'
     if action.get('pit_compound') not in (None,'soft','medium','hard'):return 'Invalid pit compound'

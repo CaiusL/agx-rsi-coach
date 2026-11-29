@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 import time
 import urllib.error
 import urllib.parse
@@ -82,13 +83,23 @@ class Agx:
             headers["Content-Type"] = "application/json"
         if idempotency:
             headers["Idempotency-Key"] = idempotency
+        from coach import upload_control
+        if method != 'GET' and upload_control.monitoring_only():
+            raise upload_control.UploadsPaused('Monitoring-only mode allows AGX reads only.')
+        protected = upload_control.protects(method, path)
+        generation = upload_control.generation() if protected else None
         delay = 2
         last = None
         for _ in range(4):
             request = urllib.request.Request(url, data=raw, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
-                    return response.status, response.headers, response.read()
+                # Serialize the check and outbound write with changes to the pause.
+                # Backoff and all evidence reads stay outside the publication lock.
+                with upload_control.guard() if protected else nullcontext():
+                    if protected:
+                        upload_control.require_allowed(generation)
+                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                        return response.status, response.headers, response.read()
             except urllib.error.HTTPError as exc:
                 payload = exc.read()
                 last = AgxError(f"{method} {path} -> HTTP {exc.code}: {payload[:300].decode('utf-8', 'replace')}", exc.code, payload.decode("utf-8", "replace"),_retry_after(exc.headers,0) or None)

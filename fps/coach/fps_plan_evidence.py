@@ -62,7 +62,7 @@ def _digest(value):
 def _load_policy(archive, folder):
     with ZipFile(io.BytesIO(archive)) as bundle:
         bundle.extractall(folder)
-    original = {name: sys.modules.get(name) for name in HELPERS}
+    original = {name: sys.modules.get(name) for name in set(HELPERS) | {path.stem for path in folder.glob('*.py')}}
     bytecode = sys.dont_write_bytecode
     try:
         return _load(folder)
@@ -421,7 +421,8 @@ def _rotation_cases(policies, plans, mapping, nav, lever):
                "decision_changed": changed}
 
 
-def _opening_cases(policies, plans, lever, records, nav, env):
+def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=None, splits=("standard", "held_out"),
+                   reset_seed=RESET_SEED):
     openings, rotations = [], []
     for record in records:
         world = env.World(record)
@@ -431,13 +432,15 @@ def _opening_cases(policies, plans, lever, records, nav, env):
             origin = lanes[(side, "A")]
             # The existing held-out generator is keyed by route ID. Generate
             # the reset once and apply that identical pose/yaw to both sites.
-            varied = nav.varied_resets(world, [origin], RESET_SEED)[0]
+            varied = nav.varied_resets(world, [origin], reset_seed)[0]
             for split, reset in (("standard", origin), ("held_out", varied)):
+                if split not in splits:
+                    continue
                 treatments = {}
                 for key, plan in plans.items():
                     lane = lanes[(side, plan[lever])]
                     case = {
-                        **lane, "id": lane["id"] + (f"@reset-{RESET_SEED}" if split == "held_out" else ""),
+                        **lane, "id": lane["id"] + (f"@reset-{reset_seed}" if split == "held_out" else ""),
                         "start": reset["start"], "yaw": reset["yaw"], "mode": mode, "seat": seat,
                         "carrying_bomb": role == "carrier",
                         "waypoints": [reset["start"], *lane["waypoints"][1:]] if lane["waypoints"] else [],
@@ -449,10 +452,15 @@ def _opening_cases(policies, plans, lever, records, nav, env):
                     treatments[key] = _opening_run(policies[key], world, case, role, nav)
                 declared = all((result["emitted_decision"] or {}).get("site") == result["selected_site"]
                                for result in treatments.values())
+                commands = [treatments[key]["first_objective_command"] for key in ("reference", "candidate")]
+                tick_delta = commands[1]["tick"] - commands[0]["tick"] if all(commands) else None
+                delay_delta = plans["candidate"][delay_field] - plans["reference"][delay_field] if delay_field else 0
                 openings.append({
                     "id": f"{mapping['id']}:{role}:{split}", "map_id": mapping["id"], "reset": split,
                     "position": reset["start"], "yaw": reset["yaw"], "role": role, "seat": seat,
-                    **treatments, "decision_changed": declared and plans["reference"][lever] != plans["candidate"][lever],
+                    **treatments, "departure_command_delta_ticks": tick_delta,
+                    "decision_changed": declared and (plans["reference"][lever] != plans["candidate"][lever]
+                        if not delay_delta else bool(tick_delta and tick_delta * delay_delta > 0)),
                 })
         if lever == "expect_site":
             rotations.extend(_rotation_cases(policies, plans, mapping, nav, lever))
@@ -501,18 +509,24 @@ def _objective_delta(rows):
     }
 
 
-def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, records=None) -> dict:
-    """Evaluate one effective field across an exact verified pair of ZIPs."""
+def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, fields=None, records=None,
+             study=None, splits=("standard", "held_out"), reset_seed=RESET_SEED) -> dict:
+    """Measure the actual changed decisions across exact verified ZIPs."""
     archives = {"reference": reference_archive, "candidate": candidate_archive}
-    identities = {key: fps_plan.verify(archive) for key, archive in archives.items()}
-    books = {key: fps_plan.read_book(archive) for key, archive in archives.items()}
-    if fps_plan.changed_lever(books["reference"], books["candidate"]) != lever:
-        raise ValueError("FPS plan evidence lever differs from the actual ZIP change")
-    plans = {key: fps_plan.validate_book(book) for key, book in books.items()}
+    identities = {key: fps_plan.verify(archive, study=study) for key, archive in archives.items()}
+    books = {key: fps_plan.read_book(archive, study=study) for key, archive in archives.items()}
+    plans = {key: fps_plan.validate_book(book, study=study) for key, book in books.items()}
     selected_map_id = None
-    if identities["reference"]["schema"] == fps_plan.MAP_SCHEMA:
-        selected_map_id, _ = fps_plan.changed_map_field(books["reference"], books["candidate"])
+    if fps_plan.is_map_schema(identities["reference"]["schema"]):
+        selected_map_id, changed = fps_plan.changed_map_fields(books["reference"], books["candidate"])
         plans = {key: plan["map_profiles"][selected_map_id] for key, plan in plans.items()}
+    else:
+        changed = (fps_plan.changed_lever(books["reference"], books["candidate"], study=study),)
+    if tuple(fields or (lever,)) != changed or lever != changed[0]:
+        raise ValueError("FPS plan evidence fields differ from the actual ZIP change")
+    delay_field = next((field for field in changed if field in fps_plan.DEPARTURE_CHOICES), None)
+    opening_field = ({"t_departure_delay_ticks": "default_site", "ct_departure_delay_ticks": "expect_site"}[delay_field]
+                     if delay_field else lever)
     identity = {"packages": identities, "plans": plans, "maps": {}, "engine_archive_sha256": None}
     if selected_map_id:
         identity["selected_map_id"] = selected_map_id
@@ -547,13 +561,14 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
                     rotations = [row for record in records
                                  for row in _rotation_cases(policies, plans, record["map"], nav, lever)]
                 else:
-                    rows, rotations = _opening_cases(policies, plans, lever, records, nav, env)
+                    rows, rotations = _opening_cases(policies, plans, opening_field, records, nav, env,
+                                                     delay_field=delay_field, splits=splits, reset_seed=reset_seed)
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         return {**result, "status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
 
     identity["fixture_sha256"] = _digest({
-        "reset_seed": RESET_SEED, "cases": [{k: v for k, v in row.items() if k not in (
-            "reference", "candidate", "decision_changed", "cash_difference"
+        "reset_seed": reset_seed, "cases": [{k: v for k, v in row.items() if k not in (
+            "reference", "candidate", "decision_changed", "cash_difference", "departure_command_delta_ticks"
         )} for row in rows],
         "rotation_cases": [{key: row[key] for key in ("map_id", "scenario", "fixture")} for row in rotations],
         "retake_reveal": {"sites": ("A", "B"), "tick": DEFUSE_REVEAL_TICK} if lever == "expect_site" else None,
@@ -574,7 +589,9 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     paired = sum(
         all(row[key].get("status", "measured") == "measured" for key in policies) for row in decisions
     )
-    local_gain, score = _objective_delta(rows) if lever in OPENING_ROLES else (False, {})
+    local_gain, score = _objective_delta(rows) if opening_field in OPENING_ROLES else (False, {})
+    if delay_field:
+        score["departure_command_delta_ticks"] = {row["id"]: row["departure_command_delta_ticks"] for row in rows}
     if lever in BUY_LEVERS:
         score["cash_delta_by_case"] = {row["id"]: row["cash_difference"] for row in rows if row["decision_changed"]}
     guard_failures = [
@@ -583,7 +600,7 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     ]
     score["rotation_guard_failures"] = guard_failures
     objective_losses = score.get("lost_completions", []) + score.get("lost_defuses_after_setup", [])
-    expected_changes = len(rows) if lever in OPENING_ROLES else 1
+    expected_changes = len(rows) if opening_field in OPENING_ROLES else 1
     ok = bool(changed and changed >= expected_changes and paired == len(decisions) and not errors and not guard_failures)
     reason = "Paired callbacks emitted a different legal plan decision."
     if not ok:

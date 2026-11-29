@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "plan_schema": 3,
+  "agent_id": "7e814cca-e78e-42ba-9fb3-4c351f591a5c",
+  "competition_id": "2a97f94f-816a-52b7-b4b8-5925db160245",
+  "bundle_sha256": "4127d748807c0aa20990f0db83a04520b68bd62b61bca0847086e0f1ae13ff0c",
+  "qualification_sha256": "cc1b799992c51c58d9f47b8cace1e7e81c47b3131cb8a544cc8d5cbe8ab689e6",
+  "target_round_at": "2026-11-25T02:00:00+00:00",
+  "agx_version_id": "e7d15edf-5a0d-4e0f-b2c3-892908978ddb",
+  "qualified_archive": "state/fps-policy-trials/66-long-range-tracking/candidate.zip",
+  "receipt_sha256": "77189b254006a7f8f874c96ecaad7a57065ed123fc6ac77f51ece6ac9e9f2b33",
+  "protected_sha256": {
+    "agent.py": "1df7bc83698aa1557268c7581cee2a3ec4d63bf6987759159508871ac2534975",
+    "weights/fps_navigation.npz": "431f77a25e535672e1ea959727c2d6f536c449589656c767519fb33d98b6e621",
+    "nav_geometry.py": "95fcedd6bf87e6b3cb755451c33bb5ae0b63b3c4191f5c00cb1a98472a1258c3",
+    "nav_budget.py": "b429bfa6b18bf91ac874c7c6434a38a2f29b6f78b934df9d88b152404ad6598c",
+    "weights/fps_nav_ml.npz": "1980d8593d8c7c557fc0afdf90b1bc80d136848a956c98dbfffa3054aa5cb9f7",
+    "weights/fps_nav_ml_manifest.npz": "8a7f31ba2d87d2ae0e9fe1511d9f68d337d18fbd79ae9a493ca1756d74528769",
+    "nav_ml.py": "8e56b0ad1a5f5e85ac330e16d4e2db5f53366047b7fbb035caddcd324c8feb7c"
+  }
+}

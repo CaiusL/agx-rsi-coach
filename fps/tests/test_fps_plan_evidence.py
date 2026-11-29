@@ -2,7 +2,11 @@
 
 import unittest
 
+import pytest
+
 from coach import fps_engine_maps, fps_plan, fps_plan_evidence
+
+pytestmark = pytest.mark.fps_archive
 
 
 class PlanEvidenceTests(unittest.TestCase):
@@ -140,7 +144,7 @@ class PlanEvidenceTests(unittest.TestCase):
 
     def test_evidence_rejects_metadata_only_or_mismatched_lever(self):
         candidate = fps_plan.build(fps_plan.apply_proposal(self.reference.book, {"expect_site": "B"}))
-        with self.assertRaisesRegex(ValueError, "lever differs"):
+        with self.assertRaisesRegex(ValueError, "fields differ"):
             fps_plan_evidence.evaluate(self.reference.bundle, candidate, lever="default_site")
         with self.assertRaisesRegex(ValueError, "exactly one"):
             fps_plan_evidence.evaluate(self.reference.bundle, self.reference.bundle, lever="expect_site")

@@ -18,6 +18,7 @@ from coach.strategies import render
 SCHEMA = 2
 ADMITTED_SCHEMA = 1
 MAP_SCHEMA = 3
+TACTICAL_SCHEMA = 4
 _ADMITTED_CHOICES = {
     "default_site": ("A", "B"),
     "expect_site": ("A", "B"),
@@ -45,6 +46,14 @@ PLAN_CHOICES = {
 MAP_CHOICES = {field: PLAN_CHOICES[field] for field in (
     "default_site", "expect_site", "ct_rotate_quiet_seconds", "ct_rotate_support_seconds",
 )}
+DEPARTURE_CHOICES = {field: (0, 30, 60, 90) for field in (
+    "t_departure_delay_ticks", "ct_departure_delay_ticks",
+)}
+TACTICAL_CHOICES = {**MAP_CHOICES, **DEPARTURE_CHOICES}
+COORDINATED_FIELDS = (
+    frozenset(("default_site", "t_departure_delay_ticks")),
+    frozenset(("expect_site", "ct_departure_delay_ticks")),
+)
 _TIMING_FIELDS = {
     "CT_ROTATE_QUIET_TICKS": "ct_rotate_quiet_seconds",
     "CT_ROTATE_SUPPORT_TICKS": "ct_rotate_support_seconds",
@@ -59,7 +68,31 @@ _VERSION_ID = "6c10a35e-aee3-4fb3-8ca2-373560ae684a"
 _SUBMISSION_ID = "faf00f7b-a7bc-4b6c-b390-97ca54fc5265"
 _CONTRACT_ID = "rsi-fps-5.5"
 _INTERFACE_SOURCE_SHA = "75964e0586c4de402d2d9cc8465d96d33dba0d3a99829114d484158773eddf6b"
+CHECKED_DETOURS_SHA256 = "55a5a31fc6d0f07575e13e291166464e76d77c6513bd2f913c05255a5d38967c"
+CT_RAMP_REJOIN_SHA256 = "64544c3d98ace29b78e1aa1e89d2445268886abbffe985efaf44b8416307c35c"
+ML_FREE_SHA256 = "8fe5bd5575a904abc6983d067b9640e8aa4c5f59a2eac21d918897c15e8fb378"
 _RUNTIME_LOCK = Path(__file__).with_name("fps_plan_runtime_lock.json")
+_STUDY_REFERENCE: Reference | None = None
+
+
+class study_scope:
+    """Use one verified offline study reference instead of the operator pin.
+
+    Only the study driver enters this scope; default behavior is unchanged and
+    publication paths remain blocked by monitoring mode and local review.
+    """
+
+    def __init__(self, study: Reference):
+        self.study = study
+
+    def __enter__(self):
+        global _STUDY_REFERENCE
+        self.previous = _STUDY_REFERENCE
+        _STUDY_REFERENCE = self.study
+
+    def __exit__(self, *exc):
+        global _STUDY_REFERENCE
+        _STUDY_REFERENCE = self.previous
 
 
 @dataclass(frozen=True)
@@ -97,6 +130,15 @@ def require_protected_runtime(agent_id: str | None, identity: dict) -> None:
     if pin is not None and identity.get("protected_sha256") != pin["protected_sha256"]:
         raise ValueError(f"The tactical plan runtime differs from active AGX version {pin['agx_version_id']}. "
                          "Tactical drafts must use its exact gameplay files.")
+
+
+def require_study_reference(reference: Reference, source_hash: str) -> None:
+    """Allow local trials only on the verified, inactive release they cite."""
+    provenance = reference.identity.get("reference") or {}
+    if (provenance.get("study_reference") is not True
+            or provenance.get("activation_state") != "reported_inactive"
+            or reference.identity.get("bundle_sha256") != source_hash):
+        raise ValueError("Local research requires the verified inactive study release that produced its evidence")
 
 
 def _pinned_file(directory: Path, name: str, expected: str) -> bytes:
@@ -155,6 +197,8 @@ def plan_choices(schema: int = SCHEMA) -> dict[str, tuple]:
         return dict(PLAN_CHOICES)
     if schema == MAP_SCHEMA:
         return dict(MAP_CHOICES)
+    if schema == TACTICAL_SCHEMA:
+        return dict(TACTICAL_CHOICES)
     raise ValueError(f"Unsupported FPS plan schema {schema!r}")
 
 
@@ -162,19 +206,31 @@ def _schema(book: dict) -> int:
     if not isinstance(book, dict):
         raise ValueError("FPS plan book must be a dictionary")
     if "map_profiles" in book:
-        return MAP_SCHEMA
+        return book.get("tactical_schema", MAP_SCHEMA)
     return SCHEMA if book.keys() & _INTERFACE_DEFAULTS.keys() else ADMITTED_SCHEMA
 
 
 def map_fields(book: dict, map_id: str) -> dict:
     """Read the fields consumed by the admitted per-map planning interface."""
     profile = book["map_profiles"][map_id]
-    return {field: profile.get(field, book.get(field, _INTERFACE_DEFAULTS.get(field)))
-            for field in MAP_CHOICES}
+    defaults = {**_INTERFACE_DEFAULTS, **dict.fromkeys(DEPARTURE_CHOICES, 0)}
+    return {field: profile.get(field, book.get(field, defaults.get(field)))
+            for field in plan_choices(_schema(book))}
+
+
+def is_map_schema(schema):
+    return schema in (MAP_SCHEMA, TACTICAL_SCHEMA)
+
+
+def migrate_map_book(book):
+    """Schema 3 keeps the same effective decisions with zero departure delays."""
+    if _schema(book) != MAP_SCHEMA:
+        raise ValueError("FPS tactical migration requires a Schema 3 map book")
+    return {**book, "tactical_schema": TACTICAL_SCHEMA}
 
 
 def _effective(book: dict, schema: int) -> dict:
-    if schema == MAP_SCHEMA:
+    if is_map_schema(schema):
         return {"map_profiles": {map_id: map_fields(book, map_id) for map_id in book["map_profiles"]}}
     return {field: book[field] for field in plan_choices(schema)}
 
@@ -289,6 +345,8 @@ def _versioned_reference(admitted: Reference) -> Reference:
 
 def active_reference(agent_id: str | None) -> Reference:
     """Use the operator-approved planning baseline for the active agent."""
+    if _STUDY_REFERENCE is not None:
+        return _STUDY_REFERENCE
     pin = protected_runtime_pin(agent_id)
     return plan_reference(pin.get("plan_schema", SCHEMA) if pin else SCHEMA)
 
@@ -296,13 +354,15 @@ def active_reference(agent_id: str | None) -> Reference:
 def _map_reference(pin=None) -> Reference:
     if pin is None:
         pin = json.loads(_RUNTIME_LOCK.read_bytes())
-    if pin.get("schema") != 1 or pin.get("plan_schema") != MAP_SCHEMA:
+    schema = pin.get("plan_schema")
+    if pin.get("schema") != 1 or not is_map_schema(schema):
         raise ValueError("The FPS map plan baseline is not pinned")
     archive = ROOT / pin["qualified_archive"]
     receipt = json.loads(_pinned_file(archive.parent, "agx-receipt.json", pin["receipt_sha256"]))
     if (receipt.get("state") != "activated" or receipt.get("admission") != "passed"
             or receipt.get("version_id") != pin["agx_version_id"]
-            or any(receipt.get(key) != pin[key] for key in ("agent_id", "competition_id", "bundle_sha256"))):
+            or any(receipt.get(key) != pin[key] for key in ("agent_id", "competition_id", "bundle_sha256"))
+            or ("target_round_at" in pin and receipt.get("target_round_at") != pin["target_round_at"])):
         raise ValueError("FPS map plan baseline lacks an exact activated AGX receipt")
     blob = _pinned_file(archive.parent, archive.name, pin["bundle_sha256"])
     protected = pin["protected_sha256"]
@@ -310,7 +370,7 @@ def _map_reference(pin=None) -> Reference:
     if any(_sha(members[name]) != digest for name, digest in protected.items()):
         raise ValueError("FPS map plan baseline changed a protected ZIP member")
     book = _literal_book(members[_STRATEGY])
-    _validated(book, book, MAP_SCHEMA)
+    _validated(book, book, schema)
     if "qualification_sha256" in pin:
         qualification_sha = pin["qualification_sha256"]
         qualification = _manual_qualification(archive.parent, receipt, qualification_sha)
@@ -330,7 +390,9 @@ def _map_reference(pin=None) -> Reference:
                   "qualification_sha256": qualification_sha, "agx_version_id": pin["agx_version_id"],
                   "submission_id": receipt["submission_id"], "agx_contract_id": receipt["contract_id"],
                   "admission": receipt["admission"], "admission_updated_at": receipt["updated_at"]}
-    return Reference(blob, members, book, _identity(blob, members, book, provenance, MAP_SCHEMA), qualification)
+    if "target_round_at" in pin:
+        provenance["target_round_at"] = pin["target_round_at"]
+    return Reference(blob, members, book, _identity(blob, members, book, provenance, schema), qualification)
 
 
 def _manual_qualification(directory, receipt, digest):
@@ -342,7 +404,11 @@ def _manual_qualification(directory, receipt, digest):
         raise ValueError("FPS plan baseline needs the exact tested ZIP and its confirmed AGX activation")
     if (report.get("status") == "passed_local_qualification"
             and (report.get("packages") or {}).get("candidate") == receipt["bundle_sha256"]):
-        return {key: report[key] for key in ("status", "route_counts", "gates", "cpu") if key in report}
+        return {key: report[key] for key in ("status", "protocol", "route_counts", "gates", "cpu") if key in report}
+    if (receipt["bundle_sha256"] == CHECKED_DETOURS_SHA256 == report.get("bundle_sha256")
+            and report.get("ok") is True and report.get("gates") == {"full": 64, "contract": 7}
+            and report.get("preplant_cases") == 20 and report.get("retake_cases") == 10):
+        return {key: report[key] for key in ("gates", "routes", "runtime")}
 
     from coach import fps_peek_preaim_baseline
     from coach.fps_live_budget import LIMITS
@@ -350,6 +416,18 @@ def _manual_qualification(directory, receipt, digest):
     reviewed = fps_peek_preaim_baseline.fixture()
     maps = report.get("by_map") or {}
     expected_maps = {key.split("-")[0]: row["map_sha256"] for key, row in reviewed["maps"].items()}
+    if (receipt["bundle_sha256"] == CT_RAMP_REJOIN_SHA256 == report.get("bundle_sha256")
+            and report.get("ok") is True and report.get("parent_sha256") == CHECKED_DETOURS_SHA256
+            and report.get("gates") == {"full": 64, "contract": 7}
+            and report.get("routes") == {name: {"count": 36, "map_sha256": digest}
+                                         for name, digest in expected_maps.items()}
+            and report.get("spawn_opening_cases") == 10 and report.get("preplant_cases") == 20
+            and report.get("retake_cases") == 10 and report.get("ramp_maps_passed") == 5
+            and report.get("mirage_heldout_completions") == 8 and report.get("runtime_callbacks", 0) > 0
+            and 0 < report.get("max_post_first_cpu_ms", 0) <= LIMITS["subsequent_callback_cpu_ms"]
+            and 0 < report.get("max_measured_seat_cpu_ms", 0) <= LIMITS["seat_total_cpu_ms"]):
+        return {key: report[key] for key in ("gates", "routes", "ramp_maps_passed", "runtime_callbacks",
+                                             "max_post_first_cpu_ms", "max_measured_seat_cpu_ms")}
     recorded = report.get("recorded_contact") or {}
     reaction = (recorded.get("candidate") or {}).get("seconds_from_visible")
     if (report.get("ok") is True and report.get("bundle_sha256") == receipt["bundle_sha256"]
@@ -371,10 +449,15 @@ def _manual_qualification(directory, receipt, digest):
 
 def pin_manual_release(directory: Path) -> dict:
     """Adopt an activated manual build as the local map-plan reference."""
+    from coach import upload_control
     from coach.public_match_data import save
 
+    if upload_control.monitoring_only():
+        raise ValueError('Monitoring-only mode preserves the current FPS runtime pin.')
     directory = directory.resolve()
     archive = directory / "candidate.zip"
+    if not archive.is_file():
+        archive = directory / "qualified.zip"
     receipt_bytes = (directory / "agx-receipt.json").read_bytes()
     receipt = json.loads(receipt_bytes)
     previous = json.loads(_RUNTIME_LOCK.read_bytes())
@@ -382,33 +465,112 @@ def pin_manual_release(directory: Path) -> dict:
         raise ValueError("Manual release belongs to a different AGX agent or competition")
     blob = archive.read_bytes()
     protected = _members(blob, None)
+    schema = _schema(_literal_book(protected[_STRATEGY]))
+    from coach import fps_foundation
+
+    report = json.loads((directory / "qualification.json").read_bytes())
+    if report.get("protocol") == fps_foundation.QUALIFICATION:
+        if report != fps_foundation.qualification(directory):
+            raise ValueError("Foundation qualification evidence differs from the reviewed report")
+    elif schema == TACTICAL_SCHEMA:
+        raise ValueError("Schema 4 requires deterministic foundation and departure qualification")
     pin = {
-        "schema": 1, "plan_schema": MAP_SCHEMA,
+        "schema": 1, "plan_schema": schema,
         **{key: receipt[key] for key in ("agent_id", "competition_id", "bundle_sha256")},
         "agx_version_id": receipt["version_id"], "qualified_archive": str(archive.relative_to(ROOT)),
         "receipt_sha256": _sha(receipt_bytes), "qualification_sha256": receipt["qualification_sha256"],
         "protected_sha256": {name: _sha(data) for name, data in protected.items() if name != _STRATEGY},
     }
+    if receipt.get("target_round_at"):
+        pin["target_round_at"] = receipt["target_round_at"]
     _map_reference(pin)
+    if receipt["bundle_sha256"] == CT_RAMP_REJOIN_SHA256:
+        evidence = report.get("evidence_sha256") or {}
+        if not evidence:
+            raise ValueError("CT ramp rejoin qualification evidence is missing")
+        for name, digest in evidence.items():
+            path = (directory / name).resolve()
+            if not path.is_relative_to(directory):
+                raise ValueError("Invalid CT ramp rejoin evidence path")
+            _pinned_file(directory, name, digest)
     save(_RUNTIME_LOCK, pin)
     return pin
 
 
-def plan_reference(schema: int = SCHEMA, *, directory: Path = _REFERENCE) -> Reference:
-    """Return the admitted archive or the guarded, default-equivalent plan interface."""
+def plan_reference(schema: int = SCHEMA, *, directory: Path = _REFERENCE,
+                   study: Reference | None = None) -> Reference:
+    """Return the admitted archive or the guarded, default-equivalent plan interface.
+
+    An explicit ``reference`` is only used by the offline study adapter and never
+    replaces the operator pin or weakens package verification.
+    """
     plan_choices(schema)
-    if schema == MAP_SCHEMA:
-        return _map_reference()
+    if study is None:
+        study = _STUDY_REFERENCE
+    if study is not None:
+        if study.identity["schema"] != schema:
+            raise ValueError(f"FPS study reference schema {study.identity['schema']} != {schema}")
+        return study
+    if is_map_schema(schema):
+        mapped = _map_reference()
+        if mapped.identity["schema"] != schema:
+            raise ValueError(f"FPS plan schema {schema} lacks an operator-pinned runtime")
+        return mapped
     admitted = reference(directory=directory)
     return admitted if schema == ADMITTED_SCHEMA else _versioned_reference(admitted)
+
+
+def release_reference(directory: Path, *, expected_bundle: str, expected_version: str,
+                      expected_submission: str) -> Reference:
+    """Verify an admitted-but-inactive release bundle as an offline study reference.
+
+    This never writes the runtime pin, never claims activation and never enables
+    publication; it only proves the exact bytes for local evaluation.
+    """
+    directory = Path(directory)
+    receipt_bytes = _pinned_file(directory, "agx-receipt.json", _sha((directory / "agx-receipt.json").read_bytes()))
+    receipt = json.loads(receipt_bytes)
+    hosted = receipt.get("hosted_bundle") or {}
+    if (receipt.get("bundle_sha256") != expected_bundle
+            or hosted.get("bundle_sha256") != expected_bundle
+            or hosted.get("version_id") != expected_version
+            or receipt.get("submission_id") != expected_submission
+            or receipt.get("admission") != "passed"
+            or receipt.get("activation_requested") is not False
+            or receipt.get("production_pin_changed") is not False):
+        raise ValueError("FPS study reference lacks the expected admitted release identity")
+    blob = _pinned_file(directory / "package", "candidate.zip", expected_bundle)
+    manifest = json.loads(_pinned_file(directory / "package", "manifest.json",
+                                       _sha((directory / "package/manifest.json").read_bytes())))
+    if manifest.get("bundle_sha256") != expected_bundle or not isinstance(manifest.get("members"), dict):
+        raise ValueError("FPS study release manifest describes different bytes")
+    members = _members(blob, set(manifest["members"]))
+    for name, digest in manifest["members"].items():
+        if _sha(members[name]) != digest:
+            raise ValueError(f"FPS study release member differs from its manifest: {name}")
+    book = _literal_book(members[_STRATEGY])
+    schema = _schema(book)
+    _validated(book, book, schema)
+    provenance = {"bundle_sha256": expected_bundle,
+                  "manifest_sha256": _sha((directory / "package/manifest.json").read_bytes()),
+                  "admission_receipt_sha256": _sha(receipt_bytes),
+                  "agx_version_id": expected_version, "submission_id": expected_submission,
+                  "release_directory": str(directory.resolve()),
+                  "agx_contract_id": receipt.get("contract_id"), "admission": receipt["admission"],
+                  "activation_state": "reported_inactive", "study_reference": True}
+    return Reference(blob, members, book, _identity(blob, members, book, provenance, schema))
 
 
 def _validated(book: dict, uploaded: dict, schema: int) -> dict:
     choices = plan_choices(schema)
     if not isinstance(book, dict) or book.keys() != uploaded.keys():
         raise ValueError("FPS plan book must use only the strategy fields of its runtime schema")
+    if _schema(book) != schema:
+        raise ValueError("FPS book schema differs from the runtime schema")
+    if schema == TACTICAL_SCHEMA and book.keys() & DEPARTURE_CHOICES.keys():
+        raise ValueError("FPS departure timing belongs to a qualified map profile")
     for field, value in book.items():
-        if schema == MAP_SCHEMA and field == "map_profiles":
+        if is_map_schema(schema) and field == "map_profiles":
             original = uploaded[field]
             if not isinstance(value, dict) or not value or value.keys() != original.keys():
                 raise ValueError("FPS plan must retain the approved public map IDs")
@@ -419,7 +581,7 @@ def _validated(book: dict, uploaded: dict, schema: int) -> dict:
                 for lever, setting in profile.items():
                     if type(setting) is not type(choices[lever][0]) or setting not in choices[lever]:
                         raise ValueError(f"Invalid effective FPS plan value for {map_id} {lever}: {setting!r}")
-        elif schema != MAP_SCHEMA and field in choices:
+        elif not is_map_schema(schema) and field in choices:
             if type(value) is not type(choices[field][0]) or value not in choices[field]:
                 raise ValueError(f"Invalid effective FPS plan value for {field}: {value!r}")
         elif field in _TEXT_LIMITS:
@@ -430,10 +592,10 @@ def _validated(book: dict, uploaded: dict, schema: int) -> dict:
     return {field: book[field] for field in uploaded}
 
 
-def validate_book(book: dict) -> dict:
+def validate_book(book: dict, *, study: Reference | None = None) -> dict:
     """Validate the complete book and return the effective plan fields."""
     schema = _schema(book)
-    anchor = plan_reference(schema)
+    anchor = plan_reference(schema, study=study)
     return _effective(_validated(book, anchor.book, schema), schema)
 
 
@@ -445,7 +607,7 @@ def upgrade_book(book: dict) -> dict:
 
 
 def _one_lever(base: dict, candidate: dict, schema: int) -> str:
-    if schema == MAP_SCHEMA:
+    if is_map_schema(schema):
         return changed_map_field(base, candidate)[1]
     changes = [field for field in plan_choices(schema) if base[field] != candidate[field]]
     if len(changes) != 1:
@@ -455,39 +617,63 @@ def _one_lever(base: dict, candidate: dict, schema: int) -> str:
 
 def changed_map_field(base: dict, candidate: dict) -> tuple[str, str]:
     """Identify the one live map setting changed by a map-schema trial."""
-    changes = [(name, field) for name in base["map_profiles"] for field in MAP_CHOICES
-               if map_fields(base, name)[field] != map_fields(candidate, name)[field]]
-    if len(changes) != 1:
+    map_id, fields = changed_map_fields(base, candidate)
+    if len(fields) != 1:
         raise ValueError("An FPS proposal must change exactly one effective field on one map")
-    return changes[0]
+    return map_id, fields[0]
 
 
-def changed_lever(base_book: dict, candidate_book: dict) -> str:
+def changed_map_fields(base: dict, candidate: dict) -> tuple[str, tuple[str, ...]]:
+    """Validate the scope of one map experiment and return its effective delta."""
+    schema = _schema(base)
+    choices = plan_choices(schema)
+    changes = {}
+    for name in base["map_profiles"]:
+        before, after = map_fields(base, name), map_fields(candidate, name)
+        fields = tuple(field for field in choices if before[field] != after[field])
+        if fields:
+            changes[name] = fields
+    if len(changes) != 1:
+        raise ValueError("An FPS proposal must change effective fields on exactly one map")
+    (map_id, fields), = changes.items()
+    if len(fields) != 1 and (schema != TACTICAL_SCHEMA or frozenset(fields) not in COORDINATED_FIELDS):
+        raise ValueError("An FPS proposal needs one field or an allowlisted site and departure pair")
+    for name, before in base["map_profiles"].items():
+        after = candidate["map_profiles"][name]
+        allowed = fields if name == map_id else ()
+        if {key: value for key, value in before.items() if key not in allowed} != {
+                key: value for key, value in after.items() if key not in allowed}:
+            raise ValueError("An FPS proposal changed an unrelated map setting")
+    return map_id, fields
+
+
+def changed_lever(base_book: dict, candidate_book: dict, *, study: Reference | None = None) -> str:
     schema = _schema(base_book)
-    uploaded = plan_reference(schema).book
+    uploaded = plan_reference(schema, study=study).book
     return _one_lever(_validated(base_book, uploaded, schema), _validated(candidate_book, uploaded, schema), schema)
 
 
-def apply_proposal(base_book: dict, proposal: dict) -> dict:
+def apply_proposal(base_book: dict, proposal: dict, *, study: Reference | None = None) -> dict:
     """Apply one structured change and preserve dormant book fields verbatim."""
     schema = _schema(base_book)
-    uploaded = plan_reference(schema).book
+    uploaded = plan_reference(schema, study=study).book
     base = _validated(base_book, uploaded, schema)
-    if schema == MAP_SCHEMA:
+    if is_map_schema(schema):
+        choices = plan_choices(schema)
         if not isinstance(proposal, dict) or proposal.keys() - (
-                MAP_CHOICES.keys() | _TEXT_LIMITS.keys() | {"map_id"}):
-            raise ValueError("FPS map proposals accept one map ID, one effective plan field, name, and thesis")
+                choices.keys() | _TEXT_LIMITS.keys() | {"map_id"}):
+            raise ValueError("FPS map proposals accept a map ID, tactical settings, name, and thesis")
         map_id = proposal.get("map_id")
         if not isinstance(map_id, str) or map_id not in base["map_profiles"]:
             raise ValueError("FPS plan requires an approved public map_id")
         profiles = base["map_profiles"]
-        settings = {lever: value for lever, value in proposal.items() if lever in MAP_CHOICES}
-        if len(settings) != 1:
-            raise ValueError("An FPS proposal must change exactly one effective field on one map")
+        settings = {lever: value for lever, value in proposal.items() if lever in choices}
         candidate = {**base, **{k: v for k, v in proposal.items() if k in _TEXT_LIMITS},
                      "map_profiles": {**profiles, map_id: {**profiles[map_id], **settings}}}
         candidate = _validated(candidate, uploaded, schema)
-        changed_map_field(base, candidate)
+        _, changed = changed_map_fields(base, candidate)
+        if set(changed) != settings.keys():
+            raise ValueError("Each supplied FPS setting must change an effective field")
         return candidate
     if not isinstance(proposal, dict) or proposal.keys() - (plan_choices(schema).keys() | _TEXT_LIMITS.keys()):
         raise ValueError("FPS proposals accept only effective plan fields, name, and thesis")
@@ -522,9 +708,9 @@ def _checked(blob: bytes, anchors: tuple[Reference, ...], book: dict | None = No
                                 anchor.identity.get("runtime_interface"))
 
 
-def _anchors(blob, book=None):
+def _anchors(blob, book=None, study=None):
     if book is not None:
-        return (plan_reference(_schema(book)),)
+        return (plan_reference(_schema(book), study=study),)
     # The literal book selects its schema. Historical verification can run
     # with its own pinned inputs even when the current package is unavailable.
     try:
@@ -535,26 +721,24 @@ def _anchors(blob, book=None):
             schema = _schema(_literal_book(archive.read(info)))
     except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, RuntimeError) as exc:
         raise ValueError("Invalid FPS plan ZIP or missing strategy") from exc
-    if schema == MAP_SCHEMA:
-        return (plan_reference(schema),)
-    admitted = reference()
-    return admitted, _versioned_reference(admitted)
+    return (plan_reference(schema, study=study),)
 
 
-def verify(blob: bytes, *, book: dict | None = None, digest: str | None = None) -> dict:
+def verify(blob: bytes, *, book: dict | None = None, digest: str | None = None,
+           study: Reference | None = None) -> dict:
     """Verify protected contents and optionally pin the selected book and ZIP bytes."""
-    return _checked(blob, _anchors(blob, book), book, digest)[1]
+    return _checked(blob, _anchors(blob, book, study), book, digest)[1]
 
 
-def read_book(blob: bytes) -> dict:
+def read_book(blob: bytes, *, study: Reference | None = None) -> dict:
     """Read the structured book from a verified plan package."""
-    return _checked(blob, _anchors(blob))[0]
+    return _checked(blob, _anchors(blob, None, study))[0]
 
 
-def build(book: dict, *, source: str | bytes | None = None) -> bytes:
+def build(book: dict, *, source: str | bytes | None = None, study: Reference | None = None) -> bytes:
     """Render a plan and transplant it into the verified uploaded package."""
     schema = _schema(book)
-    anchor = plan_reference(schema)
+    anchor = plan_reference(schema, study=study)
     candidate = _validated(book, anchor.book, schema)
     if isinstance(source, str):
         source = source.encode("utf-8")

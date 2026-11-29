@@ -1,20 +1,24 @@
 {
   "schema": 1,
-  "plan_schema": 3,
+  "plan_schema": 4,
   "agent_id": "7e814cca-e78e-42ba-9fb3-4c351f591a5c",
   "competition_id": "2a97f94f-816a-52b7-b4b8-5925db160245",
-  "bundle_sha256": "4127d748807c0aa20990f0db83a04520b68bd62b61bca0847086e0f1ae13ff0c",
-  "agx_version_id": "e7d15edf-5a0d-4e0f-b2c3-892908978ddb",
-  "qualified_archive": "state/fps-policy-trials/66-long-range-tracking/candidate.zip",
-  "receipt_sha256": "77189b254006a7f8f874c96ecaad7a57065ed123fc6ac77f51ece6ac9e9f2b33",
-  "qualification_sha256": "cc1b799992c51c58d9f47b8cace1e7e81c47b3131cb8a544cc8d5cbe8ab689e6",
+  "bundle_sha256": "b1f4b75736e02c896e7f5da4626edcdd2f6f60ff1b88848540ba58fd6e348b40",
+  "agx_version_id": "e4862b7b-9ee0-43e9-ba53-03edd709e560",
+  "qualified_archive": "state/fps-architecture/trial-86/tactical/candidate.zip",
+  "receipt_sha256": "262495ff80f43d35fd122a2e01862110b638c2f50f061bdec37d1d9b718a30a3",
+  "qualification_sha256": "dee9a54f8a5d9ce0c8dc1987c5d2c580ddf189176eb3f4ca071c6f5e723f4581",
   "protected_sha256": {
-    "agent.py": "1df7bc83698aa1557268c7581cee2a3ec4d63bf6987759159508871ac2534975",
+    "agent.py": "984f9524153b618aa7ba1a0b4abafc5bb75339acc411ecfdb3a3ff4ec6298de4",
     "weights/fps_navigation.npz": "431f77a25e535672e1ea959727c2d6f536c449589656c767519fb33d98b6e621",
     "nav_geometry.py": "95fcedd6bf87e6b3cb755451c33bb5ae0b63b3c4191f5c00cb1a98472a1258c3",
     "nav_budget.py": "b429bfa6b18bf91ac874c7c6434a38a2f29b6f78b934df9d88b152404ad6598c",
-    "weights/fps_nav_ml.npz": "1980d8593d8c7c557fc0afdf90b1bc80d136848a956c98dbfffa3054aa5cb9f7",
-    "weights/fps_nav_ml_manifest.npz": "8a7f31ba2d87d2ae0e9fe1511d9f68d337d18fbd79ae9a493ca1756d74528769",
-    "nav_ml.py": "8e56b0ad1a5f5e85ac330e16d4e2db5f53366047b7fbb035caddcd324c8feb7c"
-  }
+    "contact_atlas.py": "8f2ad3cf9d59b17117ab418b2e3ecc66df776e28e90317d2638f65da4b3a6263",
+    "utility_lineups.py": "2285802e362df2183e70d902cf82dca22a6a97a6ba9ad1140b57fda13199db70",
+    "ct_rejoin_extra.py": "e1ec65b96cfc363b9b9496aa6866be819baedeccb0310e4ff877677a58553b57",
+    "mirage_detour.py": "d392ef74d25a3421a030ddcad3024d6099789f8bf59678b1c66e72450ddabd22",
+    "fps_release_fire_lanes.py": "2addad2e0166147c6e55f4a1ba096f39ea0d3a0370abe00a1ec2dd3620797a0a",
+    "ct_ramps.py": "4c6e45a444a6d7035cfa03abad687b03dd59a8bb881af86ad40837bdc7752e2a"
+  },
+  "target_round_at": "2026-11-28T14:00:00+00:00"
 }

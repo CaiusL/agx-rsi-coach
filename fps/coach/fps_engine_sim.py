@@ -16,6 +16,7 @@ from coach.public_match_data import rows, sha, save
 
 ENGINE = ROOT / 'state/simulators/fpssim-release'
 DATA = ROOT / 'state/simulators/fpssim-data'
+MESH_CACHE = DATA / 'meshcache'
 _loaded_archive = None
 LIMITS = ('User-supplied independent referee reimplementation. Triangle geometry is checked against the '
           'exact AGX public static export; custom maps use published analytic boxes/ramps, with visible-world trim unmodelled. '
@@ -128,7 +129,7 @@ def runtime_map(m):
     if any(not Path(module.__file__).resolve().is_relative_to(ENGINE.resolve()) for module in (movement,meshmove)):
         raise RuntimeError('A different fpssim package is already loaded; restart this diagnostic worker')
     _loaded_archive=engine_sha
-    cache=DATA/'meshcache';cache.mkdir(parents=True,exist_ok=True)
+    cache=MESH_CACHE;cache.mkdir(parents=True,exist_ok=True)
     if path:
         col=m['collision'][0]
         world=meshmove.MeshWorld(str(path),col['basis'],col['offset'],ladders=m.get('ladders',[]),

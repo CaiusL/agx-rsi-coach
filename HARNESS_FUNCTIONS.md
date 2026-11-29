@@ -12,6 +12,16 @@ This document explains what the AGX RSI Coach harness does, which source file ow
 - **Evidence labels:** local fixtures, replay responses, learned advice, and approximate simulations are measurements with stated limits. Passing them does not establish a match win, improved kills, or a faster classified finish.
 - **Python source fingerprint (SHA-256):** `64de7580e5b0033a2bb1d5fb222b19d002946d35ccf45bc9e86f16a01ca2b7e2`. Computed from sorted relative paths and their source text, each separated by a NUL byte.
 
+## FPS architecture update, 2026-11-28
+
+- [fps_foundation.py](fps/coach/fps_foundation.py) prepares an ablation or deterministic archive from the exact admitted local reference. It verifies the route, combat, obstruction, objective, CPU and tactical evidence before writing qualification.
+- [fps_plan.py](fps/coach/fps_plan.py) verifies the protected members and schema. The operator pin binds a qualified archive to its admission and activation. The tactical build substitutes the literal book.
+- [fps_plan_guidance.py](fps/coach/fps_plan_guidance.py) identifies round-level signals in verified own-seat data. [fps_plan_workflow.py](fps/coach/fps_plan_workflow.py) validates evidence, remembers attempts, and applies the independent publication decision. [fps_plan_evidence.py](fps/coach/fps_plan_evidence.py) measures L1 and L2 treatments against the incumbent.
+- The FPS training commands and retained learner code serve historical research. [hybrid_ml.py](coach/hybrid_ml.py) schedules recurring Racing adviser refreshes. [match_retention.py](coach/match_retention.py) preserves compact historical FPS measurements ahead of pruning.
+- See the [FPS foundation and tactical RSI guide](fps/docs/FPS_FOUNDATION_AND_RSI.md) for qualification, evidence tiers and the operator workflow.
+
+The function inventory below reflects its original snapshot.
+
 ## Which file handles the job?
 
 - **Start a command or service:** [coach/__main__.py](coach/__main__.py) dispatches commands; [coach/config.py](coach/config.py) resolves service and model settings.

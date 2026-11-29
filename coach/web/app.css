@@ -523,3 +523,13 @@ body { font-size: 15px; }
   .ml-results { margin: 16px 16px 0; }
   .game-details .secondary-actions { grid-template-columns: 1fr; }
 }
+
+.upload-controls .panel-head { margin-bottom: 8px; }
+.upload-controls .queue-note { margin: 0; font-size: 12px; }
+.upload-controls .upload-pause { width: 100%; margin-top: 14px; }
+.upload-controls .upload-pause[aria-pressed="true"] { border-color: #8c774d; color: var(--amber); }
+
+.upload-account-label { display: block; margin-top: 14px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.upload-account-row { display: flex; gap: 8px; margin: 7px 0 12px; }
+.upload-account-row select { min-width: 0; flex: 1; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); }
+.upload-controls .queue-note + .queue-note { margin-top: 10px; }

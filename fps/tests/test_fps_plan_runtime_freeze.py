@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from shutil import copyfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 from zipfile import ZipFile
@@ -109,6 +110,12 @@ def test_manual_pin_rejects_mismatched_activation_and_keeps_previous_pin(monkeyp
     assert json.loads(lock.read_bytes()) == pin
 
     receipt_path.write_text(json.dumps(receipt))
+    if pin['bundle_sha256'] == fps_plan.CT_RAMP_REJOIN_SHA256:
+        report = json.loads((receipts / 'qualification.json').read_bytes())
+        for name in report['evidence_sha256']:
+            destination = trial / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            copyfile(receipts / name, destination)
     verified = fps_plan.pin_manual_release(trial)
     assert verified['bundle_sha256'] == pin['bundle_sha256']
     assert verified['protected_sha256'] == pin['protected_sha256']
@@ -145,7 +152,9 @@ def record_played_loss(focus, reference, tmp_path, monkeypatch):
         obs.update(seat=focus['seat'], map_id='borgo-r3-v54', round_index=index, phase='live',
                    match_tick=360 + index * 3000, round_wins=[10, loss_score])
         obs['me']['alive'] = True
-        decisions.append({'seat': focus['seat'], 'observation': obs, 'action': {'yaw_rate': .2}})
+        decisions.append({'seat': focus['seat'], 'observation': obs, 'action': {'move_forward': .75}})
+        hurt = {**obs, 'match_tick': obs['match_tick'] + 3, 'me': {**obs['me'], 'hp': 70}}
+        decisions.append({'seat': focus['seat'], 'observation': hurt, 'action': {'yaw_rate': .2}})
     payload = ''.join(json.dumps(row) + '\n' for row in decisions).encode()
     end = {'type': 'outcome', 'round_wins': focus['round_wins']}
     complete = {'type': 'export_complete', 'complete': True, 'raw_bytes': len(payload),
@@ -165,7 +174,10 @@ def test_stale_draft_yields_to_the_approved_map_baseline(old_plan, monkeypatch, 
     record_played_loss(focus, reference, tmp_path, monkeypatch)
     map_id = 'borgo-r3-v54'
     good = {'map_id': map_id, 'expect_site': 'A', 'evidence_rounds': [22, 23],
-            'name': 'Borgo A opening', 'thesis': 'Compare settling at A against the B opening in rounds 22 and 23.'}
+            'name': 'Borgo A opening', 'thesis': 'Compare settling at A against the B opening in rounds 22 and 23.',
+            'observed_weakness': 'Took damage after movement and before fire in both rounds.',
+            'expected_improvement': 'Reach a settled position sooner.',
+            'falsifier': 'Matched routes arrive later or lose objective access.'}
     model = Mock(side_effect=[{**good, 'map_id': 'dust2-cs2-v54'}, good, good])
     monkeypatch.setattr(loop, 'chat_json', model)
 
@@ -187,19 +199,21 @@ def test_stale_draft_yields_to_the_approved_map_baseline(old_plan, monkeypatch, 
     packet = json.loads(model.call_args.args[2][1]['content'])
     assert packet['current_plan']['map_profiles'][map_id]['expect_site'] == 'B'
     assert set(packet['allowed_choices']) == {'expect_site'}
-    assert packet['hosted_context']['loss_review']['map_id'] == map_id
-    assert packet['hosted_context']['peek_preaim_plan']['map_id'] == map_id
-    assert 'first exposed crossing' in model.call_args.args[2][0]['content']
-    assert [row['round'] for row in packet['hosted_context']['loss_review']['own_live_lost_rounds']] == [22, 23]
-    assert 'verified loss map_id' in packet['validation_feedback']
-    with pytest.raises(ValueError, match='first_other_site_ally_loss'):
+    assert packet['hosted_context']['match_review']['map_id'] == map_id
+    from coach import fps_peek_preaim_baseline
+    historical = fps_peek_preaim_baseline.planning_evidence(reference.identity, map_id)
+    assert packet['hosted_context'].get('peek_preaim_plan') == json.loads(json.dumps(historical))
+    assert 'recorded opening exposure' in model.call_args.args[2][0]['content']
+    assert [row['round'] for row in packet['hosted_context']['match_review']['own_live_rounds']] == [22, 23]
+    assert 'verified map_id' in packet['validation_feedback']
+    with pytest.raises(ValueError, match='ct_rotate_support_seconds'):
         fps_plan_workflow._guided_target({**good, 'ct_rotate_support_seconds': 6},
-                                         packet['hosted_context']['loss_review'])
+                                         packet['hosted_context']['match_review'])
     assert candidate['experiment']['evidence_rounds'] == [22, 23]
     assert candidate['experiment']['played_evidence']['sha256'] == focus['training']['sha256']
     assert state['draft'] == old_plan[0]
     result, _, _, decision = fps_plan_workflow.propose(cfg, state, None, focus)
-    assert result is None and decision == 'duplicate'
+    assert result is None and decision == 'no_change'
 
     state.pop('fps_plan_attempts')
     model.side_effect = None
@@ -212,8 +226,13 @@ def test_stale_draft_yields_to_the_approved_map_baseline(old_plan, monkeypatch, 
     assert release.prepare.call_count == 1
 
 
-def test_stale_played_version_cannot_request_a_map_draft(old_plan, monkeypatch, tmp_path):
+@pytest.mark.parametrize('before_activation', [False, True])
+def test_stale_played_version_cannot_request_a_map_draft(old_plan, monkeypatch, tmp_path, before_activation):
     state, focus = state_for(old_plan[0])
+    current = fps_plan.active_reference(AGENT_ID)
+    current.identity['reference']['target_round_at'] = (
+        '2026-11-20T05:00:00+00:00' if before_activation else '2026-11-18T05:00:00+00:00')
+    monkeypatch.setattr(fps_plan, 'active_reference', lambda _: current)
     old = fps_plan.plan_reference()
     record_played_loss(focus, old, tmp_path, monkeypatch)
     model = Mock()
@@ -221,9 +240,17 @@ def test_stale_played_version_cannot_request_a_map_draft(old_plan, monkeypatch, 
 
     result, report, hosted, decision = fps_plan_workflow.propose(SimpleNamespace(), state, None, focus)
 
-    assert result is None and decision == 'need_evidence'
-    assert hosted['status'] == fps_plan_workflow.EVIDENCE_HOLD
-    assert 'exact ZIP' in report
+    assert result is None
+    if before_activation:
+        assert decision == 'need_evidence'
+        assert hosted['status'] == fps_plan_workflow.EVIDENCE_HOLD
+        assert hosted['trace_status'] == 'previous_runtime_export'
+        assert 'first verified match on pinned FPS version' in report
+    else:
+        assert decision == 'manual_review'
+        assert hosted['status'] == fps_plan_workflow.RUNTIME_HOLD
+        assert 'verified match played FPS version' in report
+        assert 'local tactical runtime is pinned' in report
     model.assert_not_called()
 
 
@@ -250,17 +277,18 @@ def test_map_plan_accepts_only_one_consumed_setting_and_freezes_package_members(
         fps_plan.build(plan, source=reference.members['agent.py'] + b'\n')
 
 
-def test_win_takes_precedence_over_runtime_hold(old_plan, monkeypatch):
+def test_win_still_requires_the_protected_runtime(old_plan, monkeypatch):
     state, focus = state_for(old_plan[0], won=True)
-    lock = Mock(side_effect=AssertionError('Win must hold before reading the runtime lock'))
+    lock = Mock(side_effect=ValueError('The current protected runtime needs review'))
     monkeypatch.setattr(fps_plan, 'protected_runtime_pin', lock)
     client, model = Mock(), Mock()
     monkeypatch.setattr(loop, 'chat_json', model)
     proposal, _, hosted, decision = fps_plan_workflow.propose(SimpleNamespace(), state, client, focus)
     assert proposal is None
-    assert decision == fps_plan_workflow.WIN_HOLD
+    assert decision == 'no_change'
+    assert hosted['status'] == fps_plan_workflow.RUNTIME_HOLD
     assert hosted['match_id'] == focus['match_id']
-    lock.assert_not_called()
+    lock.assert_called_once()
     model.assert_not_called()
     assert client.mock_calls == []
 

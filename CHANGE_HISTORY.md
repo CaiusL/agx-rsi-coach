@@ -1,5 +1,21 @@
 # AGX RSI Coach — change history
 
+## 2026-11-28 — M7 Trial 86 follow-up
+
+- Rebased the local ML-free FPS candidates on the confirmed Trial 86 archive. Retained the CT ramp recovery and narrowed the Molo hold approach repair to the affected pre-plant rotation.
+- Decoupled paused publication from result and evidence polling for both games. Research workers are read-only for AGX publication and a pause cycle invalidates queued requests and release preflight.
+- Exposed played, activated, protected and selected FPS identities in the dashboard. Bound each verified played result to its own-seat version and package hash.
+- Isolated the Python regression suite from production controls, credentials, runtime pin and writable harness state. Preserved explicitly skipped private archive integration coverage.
+
+
+## 2026-11-28 — Deterministic FPS foundation and tactical RSI
+
+- Anchored the inference ablation to Trial 85's verified admission and activation receipt. Retained the pure ML-off comparison and independently qualified the ML-free and Schema 4 candidate ZIPs.
+- Added bounded departure timing by side and an allowlist for coordinated site/departure trials. The paired evaluator measures real callbacks and runs constituent trials against the same incumbent.
+- Replaced the win research hold with verified round review and an independent release criterion. The trial record retains failed effective plans, replay identity, falsifiers and subsequent official outcomes.
+- Removed recurring FPS simulator learning and its active prompt and dashboard paths. Historical checkpoints and evidence remain available. Live deployment and pinning await operator authorization.
+- See the [exact results, caveats and rollback procedure](fps/docs/FPS_FOUNDATION_AND_RSI.md).
+
 ## 2026-11-19 — Exact racing audit and scoped planning catalog
 
 - Reconstruct the immutable played racing bundle on the verified own-seat trace in the background. Publish sector diagnostics only after the archived source reproduces recorded active commands, and give the planner compact speed targets and stage limiters.

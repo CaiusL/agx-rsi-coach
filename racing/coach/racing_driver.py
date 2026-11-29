@@ -110,7 +110,10 @@ def packaged_sources(source, *, code=None):
            f'{node.module}.py' not in modules or
            any(alias.name=='*' for alias in node.names) for node in dependencies):
         raise ValueError('Racing pace imports must bind names from bundled helpers')
-    pace_source = pace_imports + 'import math\nimport numpy as np\n\n'
+    strategy_modules = [alias for node in tree.body if isinstance(node, ast.Import) for alias in node.names
+                        if alias.asname is None and alias.name.startswith('rsi_') and f'{alias.name}.py' in modules]
+    pace_source = pace_imports + ''.join(f'import {alias.name}\n' for alias in strategy_modules)
+    pace_source += 'import math\nimport numpy as np\n\n'
     for node in [clip, *pace]:
         if any(isinstance(part, ast.Attribute) and part.attr.startswith('__') and not part.attr.endswith('__')
                for part in ast.walk(node)):
@@ -120,6 +123,7 @@ def packaged_sources(source, *, code=None):
             raise ValueError(f'{node.name} changed when moved to the pace module')
         pace_source += '\n' + definition + '\n'
     bindings = {alias.asname or alias.name for node in dependencies for alias in node.names}
+    bindings.update(alias.name for alias in strategy_modules)
     available = (set(dir(builtins)) | {'math', 'np', 'clip', *names} | bindings) - {'super', 'globals', 'locals'}
     scopes = list(symtable.symtable(pace_source, 'formula_pace.py', 'exec').get_children())
     while scopes:
@@ -307,6 +311,18 @@ def propose(cfg,book,code,diagnosis,ledger,evidence,sampling=None,focus=None,*,s
     name='Driver.'+name.removeprefix('Driver.')
     index=context(code, include_pace=False)
     index.pop('station_lookup_source')
+    pit_witness = None
+    from coach import racing_pit_witness, training
+    if focus and (diagnosis.get('pit_request_witness') is not None or
+            racing_pit_witness.cancellation({'strategy': {'thesis': ' '.join(
+                str(diagnosis.get(k) or '') for k in ('change', 'hypothesis', 'objective'))}})):
+        trace = focus.get('training') or {}
+        if trace.get('match_id') and trace.get('seat') is not None:
+            raw, _ = training.paths('racing', trace['match_id'], trace['seat'])
+            try:
+                pit_witness = racing_pit_witness.anchor(focus, raw)
+            except (OSError, ValueError, TypeError, KeyError):
+                pit_witness = {'status': 'official_witness_unavailable'}
     pending=pending_artifact(code,book,focus)
     artifact=pending['artifact'] if pending and pending.get('status')=='review_required' and pending['diagnosis']==diagnosis else None
     if sector_length and artifact and not (artifact.get('experiment') or {}).get('test_target'):
@@ -334,7 +350,7 @@ def propose(cfg,book,code,diagnosis,ledger,evidence,sampling=None,focus=None,*,s
              'Do not repeat a refuted command-effect claim under a new name. '
              'Apply the following code quality criteria to your candidate before returning it. '
              'Keep the requested artifact schema.\n'+guidance},
-            {'role':'user','content':json.dumps({'diagnosis':diagnosis,'book':book,
+            {'role':'user','content':json.dumps({'diagnosis':diagnosis,'book':book,'pit_request_witness':pit_witness,
                 'driving_priority':racing_fundamentals.brief(focus),
                 'skill_guidance':racing_fundamentals.SKILLS.get(str(diagnosis.get('skill')), racing_fundamentals.PRIORITY),
                 'method_index':index,'completion_evidence':racing_prompt.completion_context(ledger),
@@ -362,10 +378,17 @@ def propose(cfg,book,code,diagnosis,ledger,evidence,sampling=None,focus=None,*,s
     except UnchangedMethod as exc:
         raise racing_workflow.NoNewRacingExperiment(str(exc),'duplicate_functional') from exc
     candidate={**book,'name':artifact['name'],'thesis':artifact['thesis']}
-    experiment=artifact.get('experiment') or {}
+    experiment=dict(artifact.get('experiment') or {})
+    # This semantic intent is harness-owned, not an author-provided claim.
+    experiment.pop('semantic_lever', None)
+    if name == 'Driver.pit' and pit_witness and pit_witness.get('status') == 'verified':
+        experiment['semantic_lever'] = 'pit_request_cancellation'
     if sector_length:
         try:
-            experiment = {**experiment, 'test_target': racing_sector_screen.validate(experiment.get('test_target'), sector_length)}
+            target = (racing_pit_witness.canonical_target(pit_witness, sector_length)
+                      if name == 'Driver.pit' and pit_witness is not None
+                      else racing_sector_screen.validate(experiment.get('test_target'), sector_length))
+            experiment = {**experiment, 'test_target': target}
         except ValueError as exc:
             raise OmlxError(str(exc)) from exc
     # This records authoring guidance, not an independent review or a pass.

@@ -21,6 +21,9 @@ def busy():
     return None
 
 
-def wait_for_capacity():
+def wait_for_capacity(deadline=None):
     while busy():
-        time.sleep(10)
+        delay = 10 if deadline is None else min(10, deadline - time.monotonic())
+        if delay <= 0:
+            raise TimeoutError('Simulation capacity was unavailable during the evaluation budget')
+        time.sleep(delay)

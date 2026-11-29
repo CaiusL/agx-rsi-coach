@@ -33,6 +33,59 @@ class ManualJobTests(unittest.TestCase):
         status,_=self.handler('/api/games/fps/improve',{'game':'racing','upload':True})
         self.assertEqual(status,400)
         self.assertEqual(list(self.root.glob('manual_improve_*.json')),[])
+    def test_monitoring_hold_only_allows_each_opted_in_local_rsi(self):
+        from coach import local_rsi, upload_control
+
+        with patch.object(upload_control, 'STORE', self.root), patch.object(local_rsi, 'start',
+                side_effect=lambda store, game: {'status': 'queued', 'game': game}) as start:
+            upload_control.set_paused(True)
+            (self.root / 'monitoring-only').touch()
+            path = '/api/games/fps/local-rsi'
+            self.assertEqual(self.handler(path, {'game': 'fps'})[0], 409)
+            (self.root / 'local-fps-rsi').touch()
+            self.assertEqual(self.handler(path, {'game': 'racing'})[0], 400)
+            for restricted in ('/api/games/fps/session', '/api/games/fps/upload',
+                               '/api/games/racing/session', '/api/upload-control'):
+                with self.subTest(path=restricted):
+                    self.assertEqual(self.handler(restricted, {'game': 'fps', 'paused': False})[0], 409)
+            start.assert_not_called()
+            self.assertEqual(self.handler(path, {'game': 'fps'}),
+                             (202, {'ok': True, 'status': 'queued', 'game': 'fps'}))
+            start.assert_called_once_with(self.root, 'fps')
+            racing = '/api/games/racing/local-rsi'
+            self.assertEqual(self.handler(racing, {'game': 'racing'})[0], 409)
+            (self.root / 'local-racing-rsi').touch()
+            self.assertEqual(self.handler(racing, {'game': 'fps'})[0], 400)
+            self.assertEqual(self.handler(racing, {'game': 'racing'}),
+                             (202, {'ok': True, 'status': 'queued', 'game': 'racing'}))
+            start.assert_called_with(self.root, 'racing')
+            with self.assertRaises(upload_control.UploadsPaused):
+                upload_control.require_allowed()
+            (self.root / 'upload_control.json').write_text('{"paused": false}')
+            self.assertEqual(self.handler(path, {'game': 'fps'})[0], 409)
+            self.assertEqual(self.handler(racing, {'game': 'racing'})[0], 409)
+            with patch.object(local_rsi, 'stop', return_value={'status': 'stopping'}) as stop:
+                self.assertEqual(self.handler('/api/games/fps/stop-local-rsi', {'game': 'fps'}),
+                                 (202, {'ok': True, 'status': 'stopping'}))
+                stop.assert_called_once_with(self.root, 'fps')
+
+    def test_monitoring_hold_allows_saving_an_account_but_blocks_publication(self):
+        from coach import upload_control
+
+        (self.root / 'monitoring-only').touch()
+        with patch.object(upload_control, 'STORE', self.root), \
+             patch.object(upload_control, 'account_key', return_value='test-only'), \
+             patch.object(upload_control, 'runtime_ready', return_value=False):
+            upload_control.set_paused(True)
+            status, result = self.handler('/api/upload-control', {'account': 'AGX_API_KEY_3'})
+            self.assertEqual(status, 200)
+            self.assertEqual(result['account'], 'AGX_API_KEY_3')
+            self.assertTrue(result['paused'])
+            self.assertEqual(upload_control.target(), 'AGX_API_KEY_3')
+            self.assertEqual(self.handler('/api/upload-control', {'paused': False})[0], 409)
+            with self.assertRaises(upload_control.UploadsPaused):
+                upload_control.require_allowed()
+
     def test_repeated_click_does_not_replace_pending_job(self):
         first=manual_jobs.enqueue('fps',False,'first')
         second=manual_jobs.enqueue('fps',True,'second')
