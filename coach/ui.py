@@ -819,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         local_action = path.rsplit('/', 1)[-1]
         local_game = next((game for game in local_rsi.GAMES if path == f"/api/games/{game}/{local_action}"), None)
-        if local_action not in ('local-rsi', 'stop-local-rsi'):
+        if local_action not in ('local-rsi', 'stop-local-rsi', 'replan-local-rsi'):
             local_game = None
         if (upload_control.monitoring_only() and path != '/api/upload-control'
                 and not (local_game and (local_action == 'stop-local-rsi' or upload_control.local_rsi_enabled(local_game)))):
@@ -847,8 +847,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "URL game and request game must match."}, 400)
                 return
             try:
-                action = local_rsi.stop if local_action == 'stop-local-rsi' else local_rsi.start
-                job = action(STATE, local_game)
+                if local_action == 'replan-local-rsi':
+                    job = local_rsi.request_replan(STATE, local_game, payload.get('basis'))
+                else:
+                    action = local_rsi.stop if local_action == 'stop-local-rsi' else local_rsi.start
+                    job = action(STATE, local_game)
             except ValueError as exc:
                 self._json({"error": str(exc)}, 409)
             except OSError:

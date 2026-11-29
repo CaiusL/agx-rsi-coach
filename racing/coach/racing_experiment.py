@@ -740,7 +740,7 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
         raise training.EvidenceUnavailable('Waiting for a completed, attributed Racing replay and its exact archived ZIP.')
     key = basis(cfg, state, focus, parent)
     persisted = improvement_plan.matching(state, key)
-    if holding(cfg, state):
+    if holding(cfg, state, local_review=local_review is not None):
         raise training.EvidenceUnavailable((persisted or {}).get('reason') or 'Research budget used for this evidence.')
     if persisted and persisted.get('status') in ('waiting_result', 'planning_retry', 'planning_replan'):
         improvement_plan.archive(state)
@@ -1286,7 +1286,39 @@ def hypothesis_key(plan):
     return racing_validation.sha(json.dumps(concept).encode())
 
 
-def holding(cfg, state):
+def plan_limit(state, key, *, local_review=False):
+    normal = policy(state)['maximum_plans_per_evidence']
+    # One explicit operator-authorized extra plan, only in the local workspace.
+    return normal + int(local_review and state.get('_local_racing_replan_basis') == key)
+
+
+def local_research_status(cfg, state, focus, parent):
+    key = basis(cfg, state, focus, parent)
+    plan = improvement_plan.matching(state, key) or {}
+    attempts = [row for row in data(state).get('plan_attempts', {}).values() if row.get('basis') == key]
+    trials = [row for row in data(state).get('experiments', {}).values() if row.get('plan_basis') == key]
+    limit = plan_limit(state, key, local_review=True)
+    failures = sum(row.get('rejection_category') == 'authorship' for row in trials)
+    tested = sum(bool(row.get('functional')) for row in trials)
+    authoring_only = bool(attempts) and all(row.get('status') in ('invalid', 'repeated', 'exhausted')
+                                          for row in attempts) and failures == len(trials) and not tested
+    decision = (plan.get('diagnosis') or {}).get('decision')
+    if improvement_plan.current(plan):
+        status = 'working'
+    elif plan.get('status') == 'waiting_evidence':
+        status = 'waiting_no_change' if decision == 'no_change' else 'waiting_evidence'
+    elif len(attempts) >= limit:
+        status = 'authorship_exhausted' if authoring_only else 'research_budget_exhausted'
+    else:
+        status = 'working'
+    can_replan = (status == 'authorship_exhausted'
+                  and state.get('_local_racing_replan_basis') != key)
+    return {'basis': key, 'wait_state': status, 'plans_used': len(attempts), 'plan_limit': limit,
+            'plans_remaining': max(0, limit - len(attempts)), 'authorship_failures': failures,
+            'functional_reports': tested, 'can_replan': can_replan, 'more_work': status == 'working'}
+
+
+def holding(cfg, state, *, local_review=False):
     """Keep valid repairs runnable and bound every new diagnosis on unchanged evidence."""
     parent = champion(state)
     if not parent:
@@ -1298,7 +1330,7 @@ def holding(cfg, state):
     if plan and plan.get('status') == 'waiting_evidence':
         return True
     attempts = (state.get(STATE_KEY) or {}).get('plan_attempts', {})
-    return sum(row['basis'] == key for row in attempts.values()) >= policy(state)['maximum_plans_per_evidence']
+    return sum(row['basis'] == key for row in attempts.values()) >= plan_limit(state, key, local_review=local_review)
 
 
 def prefer_candidate(state, experiment):

@@ -56,3 +56,49 @@ def test_local_racing_review_saves_qualified_zip_without_selecting_or_staging(tm
     assert result['more_work']
     assert json.loads(canonical.read_text()) == state
     publish.assert_not_called()
+
+
+
+def test_authorship_budget_is_distinct_and_single_local_replan_does_not_change_live_limit(monkeypatch):
+    parent = {'bundle_sha256': 'a' * 64}
+    focus = {'match_id': 'match'}
+    state = {'racing_research': {'champion': parent, 'plan_attempts': {
+        str(i): {'basis': 'basis', 'status': 'exhausted'} for i in range(3)},
+        'experiments': {'bad': {'plan_basis': 'basis', 'rejection_category': 'authorship'}}}}
+    monkeypatch.setattr(racing_experiment, 'basis', lambda *_: 'basis')
+    cfg = SimpleNamespace()
+    status = racing_experiment.local_research_status(cfg, state, focus, parent)
+    assert status['wait_state'] == 'authorship_exhausted'
+    assert status['can_replan'] and status['plans_remaining'] == 0
+    assert racing_experiment.holding(cfg, state)
+    state['_local_racing_replan_basis'] = 'basis'
+    assert racing_experiment.holding(cfg, state)
+    assert not racing_experiment.holding(cfg, state, local_review=True)
+    assert racing_experiment.local_research_status(cfg, state, focus, parent)['plans_remaining'] == 1
+    state['racing_research']['plan_attempts']['extra'] = {'basis': 'basis', 'status': 'invalid'}
+    status = racing_experiment.local_research_status(cfg, state, focus, parent)
+    assert status['wait_state'] == 'authorship_exhausted'
+    assert not status['can_replan'] and status['plans_remaining'] == 0
+    state['racing_research']['experiments']['bad']['functional'] = {'ok': False}
+    status = racing_experiment.local_research_status(cfg, state, focus, parent)
+    assert status['wait_state'] == 'research_budget_exhausted'
+
+
+def test_replan_request_checks_local_permission_basis_and_pending_state(tmp_path, monkeypatch):
+    from threading import Event
+    import pytest
+    monkeypatch.setattr(upload_control, 'STORE', tmp_path)
+    upload_control.set_paused(True)
+    for marker in ('monitoring-only', 'local-racing-rsi'):
+        (tmp_path / marker).touch()
+    monkeypatch.setattr(local_rsi, '_active', {'racing': Event()})
+    monkeypatch.setattr(local_rsi, '_replans', {})
+    local_rsi._write_status(tmp_path, {'game': 'racing', 'id': 'fixture'}, 'authorship_exhausted',
+                            can_replan=True, basis='exact-basis')
+    with pytest.raises(ValueError):
+        local_rsi.request_replan(tmp_path, 'racing', 'stale-basis')
+    queued = local_rsi.request_replan(tmp_path, 'racing', 'exact-basis')
+    assert queued['replan_pending']
+    assert local_rsi.request_replan(tmp_path, 'racing', 'exact-basis')['duplicate']
+    with pytest.raises(ValueError):
+        local_rsi.request_replan(tmp_path, 'fps', 'exact-basis')

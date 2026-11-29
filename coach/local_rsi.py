@@ -11,10 +11,12 @@ from coach import continuous, upload_control
 GAMES = ('fps', 'racing')
 POLL_SECONDS = 15
 RETRY_SECONDS = 60
-RUNNING_STAGES = {'queued', 'running', 'waiting_evidence', 'waiting_round', 'retrying'}
+RACING_WAIT_STAGES = {'authorship_exhausted', 'research_budget_exhausted', 'waiting_no_change'}
+RUNNING_STAGES = {'queued', 'running', 'waiting_evidence', 'waiting_round', 'retrying'} | RACING_WAIT_STAGES
 _lock = RLock()
 _evaluation_lock = Lock()
 _active = {}
+_replans = {}
 
 
 def label(game):
@@ -29,7 +31,8 @@ def status(store, game):
             return {**result, 'active': False, 'status': 'interrupted', 'reason': 'The dashboard restarted during local RSI.'}
         if stop_event is not None and stop_event.is_set():
             return {**result, 'active': True, 'status': 'stopping'}
-        return {**result, 'active': stop_event is not None}
+        return {**result, 'active': stop_event is not None,
+                'replan_pending': game in _replans}
 
 
 def _write_status(store, request, stage, **fields):
@@ -70,7 +73,9 @@ def _run_cycle(store, request, state, focus):
                     or endpoint.hostname not in ('127.0.0.1', 'localhost', '::1')):
                 raise ValueError(f'Local {label(game)} RSI requires a loopback oMLX provider.')
             evaluate = fps_local_rsi.evaluate if game == 'fps' else racing_local_rsi.evaluate
-            stage, verdict = evaluate(cfg, state, focus, store, folder, check_enabled)
+            kwargs = ({'replan_basis': request['replan_basis']}
+                      if game == 'racing' and request.get('replan_basis') else {})
+            stage, verdict = evaluate(cfg, state, focus, store, folder, check_enabled, **kwargs)
             check_enabled()
     except training.EvidenceUnavailable as exc:
         stage, verdict = 'need_evidence', {'match_id': match_id, 'reason': str(exc)}
@@ -106,7 +111,7 @@ def _run(store, request, stop_event):
                 if waiting_reason != reason:
                     _write_status(store, request, 'waiting_evidence', cycle=cycle, last_status=last_stage, reason=reason)
                 waiting_reason = reason
-            elif evidence != prior_evidence:
+            elif evidence != prior_evidence or game in _replans:
                 with _evaluation_lock:
                     if stop_event.is_set():
                         break
@@ -118,8 +123,12 @@ def _run(store, request, stop_event):
                         continue
                     evidence = _evidence_key(state, focus)
                     cycle += 1
-                    current = {**request, 'cycle': cycle}
-                    _write_status(store, current, 'running', match_id=focus['match_id'])
+                    with _lock:
+                        replan_basis = _replans.pop(game, None)
+                        current = {**request, 'cycle': cycle}
+                        if game == 'racing' and replan_basis:
+                            current['replan_basis'] = replan_basis
+                        _write_status(store, current, 'running', match_id=focus['match_id'])
                     last_stage, last_result = _run_cycle(store, current, state, focus)
                 waiting_reason = None
                 if last_stage == 'retrying':
@@ -130,9 +139,13 @@ def _run(store, request, stop_event):
                     _write_status(store, current, 'queued', last_status=last_stage, **last_result)
                     continue
                 prior_evidence = evidence
-                _write_status(store, current, 'waiting_evidence', last_status=last_stage, **last_result)
+                wait = last_result.get('wait_state') if game == 'racing' else None
+                _write_status(store, current, wait if wait in RACING_WAIT_STAGES else 'waiting_evidence',
+                              last_status=last_stage, **last_result)
             elif waiting_reason is not None:
-                _write_status(store, request, 'waiting_evidence', cycle=cycle, last_status=last_stage, **last_result)
+                wait = last_result.get('wait_state') if game == 'racing' else None
+                _write_status(store, request, wait if wait in RACING_WAIT_STAGES else 'waiting_evidence',
+                              cycle=cycle, last_status=last_stage, **last_result)
                 waiting_reason = None
             stop_event.wait(POLL_SECONDS)
         _write_status(store, request, 'stopped', cycle=cycle, last_status=last_stage, **last_result)
@@ -141,6 +154,23 @@ def _run(store, request, stop_event):
     finally:
         with _lock:
             _active.pop(game, None)
+            _replans.pop(game, None)
+
+
+def request_replan(store, game, basis):
+    """Queue one explicit, same-evidence local authoring retry; never publish."""
+    if game != 'racing':
+        raise ValueError('This local authorship replan is only available for Racing.')
+    with _lock:
+        _check_enabled(game)
+        current = status(store, game)
+        if (not current.get('active') or current.get('status') != 'authorship_exhausted'
+                or not current.get('can_replan') or not basis or basis != current.get('basis')):
+            raise ValueError('No eligible Racing authorship replan for this evidence. Refresh the dashboard.')
+        if game in _replans:
+            return {**current, 'duplicate': True}
+        _replans[game] = basis
+        return {**current, 'replan_pending': True}
 
 
 def start(store, game):

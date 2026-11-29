@@ -438,7 +438,8 @@
     const localBusy = !!localJob?.active;
     const localLabels = { queued: "Local RSI queued…", running: "Local RSI running…",
       waiting_evidence: "Waiting for new evidence", waiting_round: "Waiting for reserved round",
-      retrying: "Waiting to retry oMLX", stopping: "Stopping local RSI…", stopped: "Local RSI stopped",
+      authorship_exhausted: "Authorship allowance spent", research_budget_exhausted: "Research allowance spent",
+      waiting_no_change: "No change justified", retrying: "Waiting to retry oMLX", stopping: "Stopping local RSI…", stopped: "Local RSI stopped",
       interrupted: "Local RSI interrupted", error: "Local RSI failed" };
     const tag = $(game + "State");
     if (g.busy) { tag.textContent = "reasoning"; tag.className = "tag busy"; tag.title = g.busy.text; }
@@ -473,8 +474,11 @@
       }
       if (directRound) impBtn.textContent = "Codex-only round";
       if (monitoring) {
-        impBtn.disabled = !localRsi || directRound || localBusy;
-        impBtn.textContent = localBusy ? localLabels[localJob.status] || "Local RSI active"
+        const canReplan = game === "racing" && localBusy && localJob?.status === "authorship_exhausted"
+          && localJob?.can_replan && !localJob?.replan_pending;
+        impBtn.disabled = !localRsi || directRound || (localBusy && !canReplan);
+        impBtn.textContent = localJob?.replan_pending ? "Local replan queued…" : canReplan ? "Replan local Racing"
+          : localBusy ? localLabels[localJob.status] || "Local RSI active"
           : !localRsi ? "Research suspended" : directRound ? "Codex-only round" : `Start local ${gameLabel} RSI`;
       }
     }
@@ -1207,20 +1211,23 @@
         const request_id = crypto.randomUUID();
         const gameLabel = game === "fps" ? "FPS" : "Racing";
         const localRsi = state.board?.monitoring_only && state.board?.local_rsi?.[game]?.enabled;
-        const action = localRsi ? "local-rsi" : "session";
+        const job = state.board?.local_rsi?.[game];
+        const replan = localRsi && game === "racing" && job?.active && job?.status === "authorship_exhausted"
+          && job?.can_replan && !job?.replan_pending;
+        const action = replan ? "replan-local-rsi" : localRsi ? "local-rsi" : "session";
         btn.disabled = true;
         try {
           const res = await fetch(`/api/games/${encodeURIComponent(game)}/${action}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ game, request_id }),
+            body: JSON.stringify({ game, request_id, ...(replan ? { basis: job.basis } : {}) }),
           });
           const data = await res.json();
           if (data.ok) {
             if (localRsi) {
               state.board.local_rsi[game] = { enabled: state.board.local_rsi[game].enabled, ...data };
               renderBoard(state.board);
-              toast(data.duplicate ? `Local ${gameLabel} RSI is already active.` : `Local ${gameLabel} RSI started.`, "ok");
+              toast(replan ? "Bounded local Racing replan queued." : data.duplicate ? `Local ${gameLabel} RSI is already active.` : `Local ${gameLabel} RSI started.`, "ok");
             } else {
               toast(state.board?.upload_control?.paused ? `${game} research queued; uploads are paused.` : `${game} session queued. Automatic uploads are spaced by two completed matches.`, "ok");
             }
