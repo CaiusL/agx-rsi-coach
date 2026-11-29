@@ -24,7 +24,7 @@ def schema4(monkeypatch):
     digest = fps_plan._sha(archive)
     reference = fps_plan.Reference(archive, members, book,
         fps_plan._identity(archive, members, book, {'bundle_sha256': digest, 'agx_version_id': 'v4'}, 4))
-    monkeypatch.setattr(fps_plan, 'plan_reference', lambda schema: reference)
+    monkeypatch.setattr(fps_plan, 'plan_reference', lambda schema, *, study=None: reference)
     return reference
 
 

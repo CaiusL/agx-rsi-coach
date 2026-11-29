@@ -22,9 +22,9 @@ cp .env.example .env
 Register for your competitions on AGX and put your own account API key in `.env` as `AGX_API_KEY`. Registration happens on the AGX website. Choose a model provider below, then check the installation:
 
 ```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q -rs
 python -m coach self-check
-python -m pip install pytest
-python -m pytest -q
 ```
 
 The repository includes the public racing template and validated track assets. Checks do not require the original developer's account, local history, or `state/` directory.
