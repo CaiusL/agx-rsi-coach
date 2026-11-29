@@ -88,6 +88,42 @@ class MetricContractTests(unittest.TestCase):
                                                 "added_defuses_after_setup": ["x"]}}
         self.assertGreater(metrics.rank_key(safe), metrics.rank_key(qualified_but_incomplete))
 
+    def test_late_retake_survival_does_not_offset_lost_defuses(self):
+        # Synthetic same-foundation selector fixture: the published historical
+        # associations are not present locally, so keep this case package-neutral.
+        # Reference recovers 20/24 defuses; the candidate recovers 14/24 while
+        # claiming better survival. Survival is not an objective vector and must
+        # not make the six lost defuses eligible.
+        candidate_rows = []
+        incumbent_rows = []
+        for index in range(24):
+            candidate_row = pair(f"late-retake-{index:02d}", True, True)
+            incumbent_row = pair(f"late-retake-{index:02d}", True, True)
+            reference_done = index < 20
+            candidate_done = index < 14
+            candidate_row["reference"]["retakes"] = {
+                "A": {"objective_completed": reference_done, "elapsed_s": 12.0}}
+            candidate_row["candidate"]["retakes"] = {
+                "A": {"objective_completed": candidate_done, "elapsed_s": 7.0 if candidate_done else 12.0}}
+            candidate_row["reference"]["survival"] = 8
+            candidate_row["candidate"]["survival"] = 24
+            incumbent_row["reference"]["retakes"] = {
+                "A": {"objective_completed": reference_done, "elapsed_s": 12.0}}
+            incumbent_row["candidate"]["retakes"] = {
+                "A": {"objective_completed": reference_done, "elapsed_s": 12.0}}
+            candidate_rows.append(candidate_row)
+            incumbent_rows.append(incumbent_row)
+
+        candidate_summary = metrics.summarize_pairs(candidate_rows)
+        incumbent_summary = metrics.summarize_pairs(incumbent_rows)
+
+        self.assertEqual(len(candidate_summary["lost_defuses_after_setup"]), 6)
+        self.assertFalse(metrics.gain(candidate_summary))
+        self.assertFalse(metrics.admissible(candidate_summary))
+        self.assertTrue(metrics.admissible(incumbent_summary))
+        self.assertGreater(metrics.rank_key({"ok": True, "gain": False, "summary": incumbent_summary}),
+                           metrics.rank_key({"ok": True, "gain": True, "summary": candidate_summary}))
+
 
 if __name__ == "__main__":
     unittest.main()

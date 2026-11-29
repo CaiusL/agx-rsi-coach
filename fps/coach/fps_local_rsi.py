@@ -22,20 +22,21 @@ def _map_id(state, focus):
     return None
 
 
-def _measured(cfg, state, focus, map_id, store=None):
-    from coach import fps_plan, fps_plan_workflow, fps_research
+def _measured(cfg, state, focus, map_id, store=None, *, budget=MEASURED_BUDGET, evaluate_fn=None,
+              map_record=None, memory_path=None, frozen=None):
+    from coach import fps_experiment_memory, fps_plan, fps_plan_workflow
 
     reference = fps_plan.active_reference(fps_plan_workflow.shared_agent_id(state))
     provenance = reference.identity.get('reference') or {}
     if provenance.get('study_reference') is not True or not fps_plan.is_map_schema(reference.identity['schema']):
         return None
-    run = fps_research.run(reference, map_id, budget=MEASURED_BUDGET)
+    store_path = memory_path if memory_path is not None else (
+        store / 'fps-local-rsi/experiments.jsonl' if store is not None else None)
+    run = fps_experiment_memory.run_measured(
+        reference, map_id, memory_path=store_path, budget=budget, evaluate_fn=evaluate_fn,
+        map_record=map_record, frozen=frozen, source='local-rsi', sequence=focus.get('match_id'))
     if run.get('status') != 'selected':
         return None
-    if store is not None:
-        from coach import fps_experiment_memory
-        fps_experiment_memory.record_run(reference, run, memory_path=store / 'fps-local-rsi/experiments.jsonl',
-                                         source='local-rsi', sequence=focus.get('match_id'))
     measured = {'source_hash': reference.identity['bundle_sha256'], 'evidence_id': focus.get('match_id'),
                 'candidates': run['measurements']}
     return fps_plan_workflow.research_measured(cfg, state, focus, measured, map_id, selection='greedy')

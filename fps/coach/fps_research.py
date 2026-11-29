@@ -33,9 +33,9 @@ OUTCOME_KEYS = (
     "coverage_states", "objective_measurable",
 )
 RECORD_REQUIRED = (
-    "schema", "kind", "id", "map_id", "lever", "fields", "value", "proposal", "candidate_book",
-    "plan_sha256", "bundle_sha256", "reference", "evaluator", "status", "ok", "gain", "reason",
-    "summary", "outcome", "safe", "eligible", "measured", "at", "measurement_sha256",
+    "schema", "kind", "id", "map_id", "map_sha256", "lever", "fields", "value", "proposal",
+    "candidate_book", "plan_sha256", "bundle_sha256", "reference", "evaluator", "status", "ok",
+    "gain", "reason", "summary", "outcome", "safe", "eligible", "measured", "at", "measurement_sha256",
 )
 
 
@@ -197,6 +197,10 @@ def measure(reference, candidate, *, map_record, evaluate_fn=None, split=SELECTI
         raise ValueError("Measured FPS research requires the approved map schema")
     book = copy.deepcopy(candidate["candidate_book"])
     fps_plan.validate_book(copy.deepcopy(book), study=reference)
+    from coach import fps_engine_maps
+
+    if map_record.get("map_sha256") != fps_engine_maps.fingerprint(map_record["map"]):
+        raise MeasurementError(f"Public map fingerprint changed: {candidate['map_id']}")
     archive = fps_plan.build(book, study=reference)
     identity = fps_plan.verify(archive, book=book, study=reference)
     evaluate_fn = evaluate_fn or fps_plan_evidence.evaluate
@@ -213,6 +217,7 @@ def measure(reference, candidate, *, map_record, evaluate_fn=None, split=SELECTI
     safe = _safe(summary, result)
     record = {
         "schema": 1, "kind": "fps-measurement", "id": candidate["id"], "map_id": candidate["map_id"],
+        "map_sha256": map_record["map_sha256"],
         "lever": candidate["lever"], "fields": list(candidate["fields"]), "value": candidate["value"],
         "proposal": candidate["proposal"], "candidate_book": book,
         "plan_sha256": identity["plan_sha256"], "bundle_sha256": identity["bundle_sha256"],
@@ -243,6 +248,8 @@ def verify_record(record, reference):
         raise MeasurementError("Measured FPS research requires the approved map schema")
     if record["map_id"] not in reference.book["map_profiles"]:
         raise MeasurementError("Measurement map is not in the reference book")
+    if not isinstance(record.get("map_sha256"), str) or len(record["map_sha256"]) != 64:
+        raise MeasurementError("Measurement lacks a bound public map fingerprint")
     try:
         book = copy.deepcopy(record["candidate_book"])
         fps_plan.validate_book(copy.deepcopy(book), study=reference)

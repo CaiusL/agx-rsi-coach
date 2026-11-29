@@ -4,7 +4,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from coach import fps_experiment_memory as memory, fps_plan, fps_research
 from fps.tests import schema4_fixture
@@ -18,6 +18,7 @@ def study():
 
 
 def deps(reference=None, **overrides):
+    overrides.setdefault("map_sha256", map_record()["map_sha256"])
     return memory.dependencies(reference or study(), **overrides)
 
 
@@ -78,6 +79,15 @@ def measured_row(reference, proposal_value, outcome):
                       config=config, record=record, category=category, disposition="retain",
                       deps=memory._deps_from_record(reference, record),
                       cost={"seconds": 0.5, "evaluations": 1}, detail=detail)
+
+
+def family_rows(reference, lever, category="ineffective_configuration", disposition="reject"):
+    template = memory._hypothesis_template(MAP, lever)
+    return [metadata_row(reference, lever=lever, proposal_value=candidate["proposal"],
+                         category=category, disposition=disposition)
+            for candidate in fps_research.generation_order(
+                reference, MAP, levers=[lever], hypotheses=[{"lever": lever}],
+                pairs=[tuple(pair) for pair in template["pairs"]])]
 
 
 class IdentityTests(unittest.TestCase):
@@ -144,7 +154,7 @@ class ClassificationTests(unittest.TestCase):
         blocked = memory.proposals_for(reference, [row, second], config["proposal"], deps=deps(reference),
                                        study=reference)
         self.assertEqual(blocked["action"], "blocked")
-        changed = deps(reference, evaluator={**deps(reference)["evaluator"], "fixture_sha256": "new"})
+        changed = deps(reference, evaluator={**deps(reference)["evaluator"], "sha256": "new"})
         reopened = memory.proposals_for(reference, [row, second], config["proposal"], deps=changed, study=reference)
         self.assertEqual(reopened["action"], "revisit")
 
@@ -185,6 +195,26 @@ class StorageTests(unittest.TestCase):
             memory.append(path, [newer, late])
             view = memory.reconcile(memory.load(path))
             self.assertEqual(view["experiments"][0]["record_id"], newer["record_id"])
+
+    def test_malformed_intermediate_record_is_reported_with_its_line(self):
+        reference = study()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memory.jsonl"
+            first = metadata_row(reference, at="2026-11-01T00:00:00+00:00")
+            later = metadata_row(reference, lever="expect_site", at="2026-11-02T00:00:00+00:00")
+            memory.append(path, [first])
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write('{"schema": 2, "kind": "fps-exper\n')
+                handle.write(json.dumps(later) + "\n")
+            with self.assertRaisesRegex(memory.MemoryError_, "line 2"):
+                memory.load(path)
+
+    def test_unsupported_schema_record_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memory.jsonl"
+            path.write_text(json.dumps({"schema": 99, "kind": "other"}) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(memory.MemoryError_, "line 1"):
+                memory.load(path)
 
     def test_duplicate_workers_append_serialized_rows(self):
         reference = study()
@@ -289,8 +319,13 @@ class CycleTests(unittest.TestCase):
             config = memory.configuration(study(), proposal(study()), study=study())
             blocked = self.run_cycle(frozen_path, budget=1,
                                      frozen={"book_sha256": [config["book_sha256"]]})
-            self.assertEqual(blocked["status"], "blocked")
-            self.assertEqual(blocked["measured"], 0)
+            frozen_entry = next(item for item in blocked["entries"] if item["status"] == "blocked")
+            self.assertEqual(frozen_entry["classification"], "superseded_evidence")
+            self.assertEqual(blocked["measured"], 1)
+            frozen_rows = [row for row in memory.load(frozen_path) if row["kind"] == memory.KIND
+                           and row["candidate"]["book_sha256"] == config["book_sha256"]]
+            self.assertTrue(frozen_rows)
+            self.assertTrue(all(row["status"] == "blocked" for row in frozen_rows))
 
     def test_restart_continues_from_memory_with_the_next_hypothesis(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -302,18 +337,52 @@ class CycleTests(unittest.TestCase):
             self.assertEqual(resumed["hypothesis"]["lever"], "expect_site")
             self.assertEqual(resumed["status"], "selected")
 
-    def test_exhausted_backlog_stops_without_manufacturing_experiments(self):
+    def test_exhausted_hypothesis_families_stop_the_sequence(self):
         reference = study()
-        rows = [metadata_row(reference, lever=lever, category="ineffective_configuration", disposition="reject")
-                for lever in memory.HYPOTHESES]
+        rows = [item for lever in memory.HYPOTHESES for item in family_rows(reference, lever)]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "memory.jsonl"
             memory.append(path, rows)
             result = memory.run_sequence(reference, MAP, memory_path=path, cycles=3, budget=2,
                                          evaluate_fn=lambda *args, **kwargs: fake(), map_record=map_record())
             self.assertEqual(len(result["cycles"]), 1)
-            self.assertEqual(result["cycles"][0]["status"], "no_change")
+            self.assertEqual(result["cycles"][0]["status"], "exhausted")
             self.assertEqual(result["cycles"][0]["measured"], 0)
+            self.assertTrue(all(item["status"] == "exhausted"
+                                for item in result["cycles"][0]["backlog"]))
+
+    def test_a_failed_value_leaves_the_rest_of_its_family_actionable(self):
+        reference = study()
+        evaluate = Mock(side_effect=lambda *args, **kwargs: copy.deepcopy(fake()))
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                fps_research, "reassess", side_effect=self.fresh):
+            path = Path(directory) / "memory.jsonl"
+            memory.append(path, [metadata_row(reference, category="ineffective_configuration",
+                                              disposition="reject")])
+            backlog = memory.hypotheses(MAP, rows=memory.load(path), deps=deps(reference), reference=reference)
+            default_site = next(item for item in backlog if item["lever"] == "default_site")
+            self.assertEqual(default_site["memory"]["status"], "fresh")
+            self.assertGreater(default_site["memory"]["remaining"], 1)
+            record = self.run_cycle(path, budget=2, evaluate=evaluate)
+            self.assertEqual(record["hypothesis"]["lever"], "default_site")
+            self.assertEqual(record["measured"], 2)
+            self.assertEqual(record["status"], "selected")
+            self.assertEqual(evaluate.call_count, 2)
+            experiments = [row for row in memory.load(path) if row["kind"] == memory.KIND]
+            self.assertEqual(len(experiments), 4)  # original failure, one no-cost skip, two new measurements
+
+    def test_budget_skips_are_left_untested_not_settled(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                fps_research, "reassess", side_effect=self.fresh):
+            path = Path(directory) / "memory.jsonl"
+            record = self.run_cycle(path, budget=1)
+            self.assertEqual(record["status"], "selected")
+            self.assertEqual(record["measured"], 1)
+            self.assertEqual(len(record["budget_skipped"]), 3)
+            experiments = [row for row in memory.load(path) if row["kind"] == memory.KIND]
+            self.assertEqual(len(experiments), 1)
+            skipped_ids = {item["id"] for item in record["budget_skipped"]}
+            self.assertTrue(skipped_ids.isdisjoint({row["candidate"]["id"] for row in experiments}))
 
     def test_normal_entry_point_run_is_recorded_with_its_selection(self):
         reference = study()
@@ -349,3 +418,104 @@ class CycleTests(unittest.TestCase):
                                          evaluate_fn=no_gain, map_record=map_record())
             self.assertEqual(result["cycles"][0]["status"], "budget_exhausted")
             self.assertEqual(result["cycles"][0]["measured"], 1)
+
+
+class RecordRunTests(unittest.TestCase):
+    def measured_run(self, status="no_change", gain=False, selection=None):
+        reference = study()
+        config = memory.configuration(reference, proposal(reference), study=reference)
+        candidate = {"id": f"{MAP}:default_site:{config['value']}", "map_id": MAP,
+                     "lever": "default_site", "fields": config["fields"], "value": config["value"],
+                     "proposal": proposal(reference), "candidate_book": config["candidate_book"]}
+        record = fps_research.measure(reference, candidate, map_record=map_record(),
+                                      evaluate_fn=lambda *args, **kwargs: copy.deepcopy(fake(gain=gain)))
+        return reference, candidate, {"status": status, "map_id": MAP, "measurements": [record],
+                                      "hypotheses": [{"id": f"{MAP}:default_site", "lever": "default_site"}],
+                                      "selection": selection or {"status": "no_change",
+                                                                 "reason": "No verified eligible measurement exists."},
+                                      "verified": 0, "eligible": 0, "rejected": [], "seconds": 0.4,
+                                      "cost": {"evaluations": 1}}
+
+    def test_stale_selection_is_persisted_as_superseded_evidence(self):
+        reference, candidate, run = self.measured_run(
+            status="stale", gain=True,
+            selection={"status": "stale", "stale_id": f"{MAP}:default_site:B",
+                       "reason": "Selected measurement is stale: outcome vector changed"})
+        run["eligible"] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiments.jsonl"
+            memory.record_run(reference, run, memory_path=path)
+            rows = memory.load(path)
+        experiments = [row for row in rows if row["kind"] == memory.KIND]
+        self.assertEqual(experiments[0]["classification"], "superseded_evidence")
+        self.assertEqual(experiments[0]["status"], "reject")
+        self.assertEqual(experiments[0]["decision"]["action"], "stale")
+        self.assertEqual(rows[-1]["status"], "stale")
+        self.assertEqual(rows[-1]["stale"], f"{MAP}:default_site:B")
+
+    def test_verification_rejection_is_persisted_as_superseded_evidence(self):
+        reference, candidate, run = self.measured_run()
+        run["verification_rejected"] = [{"id": candidate["id"], "reason": "Measurement record digest changed"}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiments.jsonl"
+            memory.record_run(reference, run, memory_path=path)
+            rows = memory.load(path)
+        experiments = [row for row in rows if row["kind"] == memory.KIND]
+        self.assertEqual(experiments[0]["classification"], "superseded_evidence")
+        self.assertEqual(experiments[0]["status"], "reject")
+        self.assertIn("digest changed", experiments[0]["decision"]["detail"])
+
+    def test_evaluator_limited_measurement_is_retained_as_revisitable(self):
+        reference = study()
+        config = memory.configuration(reference, proposal(reference), study=reference)
+        candidate = {"id": f"{MAP}:default_site:{config['value']}", "map_id": MAP,
+                     "lever": "default_site", "fields": config["fields"], "value": config["value"],
+                     "proposal": proposal(reference), "candidate_book": config["candidate_book"]}
+        limited = fake()
+        limited["summary"]["objective_measurable"] = False
+        record = fps_research.measure(reference, candidate, map_record=map_record(),
+                                      evaluate_fn=lambda *args, **kwargs: copy.deepcopy(limited))
+        run = {"status": "no_change", "map_id": MAP, "measurements": [record], "hypotheses": [],
+               "selection": {"status": "no_change", "reason": "No verified eligible measurement exists."},
+               "verified": 0, "eligible": 0, "rejected": [], "seconds": 0.4,
+               "cost": {"evaluations": 1}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiments.jsonl"
+            memory.record_run(reference, run, memory_path=path)
+            rows = memory.load(path)
+        experiments = [row for row in rows if row["kind"] == memory.KIND]
+        self.assertEqual(experiments[0]["classification"], "evaluator_limitation")
+        self.assertEqual(experiments[0]["status"], "revisit")
+        self.assertEqual(experiments[0]["revisit"]["on"], ["evaluator", "fixture", "context"])
+
+
+    def test_no_change_run_persists_the_measured_negative_evidence(self):
+        reference, candidate, run = self.measured_run()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiments.jsonl"
+            written = memory.record_run(reference, run, memory_path=path)
+            rows = memory.load(path)
+        self.assertEqual(written["rows"], 1)
+        experiments = [row for row in rows if row["kind"] == memory.KIND]
+        self.assertEqual(experiments[0]["candidate"]["id"], candidate["id"])
+        self.assertEqual(experiments[0]["classification"], "ineffective_configuration")
+        self.assertEqual(experiments[0]["status"], "reject")
+        self.assertEqual(rows[-1]["status"], "no_change")
+        self.assertEqual(rows[-1]["publication"]["eligible"], False)
+
+    def test_budget_exhausted_run_without_measurements_is_still_persisted(self):
+        reference = study()
+        run = {"status": "budget_exhausted", "map_id": MAP, "measurements": [], "hypotheses": [],
+               "budget_skipped": [{"id": f"{MAP}:default_site:B", "reason": "budget"}],
+               "selection": {"status": "no_change", "reason": "No verified eligible measurement exists."},
+               "rejected": [], "seconds": 0.1, "cost": {"evaluations": 0},
+               "map_sha256": map_record()["map_sha256"]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiments.jsonl"
+            written = memory.record_run(reference, run, memory_path=path)
+            rows = memory.load(path)
+        self.assertEqual(written["rows"], 0)
+        cycle = [row for row in rows if row["kind"] == memory.CYCLE_KIND][0]
+        self.assertEqual(cycle["status"], "budget_exhausted")
+        self.assertEqual(cycle["budget_skipped"], run["budget_skipped"])
+        self.assertEqual(cycle["publication"]["eligible"], False)

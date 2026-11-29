@@ -117,6 +117,18 @@ def _intent(value, default=False):
 # identities
 
 
+def scenario_identity(evaluator, map_sha256, split, reset_seed, fuse_seconds):
+    """Fixture request identity: the exact map, evaluator files and scenario inputs.
+
+    The result-derived fixture digest is only known after evaluation, so the
+    pre-evaluation consultation binds to this deterministic request identity
+    instead. It is computed identically from a measurement record.
+    """
+    return _sha({"evaluator": (evaluator or {}).get("sha256"), "schema": (evaluator or {}).get("schema"),
+                 "policy": POLICY, "map_sha256": map_sha256, "split": split,
+                 "reset_seed": reset_seed, "retake_fuse_seconds": fuse_seconds})
+
+
 def dependencies(reference, *, evaluator=None, split=fps_research.SELECTION_SPLIT,
                  reset_seed=fps_research.RESET_SEED, fuse_seconds=fps_research.FUSE_SECONDS,
                  map_sha256=None):
@@ -124,6 +136,9 @@ def dependencies(reference, *, evaluator=None, split=fps_research.SELECTION_SPLI
     identity = reference.identity
     provenance = identity.get("reference") or {}
     evaluator = evaluator or fps_plan_evidence.evaluator_identity()
+    scenario = {"map_sha256": map_sha256, "split": split, "reset_seed": reset_seed,
+                "retake_fuse_seconds": fuse_seconds,
+                "request_sha256": scenario_identity(evaluator, map_sha256, split, reset_seed, fuse_seconds)}
     row = {
         "foundation": {"bundle_sha256": identity["bundle_sha256"], "plan_sha256": identity.get("plan_sha256"),
                        "schema": identity["schema"],
@@ -133,8 +148,9 @@ def dependencies(reference, *, evaluator=None, split=fps_research.SELECTION_SPLI
         "rules": {"tactical_schema": fps_plan.TACTICAL_SCHEMA, "map_schema": fps_plan.MAP_SCHEMA,
                   "levers": sorted(fps_plan.plan_choices(fps_plan.TACTICAL_SCHEMA)),
                   "policy": POLICY, "record_schema": SCHEMA},
-        "evaluator": {key: evaluator.get(key) for key in (
-            "schema", "reset_seed", "sha256", "fixture_sha256", "engine_archive_sha256", "maps", "policy")},
+        "evaluator": {**{key: evaluator.get(key) for key in ("schema", "sha256")},
+                      "policy": evaluator.get("policy") or POLICY},
+        "scenario": scenario,
         "context": {"map_sha256": map_sha256, "split": split, "reset_seed": reset_seed,
                     "retake_fuse_seconds": fuse_seconds, "opponents": "frozen_local_simulator"},
     }
@@ -146,7 +162,7 @@ def _deps_from_record(reference, record):
     return dependencies(reference, evaluator=evaluator, split=evaluator.get("split"),
                         reset_seed=evaluator.get("reset_seed"),
                         fuse_seconds=evaluator.get("retake_fuse_seconds"),
-                        map_sha256=(record.get("evaluator") or {}).get("map_sha256"))
+                        map_sha256=record.get("map_sha256"))
 
 
 def configuration(reference, proposal, *, study=None):
@@ -225,7 +241,7 @@ def revisit_policy(category):
 
 def _dependency_changes(previous, current):
     changes = []
-    for section in ("foundation", "evaluator", "rules", "context"):
+    for section in ("foundation", "evaluator", "rules", "scenario", "context"):
         before, after = previous.get(section) or {}, current.get(section) or {}
         if _canon(before) != _canon(after):
             changes.append(section)
@@ -249,8 +265,11 @@ def _action_for(rows, deps):
         changes = _dependency_changes(latest.get("dependencies") or {}, deps)
         return {"action": "revisit", "reason": "Retained evidence predates a dependency change: "
                   + ", ".join(changes), "previous": latest.get("record_id"), "changed": changes}
-    if category in ("duplicate", "superseded_evidence", "invalid_proposal"):
+    if category in ("duplicate", "invalid_proposal"):
         return {"action": "blocked", "reason": f"Prior evidence is {category}; do not retry unchanged.",
+                "previous": latest.get("record_id")}
+    if category == "superseded_evidence" and same_deps:
+        return {"action": "blocked", "reason": "Prior evidence is stale under unchanged dependencies.",
                 "previous": latest.get("record_id")}
     if not same_deps:
         changes = _dependency_changes(latest.get("dependencies") or {}, deps)
@@ -267,11 +286,23 @@ def _action_for(rows, deps):
 # rows
 
 
-def row(*, reference, hypothesis, config=None, record=None, category, disposition, deps,
+def _skip_config(reference, proposal, map_id=None):
+    """Configuration identity for a proposal that could not be applied."""
+    try:
+        return configuration(reference, proposal, study=reference)
+    except (ValueError, KeyError, TypeError):
+        proposal = _canon(proposal if isinstance(proposal, dict) else {})
+        return {"map_id": proposal.get("map_id") or map_id, "fields": [], "value": None,
+                "incumbent": None, "candidate": None, "proposal": proposal,
+                "book_sha256": None, "change_sha256": _sha(proposal)}
+
+
+def row(*, reference, hypothesis, config=None, record=None, proposal=None, category, disposition, deps,
         cost=None, action=None, detail=None, source="local-rsi", legacy=None, official=None,
         at=None):
     """One immutable experiment-memory row with the complete identity set."""
-    config = config or configuration(reference, record["proposal"])
+    config = config or (configuration(reference, record["proposal"], study=reference) if record
+                        else _skip_config(reference, proposal))
     experiment = experiment_id(config, reference, deps)
     summary = (record or {}).get("summary") or {}
     coverage = summary.get("coverage") or {}
@@ -395,21 +426,26 @@ class MemoryError_(ValueError):
 
 
 def load(path):
-    """Read append-only memory, ignoring only a truncated final line after a crash."""
+    """Read append-only memory, tolerating only an incomplete final record.
+
+    An interrupted append can leave the last line truncated, so that one line is
+    ignored. A malformed intermediate record is evidence corruption and raises
+    with its exact line number instead of being skipped silently.
+    """
     path = Path(path)
     if not path.is_file():
         return []
     raw = path.read_text(encoding="utf-8")
     rows, lines = [], raw.splitlines()
-    for index, line in enumerate(lines):
-        if not line.strip():
-            continue
+    present = [index for index, line in enumerate(lines) if line.strip()]
+    for index in present:
+        line = lines[index]
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
-            if line.rstrip().endswith("}"):
-                raise MemoryError_(f"Experiment memory is corrupt at line {index + 1}")
-            continue
+            if index == present[-1] and not line.rstrip().endswith("}"):
+                continue
+            raise MemoryError_(f"Experiment memory is corrupt at line {index + 1}")
         if value.get("schema") == SCHEMA and value.get("kind") in (KIND, CYCLE_KIND):
             rows.append(value)
         elif value.get("schema") == 1:
@@ -420,7 +456,11 @@ def load(path):
 
 
 def append(path, rows):
-    """Atomic single-writer append under an advisory lock; safe for duplicate workers."""
+    """Atomic single-writer append under an advisory lock; safe for duplicate workers.
+
+    An interrupted earlier append leaves an incomplete final line; it was never a
+    record, so the next writer removes it under the lock before appending.
+    """
     path = Path(path)
     rows = [row for row in rows if row]
     if not rows:
@@ -431,11 +471,17 @@ def append(path, rows):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
             with open(path, "a+", encoding="utf-8") as handle:
-                handle.seek(0, os.SEEK_END)
-                if handle.tell():
-                    handle.seek(handle.tell() - 1)
-                    if handle.read(1) != "\n":
+                handle.seek(0)
+                raw = handle.read()
+                if raw and not raw.endswith("\n"):
+                    tail = raw[raw.rfind("\n") + 1:]
+                    try:
+                        json.loads(tail)
                         handle.write("\n")
+                    except json.JSONDecodeError:
+                        handle.seek(0)
+                        handle.truncate(raw.rfind("\n") + 1)
+                handle.seek(0, os.SEEK_END)
                 for item in rows:
                     handle.write(json.dumps(item, sort_keys=True) + "\n")
                 handle.flush()
@@ -496,14 +542,16 @@ def proposals_for(reference, rows, proposal, *, deps, study=None, frozen=None):
         config = configuration(reference, proposal, study=study)
     except (ValueError, KeyError, TypeError) as exc:
         return {"action": "invalid", "category": "invalid_proposal", "reason": str(exc), "config": None}
-    bundle = fps_plan.build(config["candidate_book"], study=study or reference)
-    identity = fps_plan.verify(bundle, book=config["candidate_book"], study=study or reference)
     frozen = frozen or {}
-    if (config["book_sha256"] in set(frozen.get("book_sha256") or [])
-            or identity["bundle_sha256"] in set(frozen.get("bundle_sha256") or [])):
-        return {"action": "blocked", "category": "superseded_evidence",
-                "reason": "The candidate conflicts with the frozen publication selection.",
-                "config": config, "identity": identity}
+    identity = None
+    if frozen:
+        bundle = fps_plan.build(config["candidate_book"], study=study or reference)
+        identity = fps_plan.verify(bundle, book=config["candidate_book"], study=study or reference)
+        if (config["book_sha256"] in set(frozen.get("book_sha256") or [])
+                or identity["bundle_sha256"] in set(frozen.get("bundle_sha256") or [])):
+            return {"action": "blocked", "category": "superseded_evidence",
+                    "reason": "The candidate conflicts with the frozen publication selection.",
+                    "config": config, "identity": identity}
     view = reconcile(rows)
     config_key = config_id(config, reference)
     exact = view["by_config"].get(config_key) or []
@@ -542,30 +590,84 @@ def _hypothesis_template(map_id, lever):
             "falsifier": template["falsifier"], "pairs": [list(pair) for pair in template["pairs"]]}
 
 
-def _hypothesis_state(rows, map_id, lever, deps):
-    relevant = [item for item in rows if item.get("kind") == KIND
-                and (item.get("candidate") or {}).get("map_id") == map_id
-                and lever in ((item.get("candidate") or {}).get("fields") or [])]
-    if not relevant:
-        return {"status": "fresh", "records": []}
-    relevant.sort(key=lambda item: item.get("at") or "")
-    retained = [item for item in relevant if item.get("classification") in RETAINED
-                and (item.get("dependencies") or {}).get("digest") == deps["digest"]]
+def _config_state(bucket, deps):
+    """State of one exact configuration; settled values never block sibling values."""
+    if not bucket:
+        return "fresh"
+    latest = bucket[-1]
+    same_deps = (latest.get("dependencies") or {}).get("digest") == deps["digest"]
+    category = latest.get("classification")
+    if category in RETAINED:
+        return "retained" if same_deps else "revisit"
+    if not same_deps:
+        return "revisit"
+    if category in TRANSIENT:
+        attempted = sum(1 for item in bucket if item.get("classification") == category
+                        and (item.get("dependencies") or {}).get("digest") == deps["digest"])
+        return "revisit" if attempted < MAX_UNCHANGED_ATTEMPTS[category] else "settled"
+    return "settled"
+
+
+def _config_key(fields, value):
+    flat = list(value) if isinstance(value, (list, tuple)) else [value]
+    return tuple(fields), tuple(flat)
+
+
+def _hypothesis_state(rows, map_id, lever, deps, *, reference, template):
+    """Family state over every supported legal value, not just the last one tested.
+
+    A settled configuration is evidence about that value only. The family stays
+    actionable while another supported value is untested or its evidence is
+    reopened, and is exhausted only when every supported value is settled.
+    """
+    experiments = [item for item in rows if item.get("kind") == KIND
+                   and (item.get("candidate") or {}).get("map_id") == map_id]
+    try:
+        candidates = fps_research.generation_order(
+            reference, map_id, levers=[lever], hypotheses=[{"lever": lever}],
+            pairs=[tuple(pair) for pair in template.get("pairs") or []])
+    except (ValueError, KeyError):
+        candidates = []
+    keys = [_config_key(row["fields"], row["value"]) for row in candidates]
+    key_set = set(keys)
+    by_key, extra = {}, []
+    for item in experiments:
+        candidate = item.get("candidate") or {}
+        fields = tuple(candidate.get("fields") or [])
+        if lever not in fields and _config_key(fields, candidate.get("value")) not in key_set:
+            continue
+        key = _config_key(fields, candidate.get("value"))
+        if key in key_set:
+            by_key.setdefault(key, []).append(item)
+        else:
+            extra.append(item)
+    if not experiments:
+        return {"status": "fresh", "records": [], "reason": "No experiment evidence for this hypothesis family.",
+                "supported": len(keys), "tested": 0, "remaining": len(keys)}
+    states, records = {}, []
+    for key in keys:
+        bucket = sorted(by_key.get(key) or [], key=lambda item: item.get("at") or "")
+        states[key] = _config_state(bucket, deps)
+        records.extend(item.get("record_id") for item in bucket[-1:])
+    actionable = [key for key, state in states.items() if state in ("fresh", "revisit")]
+    retained = [key for key, state in states.items() if state == "retained"]
+    settled = [key for key, state in states.items() if state == "settled"]
+    detail = {"supported": len(keys), "tested": len(settled) + len(retained),
+              "remaining": len(actionable), "settled": len(settled),
+              "unmapped_records": [item.get("record_id") for item in extra[-3:]]}
     if retained:
-        return {"status": "retained", "records": [item.get("record_id") for item in retained[-3:]],
-                "reason": "A retained local experiment already covers this lever."}
-    stale = [item for item in relevant if item.get("classification") in RETAINED]
-    if stale:
-        return {"status": "revisit", "records": [item.get("record_id") for item in stale[-3:]],
-                "reason": "Retained evidence predates a foundation, evaluator or context change and is superseded.",
-                "previous": stale[-1].get("record_id")}
-    latest = relevant[-1]
-    decision = _action_for([item for item in relevant if item.get("classification") == latest.get("classification")],
-                           deps)
-    status = {"fresh": "revisit", "revisit": "revisit", "retry": "revisit",
-              "duplicate": "blocked", "blocked": "blocked"}.get(decision["action"], "blocked")
-    return {"status": status, "records": [latest.get("record_id")],
-            "reason": decision["reason"], "previous": latest.get("record_id")}
+        return {"status": "retained", "records": records, "reason":
+                "A retained local experiment already covers this hypothesis family.", **detail}
+    if actionable:
+        has_reopened = any(states[key] == "revisit" for key in actionable) or bool(extra)
+        return {"status": "revisit" if has_reopened else "fresh", "records": records, "reason":
+                "Other supported legal values remain: "
+                + f"{len(actionable)} of {len(keys)} are untested or reopened.", **detail}
+    if not keys:
+        return {"status": "exhausted", "records": records,
+                "reason": "The family has no supported alternative value under the current rules.", **detail}
+    return {"status": "exhausted", "records": records, "reason":
+            "Every supported legal value is settled under unchanged dependencies.", **detail}
 
 
 def hypotheses(map_id, *, evidence=None, rows=None, deps=None, reference=None):
@@ -584,7 +686,8 @@ def hypotheses(map_id, *, evidence=None, rows=None, deps=None, reference=None):
                            "evidence_id": support.get("evidence_id") or support.get("match_id"),
                            "reason": support.get("reason") or "Declared legal control on the approved map."}
         item["priority"] = position
-        item["memory"] = _hypothesis_state(rows or [], map_id, lever, deps)
+        item["memory"] = _hypothesis_state(rows or [], map_id, lever, deps,
+                                           reference=reference, template=item)
         backlog.append(item)
     return backlog
 
@@ -595,46 +698,78 @@ def _actionable(backlog, replay=None):
     return next((item for item in backlog if item["memory"]["status"] in ("fresh", "revisit")), None)
 
 
+def _disposition(category):
+    """Storage disposition implied by one classification."""
+    if category in RETAINED:
+        return "retain"
+    if category in TRANSIENT + ("insufficient_evidence", "evaluator_limitation"):
+        return "revisit"
+    return "reject"
+
+
+_SKIP_CATEGORIES = {"duplicate": "duplicate", "blocked": "superseded_evidence", "invalid": "invalid_proposal"}
+
+
+def _skip_row(reference, hypothesis, decision, deps, *, source):
+    """Memory row for a proposal declined before evaluation; costs no evaluation."""
+    category = decision.get("category") or _SKIP_CATEGORIES[decision["action"]]
+    return row(reference=reference, hypothesis=hypothesis, config=decision.get("config"),
+               category=category, disposition=decision["action"], deps=deps,
+               cost={"seconds": 0.0, "evaluations": 0}, action=decision["action"],
+               detail=decision["reason"], source=source)
+
+
 def cycle(reference, map_id, *, memory_path, cycle_index, budget, rows=None, evidence=None,
           mode="deterministic", chooser=None, evaluate_fn=None, map_record=None, frozen=None,
           source="local-rsi", sequence=None, replay=None):
-    """One bounded research cycle: one hypothesis, legal candidates, memory disposition."""
+    """One bounded research cycle: one hypothesis family, memory first, then evaluation.
+
+    The full legal family is enumerated without a budget so memory can decline
+    settled configurations at zero cost; the evaluation budget is spent only on
+    fresh or reopened values. A value the budget could not reach is left
+    untested, never recorded as settled.
+    """
     rows = load(memory_path) if rows is None else rows
-    deps = dependencies(reference)
+    map_record = map_record or fps_research._map_record(map_id, None)
+    deps = dependencies(reference, map_sha256=map_record.get("map_sha256"))
     backlog = hypotheses(map_id, evidence=evidence, rows=rows, deps=deps, reference=reference)
     hypothesis = _actionable(backlog, replay)
     cycle_id = _sha({"sequence": sequence or map_id, "cycle": cycle_index, "at": _now()})[:20]
     if hypothesis is None:
-        settled = [item for item in backlog if item["memory"]["status"] in ("retained", "blocked")]
+        states = [item["memory"]["status"] for item in backlog]
+        status = ("exhausted" if backlog and all(state == "exhausted" for state in states) else
+                  "retained" if all(state in ("retained", "exhausted") for state in states) else "no_change")
         return {"kind": CYCLE_KIND, "schema": SCHEMA, "cycle_id": cycle_id, "cycle_index": cycle_index,
-                "sequence": sequence or map_id, "map_id": map_id, "status": "no_change",
-                "reason": "No actionable hypothesis remains: " + ", ".join(
+                "sequence": sequence or map_id, "map_id": map_id, "status": status,
+                "reason": "No actionable hypothesis family remains: " + ", ".join(
                     f"{item['lever']}={item['memory']['status']}" for item in backlog) + ".",
-                "backlog": backlog, "settled": len(settled), "experiments": [], "selected": None,
-                "measured": 0, "verified": 0, "eligible": 0, "rejected": [],
+                "backlog": [{"id": item["id"], "lever": item["lever"],
+                             "status": item["memory"]["status"]} for item in backlog],
+                "settled": sum(1 for item in backlog if item["memory"]["status"]
+                               in ("retained", "exhausted")),
+                "experiments": [], "selected": None, "measured": 0, "verified": 0, "eligible": 0,
+                "rejected": [], "budget_skipped": [],
                 "cost": {"seconds": 0.0, "evaluations": 0},
                 "publication": {"eligible": False,
                                 "reason": "Local measured research is not publication evidence."}}
-    generation = fps_research.generate(reference, map_id, levers=[hypothesis["lever"]],
-                                       hypotheses=[hypothesis], budget=budget,
-                                       pairs=[tuple(pair) for pair in hypothesis.get("pairs") or []])
-    measured, entries, measured_records = 0, [], []
+    generation = fps_research.generate(
+        reference, map_id, levers=[hypothesis["lever"]], hypotheses=[hypothesis],
+        budget=budget if replay else None,
+        pairs=[tuple(pair) for pair in hypothesis.get("pairs") or []])
+    entries, measured_records = [], []
+    measured, budget_skipped = 0, []
     for candidate in generation["candidates"]:
         decision = proposals_for(reference, rows + entries, candidate["proposal"], deps=deps, frozen=frozen)
         config = decision.get("config")
         if decision["action"] in ("duplicate", "blocked", "invalid"):
-            category = ({"duplicate": "duplicate", "blocked": "superseded_evidence",
-                         "invalid": "invalid_proposal"})[decision["action"]]
-            item = row(reference=reference, hypothesis=hypothesis, config=config,
-                       category=decision.get("category") or category, disposition=decision["action"],
-                       deps=deps, cost={"seconds": 0.0, "evaluations": 0}, action=decision["action"],
-                       detail=decision["reason"], source=source)
-            entries.append(item)
+            entries.append(_skip_row(reference, hypothesis, decision, deps, source=source))
+            continue
+        if measured >= int(budget):
+            budget_skipped.append({"id": candidate["id"], "reason": "budget"})
             continue
         started = _monotonic()
         try:
-            record = fps_research.measure(reference, candidate, map_record=map_record or fps_research._map_record(
-                map_id, None), evaluate_fn=evaluate_fn)
+            record = fps_research.measure(reference, candidate, map_record=map_record, evaluate_fn=evaluate_fn)
         except (fps_research.MeasurementError, ValueError) as exc:
             category, detail = classify(status="error", reason=str(exc))
             entries.append(row(reference=reference, hypothesis=hypothesis, config=config, category=category,
@@ -646,20 +781,33 @@ def cycle(reference, map_id, *, memory_path, cycle_index, budget, rows=None, evi
         category, detail = classify(status=record.get("status"), ok=record.get("ok"),
                                     gain=record.get("gain"), reason=record.get("reason"),
                                     summary=record.get("summary"), errors=record.get("errors"))
-        disposition = ("retain" if category in RETAINED else
-                       "revisit" if category in TRANSIENT + ("insufficient_evidence", "evaluator_limitation")
-                       else "reject")
         entry = row(reference=reference, hypothesis=hypothesis, config=config, record=record,
-                    category=category, disposition=disposition, deps=deps,
+                    category=category, disposition=_disposition(category), deps=deps,
                     cost={"seconds": _seconds(started), "evaluations": 1},
                     action=decision["action"], detail=detail, source=source)
         entries.append(entry)
         measured_records.append({"entry": entry, "record": record, "candidate": candidate})
         measured += 1
     pool = fps_research.verify_pool([item["record"] for item in measured_records], reference, map_id=map_id)
+    rejected_ids = {item.get("id") for item in pool["rejected"]}
+    for item in measured_records:
+        if item["record"]["id"] in rejected_ids:
+            item["entry"]["classification"] = "superseded_evidence"
+            item["entry"]["revisit"] = revisit_policy("superseded_evidence")
+            item["entry"]["status"] = "reject"
+            item["entry"]["decision"] = {"action": "reject",
+                                         "detail": "Verification rejected the measurement."}
     choice = fps_research.select(pool, reference, mode=mode, chooser=chooser) if pool["eligible"] else {
         "status": "no_change", "reason": "No verified eligible measurement exists.",
         "rejected": []}
+    if choice.get("status") == "stale":
+        stale_id = choice.get("stale_id")
+        for item in measured_records:
+            if item["record"]["id"] == stale_id:
+                item["entry"]["classification"] = "superseded_evidence"
+                item["entry"]["revisit"] = revisit_policy("superseded_evidence")
+                item["entry"]["status"] = "reject"
+                item["entry"]["decision"] = {"action": "stale", "detail": choice.get("reason")}
     selected = None
     if choice.get("status") == "selected":
         selected_id = choice["id"]
@@ -669,26 +817,27 @@ def cycle(reference, map_id, *, memory_path, cycle_index, budget, rows=None, evi
             if selected is not None and item is selected["entry"]:
                 item["status"] = "retain"
                 item["decision"] = {"action": "selected", "detail": "Selected from the verified eligible pool."}
-            elif item["classification"] in RETAINED:
+            elif item["status"] == "retain" and item["classification"] in RETAINED:
                 item["status"] = "reject"
                 item["decision"] = {"action": "not_selected",
                                     "detail": "Measured gain, but a stronger verified candidate was selected."}
     status = ("selected" if selected else
               "duplicate" if entries and all(item["status"] == "duplicate" for item in entries) else
               "blocked" if entries and all(item["status"] in ("blocked", "invalid") for item in entries) else
-              "budget_exhausted" if generation.get("exhausted") else "no_change")
+              "budget_exhausted" if budget_skipped else "no_change")
     append(memory_path, entries)
+    after = hypotheses(map_id, evidence=evidence, rows=rows + entries, deps=deps, reference=reference)
     record = {"kind": CYCLE_KIND, "schema": SCHEMA, "cycle_id": cycle_id, "cycle_index": cycle_index,
               "sequence": sequence or map_id, "map_id": map_id, "status": status,
               "hypothesis": hypothesis, "generated": generation["required"],
               "attempted": generation["attempted"], "budget": budget,
               "backlog": [{"id": item["id"], "lever": item["lever"],
-                           "status": item["memory"]["status"]} for item in backlog],
+                           "status": item["memory"]["status"]} for item in after],
               "measured": measured, "verified": len(pool["verified"]), "eligible": len(pool["eligible"]),
-              "rejected": pool["rejected"], "entries": [{"record_id": item["record_id"],
-                                                         "classification": item["classification"],
-                                                         "status": item["status"]}
-                                                        for item in entries],
+              "rejected": pool["rejected"], "budget_skipped": budget_skipped,
+              "entries": [{"record_id": item["record_id"], "classification": item["classification"],
+                           "status": item["status"]}
+                          for item in entries],
               "selected": ({"record_id": selected["entry"]["record_id"], "id": selected["candidate"]["id"],
                             "bundle_sha256": (selected["record"] or {}).get("bundle_sha256")}
                            if selected else None),
@@ -703,51 +852,180 @@ def cycle(reference, map_id, *, memory_path, cycle_index, budget, rows=None, evi
     return record
 
 
-def record_run(reference, run, *, memory_path, source="local-rsi", sequence=None):
-    """Persist one measured pipeline run (normal local RSI entry point) as memory."""
-    hypotheses = run.get("hypotheses") or []
-    entries = []
-    for record in run.get("measurements") or []:
-        if not isinstance(record, dict) or "proposal" not in record or "candidate_book" not in record:
+def run_measured(reference, map_id, *, memory_path=None, budget=fps_research.DEFAULT_BUDGET, evidence=None,
+                 hypotheses=None, mode="deterministic", chooser=None, evaluate_fn=None, map_record=None,
+                 frozen=None, rows=None, source="local-rsi", sequence=None):
+    """The normal measured local-RSI run with experiment-memory consultation first.
+
+    Every legal candidate is consulted against memory before any evaluation:
+    settled configurations are declined at zero evaluation cost and every
+    declined or unsuccessful outcome is persisted through ``record_run``.
+    """
+    started = _monotonic()
+    rows = (load(memory_path) if memory_path else []) if rows is None else list(rows)
+    map_record = map_record or fps_research._map_record(map_id, None)
+    deps = dependencies(reference, map_sha256=map_record.get("map_sha256"))
+    hypotheses = hypotheses or fps_research.diagnosis(map_id, evidence=evidence)
+    generation = fps_research.generate(reference, map_id, hypotheses=hypotheses, budget=None)
+    records, memory_skips, budget_skipped = [], [], []
+    evaluations = 0
+    for candidate in generation["candidates"]:
+        decision = proposals_for(reference, rows, candidate["proposal"], deps=deps, frozen=frozen)
+        if decision["action"] in ("duplicate", "blocked", "invalid"):
+            memory_skips.append({"proposal": candidate["proposal"], "config": decision.get("config"),
+                                 "category": decision.get("category"), "action": decision["action"],
+                                 "reason": decision["reason"], "lever": candidate["lever"],
+                                 "hypothesis": candidate.get("hypothesis"), "dependencies": deps})
             continue
+        if evaluations >= int(budget):
+            budget_skipped.append({"id": candidate["id"], "reason": "budget"})
+            continue
+        evaluations += 1
+        try:
+            records.append(fps_research.measure(reference, candidate, map_record=map_record,
+                                                evaluate_fn=evaluate_fn))
+        except (fps_research.MeasurementError, ValueError) as exc:
+            category, detail = classify(status="error", reason=str(exc))
+            memory_skips.append({"proposal": candidate["proposal"], "config": decision.get("config"),
+                                 "category": category, "action": "revisit", "reason": detail,
+                                 "lever": candidate["lever"], "hypothesis": candidate.get("hypothesis"),
+                                 "dependencies": deps, "evaluations": 1})
+    pool = fps_research.verify_pool(records, reference, map_id=map_id)
+    if pool["eligible"]:
+        choice = fps_research.select(pool, reference, mode=mode, chooser=chooser)
+        evaluations += 1
+    else:
+        choice = {"status": "no_change", "reason": "No verified eligible measurement exists.", "rejected": []}
+    choice_status = choice.get("status")
+    status = ("selected" if choice_status == "selected" else
+              "stale" if choice_status == "stale" else
+              "budget_exhausted" if budget_skipped else
+              "no_change" if records else
+              "duplicate" if memory_skips and any(skip["action"] == "duplicate" for skip in memory_skips)
+              else "blocked" if memory_skips else "no_change")
+    rejected = list(generation["skipped"]) + list(pool["rejected"])
+    run = {"status": status, "map_id": map_id, "map_sha256": map_record["map_sha256"],
+           "hypotheses": hypotheses,
+           "generation": {"required": generation["required"], "attempted": generation["attempted"],
+                          "budget": budget, "exhausted": bool(budget_skipped)},
+           "measurements": records, "memory_skips": memory_skips, "budget_skipped": budget_skipped,
+           "verification_rejected": pool["rejected"],
+           "verified": len(pool["verified"]), "eligible": len(pool["eligible"]),
+           "rejected": rejected, "selection": choice, "dependencies": deps,
+           "cost": {"evaluations": evaluations, "measurements": len(records),
+                    "memory_skips": len(memory_skips), "budget_skips": len(budget_skipped)},
+           "seconds": round(_monotonic() - started, 3),
+           "publication": {"eligible": False,
+                           "reason": "Local measured research is not publication evidence."}}
+    if memory_path:
+        run["memory"] = record_run(reference, run, memory_path=memory_path, rows=rows,
+                                   source=source, sequence=sequence)
+    return run
+
+
+def record_run(reference, run, *, memory_path, rows=None, source="local-rsi", sequence=None):
+    """Persist one measured pipeline run (the normal local-RSI entry point) as memory.
+
+    Every disposition is stored, not only selected runs: consultation skips,
+    failed measurements, verification rejections, stale selection and runs with
+    no measurements all leave append-only evidence. Identical zero-cost skips
+    are not duplicated. The cycle row always records publication as ineligible.
+    """
+    loaded = (load(memory_path) if memory_path else []) if rows is None else list(rows)
+    seen = {((item.get("experiment") or {}).get("config_id"),
+             (item.get("dependencies") or {}).get("digest"),
+             item.get("classification"), item.get("status")) for item in loaded}
+    hypothesis_rows = run.get("hypotheses") or []
+    records = [record for record in (run.get("measurements") or [])
+               if isinstance(record, dict) and "proposal" in record and "candidate_book" in record]
+    deps_current = run.get("dependencies")
+    if deps_current is None:
+        deps_current = (_deps_from_record(reference, records[0]) if records else
+                        dependencies(reference, map_sha256=run.get("map_sha256")))
+    entries = []
+    for skip in run.get("memory_skips") or []:
+        config = skip.get("config")
+        if config is None and skip.get("proposal"):
+            try:
+                config = configuration(reference, skip["proposal"], study=reference)
+            except (ValueError, KeyError, TypeError):
+                config = None
+        category = skip.get("category") or _SKIP_CATEGORIES.get(skip.get("action"), "invalid_proposal")
+        hypothesis = skip.get("hypothesis") or {"id": f"{run.get('map_id')}:{skip.get('lever')}",
+                                                "lever": skip.get("lever")}
+        entry = row(reference=reference, hypothesis=hypothesis, config=config, proposal=skip.get("proposal"),
+                    category=category, disposition=skip.get("action") or "reject",
+                    deps=skip.get("dependencies") or deps_current,
+                    cost={"seconds": 0.0, "evaluations": skip.get("evaluations", 0)},
+                    action=skip.get("action"), detail=skip.get("reason"), source=source)
+        key = (entry["experiment"]["config_id"], entry["dependencies"]["digest"],
+               entry["classification"], entry["status"])
+        if entry["classification"] not in TRANSIENT and key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
+    rejected = {item.get("id"): item.get("reason") for item in run.get("verification_rejected") or []}
+    measured_rows = []
+    for record in records:
         config = configuration(reference, record["proposal"], study=reference)
         category, detail = classify(status=record.get("status"), ok=record.get("ok"),
                                     gain=record.get("gain"), reason=record.get("reason"),
                                     summary=record.get("summary"), errors=record.get("errors"))
-        disposition = ("retain" if category in RETAINED else
-                       "revisit" if category in TRANSIENT + ("insufficient_evidence", "evaluator_limitation")
-                       else "reject")
-        hypothesis = next((item for item in hypotheses if item.get("lever") == record.get("lever")),
+        if record.get("id") in rejected:
+            category = "superseded_evidence"
+            detail = "Verification rejected the measurement: " + str(rejected[record["id"]])
+        hypothesis = next((item for item in hypothesis_rows if item.get("lever") == record.get("lever")),
                           {"id": record.get("id"), "lever": record.get("lever")})
-        entries.append(row(reference=reference, hypothesis=hypothesis, config=config, record=record,
-                           category=category, disposition=disposition,
-                           deps=_deps_from_record(reference, record),
-                           cost={"seconds": None, "evaluations": 1}, detail=detail, source=source))
-    if not entries:
-        return None
-    selected_id = ((run.get("selection") or {}).get("item") or {}).get("record", {}).get("id")
+        entry = row(reference=reference, hypothesis=hypothesis, config=config, record=record,
+                    category=category, disposition=_disposition(category),
+                    deps=_deps_from_record(reference, record),
+                    cost={"seconds": None, "evaluations": 1}, detail=detail, source=source)
+        entries.append(entry)
+        measured_rows.append(entry)
+    selection = run.get("selection") or {}
+    selected_id = selection.get("id") or ((selection.get("item") or {}).get("record") or {}).get("id")
+    stale_id = selection.get("stale_id") if selection.get("status") == "stale" else None
     for item in entries:
-        if selected_id and (item.get("candidate") or {}).get("id") == selected_id:
+        candidate_id = (item.get("candidate") or {}).get("id")
+        if selected_id and candidate_id == selected_id:
             item["status"] = "retain"
             item["decision"] = {"action": "selected", "detail": "Selected from the verified eligible pool."}
-        elif item["classification"] in RETAINED:
+        elif stale_id and candidate_id == stale_id:
+            item["classification"] = "superseded_evidence"
+            item["revisit"] = revisit_policy("superseded_evidence")
+            item["status"] = "reject"
+            item["decision"] = {"action": "stale", "detail": selection.get("reason")}
+        elif item["status"] == "retain" and item["classification"] in RETAINED:
             item["status"] = "reject"
             item["decision"] = {"action": "not_selected",
                                 "detail": "Measured gain, but a stronger verified candidate was selected."}
-    cycle = {"kind": CYCLE_KIND, "schema": SCHEMA, "cycle_id": _sha({"run": selected_id, "at": _now()})[:20],
-             "cycle_index": None, "sequence": sequence or (run.get("map_id") or ""), "map_id": run.get("map_id"),
-             "status": run.get("status"),
-             "measured": len(entries), "verified": run.get("verified"), "eligible": run.get("eligible"),
-             "rejected": run.get("rejected") or [], "selected": selected_id,
-             "selection": {key: (run.get("selection") or {}).get(key) for key in ("status", "reason")},
-             "cost": {"seconds": run.get("seconds"), "evaluations": len(entries)},
+    map_id = run.get("map_id")
+    after = hypotheses(map_id, rows=loaded + entries, deps=deps_current,
+                       reference=reference) if map_id else []
+    cycle = {"kind": CYCLE_KIND, "schema": SCHEMA,
+             "cycle_id": _sha({"map": map_id, "status": run.get("status"), "at": _now()})[:20],
+             "cycle_index": run.get("cycle_index"), "sequence": sequence or (map_id or ""),
+             "map_id": map_id, "status": run.get("status"),
+             "measured": len(measured_rows), "verified": run.get("verified"), "eligible": run.get("eligible"),
+             "generated": (run.get("generation") or {}).get("required"),
+             "attempted": (run.get("generation") or {}).get("attempted"),
+             "budget_skipped": run.get("budget_skipped") or [],
+             "rejected": run.get("rejected") or [],
+             "selected": selected_id if selection.get("status") == "selected" else None,
+             "stale": stale_id,
+             "selection": {key: selection.get(key) for key in ("status", "reason")},
+             "entries": [{"record_id": item["record_id"], "classification": item["classification"],
+                          "status": item["status"]} for item in entries],
+             "cost": {"seconds": run.get("seconds"),
+                      "evaluations": (run.get("cost") or {}).get("evaluations", len(measured_rows))},
              "backlog": [{"id": item.get("id"), "lever": item.get("lever"),
-                          "status": (item.get("memory") or {}).get("status")} for item in hypotheses],
+                          "status": (item.get("memory") or {}).get("status")} for item in after],
              "publication": {"eligible": False,
                              "reason": "Local measured research is not publication evidence."},
              "source": source, "at": _now()}
     append(memory_path, entries + [cycle])
-    return {"rows": len(entries), "cycle": cycle["cycle_id"], "memory": str(memory_path)}
+    return {"rows": len(entries), "cycle": cycle["cycle_id"], "memory": str(memory_path),
+            "evaluations": (run.get("cost") or {}).get("evaluations", len(measured_rows))}
 
 
 def _monotonic():
@@ -769,7 +1047,7 @@ def run_sequence(reference, map_id, *, memory_path, cycles=3, budget=2, **kwargs
         print(f"cycle {index} {record['status']} hypothesis={((record.get('hypothesis') or {}).get('lever'))} "
               f"measured={record.get('measured')} selected={(record.get('selected') or {}).get('id')}",
               flush=True)
-        if record["status"] in ("no_change", "blocked"):
+        if record["status"] in ("no_change", "blocked", "duplicate", "retained", "exhausted"):
             break
     return {"sequence": kwargs.get("sequence") or map_id, "map_id": map_id, "cycles": results,
             "status": (results[-1]["status"] if results else "no_change"),
