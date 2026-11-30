@@ -9,51 +9,36 @@ from __future__ import annotations
 import ast
 
 
+# Predict one 20 Hz bearing step from three consistent visible samples (non-firing
+# steering only; unchanged shot gate still measures observed hit volume).
 BODY_TRACKING = '''
 def _visible_body_drift(me, enemy, identity, tick, bearing, part, distance):
-    """Predict one 20 Hz bearing step from three consistent visible samples.
-
-    This only steers a non-firing action. The unchanged shot gate still measures
-    the currently observed hit volume and predicts recoil at the fire tick.
-    Require a settled observer and bounded, level target motion; never carry a
-    prediction across lost visibility, identity/stance changes, or sample gaps.
-    """
-    point = tuple(enemy.get(axis, 0.) for axis in ('x', 'y', 'z'))
-    origin = tuple(me.get(axis, 0.) for axis in ('x', 'y', 'z'))
-    velocity = (me.get('vx', 0.), me.get('vy', 0.))
-    values = point + origin + velocity + (bearing, distance)
-    if (not all(type(value) in (int, float) and math.isfinite(value) for value in values)
+    p = (enemy.get('x', 0.), enemy.get('y', 0.), enemy.get('z', 0.))
+    o = (me.get('x', 0.), me.get('y', 0.), me.get('z', 0.))
+    v = (me.get('vx', 0.), me.get('vy', 0.))
+    if (not all(type(x) in (int, float) and math.isfinite(x) for x in p + o + v + (bearing, distance))
             or type(tick) is not int or part not in ('chest', 'abdomen')
             or part not in (enemy.get('parts') or ()) or distance < 20.
             or not me.get('grounded') or me.get('blind_ticks')
             or me.get('ladder_id') or me.get('movement_mode') == 'ladder'
-            or math.hypot(*velocity) > .50):
+            or math.hypot(*v) > .50):
         MEM.pop('combat_body_track', None)
         return 0.
-    key = (MEM.get('round'), identity, part, bool(me.get('crouch')), bool(enemy.get('crouch')))
-    previous = MEM.get('combat_body_track')
-    fresh = (key, tick, bearing, point, origin, 0., False, 0.)
-    # Stance evaluation may call fight twice for the same observed pose.
-    if (previous and previous[0] == key and previous[1] == tick
-            and previous[3] == point and previous[4] == origin):
-        return previous[7]
-    MEM['combat_body_track'] = fresh
-    if not previous or previous[0] != key or tick - previous[1] != 3:
+    k = (MEM.get('round'), identity, part, bool(me.get('crouch')), bool(enemy.get('crouch')))
+    q = MEM.get('combat_body_track')
+    if q and q[0] == k and q[1] == tick and q[3] == p and q[4] == o:
+        return q[7]
+    MEM['combat_body_track'] = (k, tick, bearing, p, o, 0., False, 0.)
+    if (not q or q[0] != k or tick - q[1] != 3
+            or math.hypot(p[0] - q[3][0], p[1] - q[3][1]) > .50 or abs(p[2] - q[3][2]) > .10
+            or math.hypot(o[0] - q[4][0], o[1] - q[4][1]) > .03 or abs(o[2] - q[4][2]) > .03):
         return 0.
-    if (math.hypot(point[0] - previous[3][0], point[1] - previous[3][1]) > .50
-            or abs(point[2] - previous[3][2]) > .10
-            or math.hypot(origin[0] - previous[4][0], origin[1] - previous[4][1]) > .03
-            or abs(origin[2] - previous[4][2]) > .03):
+    s = wrap(bearing - q[2])
+    if abs(s) > min(.012, math.atan2(.50, distance)) or (q[6] and (q[5] * s <= 0. or abs(s - q[5]) > .0015)):
         return 0.
-    step = wrap(bearing - previous[2])
-    # Reject jumps rather than clipping them into a plausible prediction.
-    if abs(step) > min(.012, math.atan2(.50, distance)):
-        return 0.
-    if previous[6] and (previous[5] * step <= 0. or abs(step - previous[5]) > .0015):
-        return 0.
-    lead = step if previous[6] else 0.
-    MEM['combat_body_track'] = (key, tick, bearing, point, origin, step, True, lead)
-    return lead
+    d = s if q[6] else 0.
+    MEM['combat_body_track'] = (k, tick, bearing, p, o, s, True, d)
+    return d
 
 
 '''

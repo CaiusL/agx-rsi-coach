@@ -226,3 +226,15 @@ def test_cli_writes_only_the_supplied_candidate(synthetic_package, tmp_path, cap
     with zipfile.ZipFile(io.BytesIO(candidate)) as archive:
         assert (output / "agent.py").read_bytes() == archive.read("agent.py")
     assert json.loads(capsys.readouterr().out)["status"] == "local_candidate"
+
+
+def test_size_limit_splits_helpers_into_sibling_module(monkeypatch):
+    padded = CALLER + "\n" + combat.BODY_TRACKING.lstrip() + "\n" + navigation.SUPPORT_REDIRECT.lstrip()
+    monkeypatch.setattr(repair, "MAX_SOURCE_FILE_BYTES", len(padded.encode()) - 1)
+    trimmed, helper_bytes = repair._split_helpers_for_size_limit(padded)
+    assert helper_bytes is not None
+    assert len(trimmed.encode()) < len(padded.encode())
+    assert "import fps_loss_repair_helpers as _lr" in trimmed
+    assert b"def visible_body_drift(" in helper_bytes
+    assert b"def support_redirect(" in helper_bytes
+    assert b"def approach_ray(" in helper_bytes

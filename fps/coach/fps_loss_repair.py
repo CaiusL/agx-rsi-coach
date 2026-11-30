@@ -29,20 +29,15 @@ MEMBERS = (
 )
 
 
+# Make the firearm default explicit after every early return and wrapper so
+# quiet route waits do not draw the pistol when weapon_slot is omitted.
 FINALIZER = '''
-def _finalize_live_action(observation, action):
-    """Make the firearm default explicit after every early return and wrapper.
-
-    The engine defaults an omitted weapon_slot to the pistol slot. Quiet route
-    waits must not draw it and incur another draw delay when contact resumes.
-    Explicit combat, objective, and utility selections retain priority.
-    """
-    me = observation.get('me') or {}
-    if (observation.get('phase') != 'live' or not me.get('alive', True)
-            or 'weapon_slot' in action):
-        return action
+def _finalize_live_action(o, a):
+    m = o.get('me') or {}
+    if o.get('phase') != 'live' or not m.get('alive', True) or 'weapon_slot' in a:
+        return a
     MEM['loss_repair_weapon_defaults'] = MEM.get('loss_repair_weapon_defaults', 0) + 1
-    return {**action, 'weapon_slot': 0 if _has_primary(me) else 1}
+    return {**a, 'weapon_slot': 0 if _has_primary(m) else 1}
 '''
 
 
@@ -79,6 +74,62 @@ def apply(source: str) -> str:
     return result
 
 
+HELPER_MODULE = "fps_loss_repair_helpers.py"
+MAX_SOURCE_FILE_BYTES = 256 * 1024
+
+
+def _split_helpers_for_size_limit(source: str) -> tuple[str, bytes | None]:
+    """Move injected repair helpers into a sibling module when agent.py exceeds 256 KiB."""
+    if len(source.encode("utf-8")) <= MAX_SOURCE_FILE_BYTES:
+        return source, None
+    from coach.fps_loss_repair_combat import BODY_TRACKING
+    from coach.fps_loss_repair_navigation import SUPPORT_REDIRECT
+
+    body_block = BODY_TRACKING.lstrip()
+    nav_block = SUPPORT_REDIRECT.lstrip()
+    if source.count(body_block) != 1 or source.count(nav_block) != 1:
+        raise ValueError("Expected injected combat and navigation helper blocks in repaired agent.py")
+    helper_source = (
+        "import math\n"
+        "from time import process_time\n\n"
+        "LOSS_REPAIR_NEVAIO = '3baf67d178b516b30fc11a6415d068d028451be5c1780eaca728546ec5f1b9af'\n\n"
+        + body_block.replace(
+            "def _visible_body_drift(me, enemy, identity, tick, bearing, part, distance):",
+            "def visible_body_drift(MEM, wrap, me, enemy, identity, tick, bearing, part, distance):",
+            1,
+        )
+        + nav_block.replace(
+            "LOSS_REPAIR_NEVAIO = '3baf67d178b516b30fc11a6415d068d028451be5c1780eaca728546ec5f1b9af'\n\n\n",
+            "",
+            1,
+        ).replace(
+            "def _loss_repair_support_redirect(pos, previous_goal, center, radius, support):",
+            "def support_redirect(dist2, dist3, pos, previous_goal, center, radius, support):",
+            1,
+        ).replace(
+            "def _loss_repair_approach_ray(geometry, me, target, direction):",
+            "def approach_ray(MEM, geometry, me, target, direction):",
+            1,
+        )
+    )
+    compile(helper_source, HELPER_MODULE, "exec")
+    stub_combat = (
+        "import fps_loss_repair_helpers as _lr\n"
+        "def _visible_body_drift(me, enemy, identity, tick, bearing, part, distance):\n"
+        "    return _lr.visible_body_drift(MEM, wrap, me, enemy, identity, tick, bearing, part, distance)\n\n"
+    )
+    stub_nav = (
+        "LOSS_REPAIR_NEVAIO = _lr.LOSS_REPAIR_NEVAIO\n"
+        "def _loss_repair_support_redirect(pos, previous_goal, center, radius, support):\n"
+        "    return _lr.support_redirect(dist2, dist3, pos, previous_goal, center, radius, support)\n"
+        "def _loss_repair_approach_ray(geometry, me, target, direction):\n"
+        "    return _lr.approach_ray(MEM, geometry, me, target, direction)\n"
+    )
+    trimmed = source.replace(body_block, stub_combat, 1).replace(nav_block, stub_nav, 1)
+    compile(trimmed, "agent.py", "exec")
+    return trimmed, helper_source.encode("utf-8")
+
+
 def build(reference_zip: bytes) -> tuple[bytes, dict]:
     """Return a deterministic executable candidate and its local provenance."""
     original = reference_zip
@@ -89,15 +140,27 @@ def build(reference_zip: bytes) -> tuple[bytes, dict]:
             raise ValueError("Unexpected members in the reviewed v87 archive")
         before = {name: archive.read(name) for name in MEMBERS}
     after = dict(before)
-    after["agent.py"] = apply(before["agent.py"].decode("utf-8")).encode("utf-8")
+    repaired_source, helper_bytes = _split_helpers_for_size_limit(
+        apply(before["agent.py"].decode("utf-8"))
+    )
+    after["agent.py"] = repaired_source.encode("utf-8")
+    if len(after["agent.py"]) > MAX_SOURCE_FILE_BYTES:
+        raise ValueError(f"Repaired agent.py exceeds 256 KiB ({len(after['agent.py'])} bytes)")
+    output_members = list(MEMBERS)
+    if helper_bytes is not None:
+        if len(helper_bytes) > MAX_SOURCE_FILE_BYTES:
+            raise ValueError(f"{HELPER_MODULE} exceeds 256 KiB ({len(helper_bytes)} bytes)")
+        after[HELPER_MODULE] = helper_bytes
+        output_members.append(HELPER_MODULE)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        for name in MEMBERS:
+        for name in output_members:
             _write(archive, name, after[name])
     candidate = buffer.getvalue()
-    changed = [name for name in MEMBERS if before[name] != after[name]]
-    if changed != ["agent.py"]:
-        raise ValueError("The repair must change only the executable agent.py")
+    changed = [name for name in output_members if before.get(name) != after[name]]
+    expected_changed = ["agent.py"] if helper_bytes is None else ["agent.py", HELPER_MODULE]
+    if changed != expected_changed:
+        raise ValueError("The repair must change only the executable agent.py (and optional helper module)")
     manifest = {
         "schema": 1,
         "repair_id": REPAIR_ID,
@@ -134,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     args.output.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(candidate)) as archive:
         (args.output / "agent.py").write_bytes(archive.read("agent.py"))
+        if HELPER_MODULE in archive.namelist():
+            (args.output / HELPER_MODULE).write_bytes(archive.read(HELPER_MODULE))
     (args.output / "candidate.zip").write_bytes(candidate)
     (args.output / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
