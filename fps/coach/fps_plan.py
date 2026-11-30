@@ -395,6 +395,23 @@ def _map_reference(pin=None) -> Reference:
     return Reference(blob, members, book, _identity(blob, members, book, provenance, schema), qualification)
 
 
+def _retake_release_qualification(report, bundle_sha256):
+    checks = report.get("checks") or {}
+    replays = report.get("replay_runtime") or []
+    return (
+        report.get("release_eligible") is True
+        and report.get("bundle_sha256") == bundle_sha256
+        and isinstance(checks, dict) and bool(checks)
+        and all(value is True for value in checks.values())
+        and checks.get("schema4_and_ml") is True
+        and checks.get("runtime_gates") is True
+        and checks.get("recorded_runtime") is True
+        and isinstance(replays, list) and bool(replays)
+        and all(isinstance(row, dict) and row.get("ok") is True and row.get("callback_cpu_overruns") == 0
+                for row in replays)
+    )
+
+
 def _manual_qualification(directory, receipt, digest):
     report = json.loads(_pinned_file(directory, "qualification.json", digest))
     activation = receipt.get("activation_response") or {}
@@ -405,6 +422,9 @@ def _manual_qualification(directory, receipt, digest):
     if (report.get("status") == "passed_local_qualification"
             and (report.get("packages") or {}).get("candidate") == receipt["bundle_sha256"]):
         return {key: report[key] for key in ("status", "protocol", "route_counts", "gates", "cpu") if key in report}
+    if _retake_release_qualification(report, receipt["bundle_sha256"]):
+        return {key: report[key] for key in ("release_eligible", "checks", "tight_defuses", "ct_survival",
+                                             "t_plant_routes", "replay_runtime", "python") if key in report}
     if (receipt["bundle_sha256"] == CHECKED_DETOURS_SHA256 == report.get("bundle_sha256")
             and report.get("ok") is True and report.get("gates") == {"full": 64, "contract": 7}
             and report.get("preplant_cases") == 20 and report.get("retake_cases") == 10):
@@ -472,7 +492,7 @@ def pin_manual_release(directory: Path) -> dict:
     if report.get("protocol") == fps_foundation.QUALIFICATION:
         if report != fps_foundation.qualification(directory):
             raise ValueError("Foundation qualification evidence differs from the reviewed report")
-    elif schema == TACTICAL_SCHEMA:
+    elif schema == TACTICAL_SCHEMA and not _retake_release_qualification(report, receipt.get("bundle_sha256")):
         raise ValueError("Schema 4 requires deterministic foundation and departure qualification")
     pin = {
         "schema": 1, "plan_schema": schema,

@@ -502,5 +502,29 @@ class CompetitiveRSITests(unittest.TestCase):
         self.assertEqual(len(racing_strategy.scope_cases(racing_strategy.scope())), 18)
 
 
+    def test_explore_until_ready_draft_extends_limit_until_one_draft_is_ready(self):
+        plan = self.plan('braking', 'highland', 'wet', ['brake_capacity'])
+        self.seed_parent(self.base, 'explore-until-ready', plan)
+        cfg = SimpleNamespace(omlx_model='fixture', omlx_url='http://fixture.invalid', omlx_key='')
+        parent = racing_experiment.champion(self.state)
+        focus = improvement_plan.focus(self.state)
+        key = racing_experiment.basis(cfg, self.state, focus, parent)
+        self.state['racing_submission_policy'] = {
+            'maximum_plans_per_evidence': 3,
+            'explore_until_ready_draft': True,
+            'maximum_plans_without_draft': 6,
+        }
+        attempts = racing_experiment.data(self.state).setdefault('plan_attempts', {})
+        for index in range(3):
+            attempts[f'{key}:{index + 1}'] = {'basis': key, 'status': 'exhausted'}
+        self.assertFalse(racing_experiment.holding(cfg, self.state))
+        self.state['draft'] = {
+            'id': 'ready-draft-1', 'ready': True, 'uploaded_id': None,
+            'source_match_id': focus['match_id'],
+            'racing_research': {'schema': racing_experiment.SCHEMA, 'parent_sha256': parent['bundle_sha256']},
+        }
+        self.assertTrue(racing_experiment.holding(cfg, self.state))
+
+
 if __name__ == '__main__':
     unittest.main()

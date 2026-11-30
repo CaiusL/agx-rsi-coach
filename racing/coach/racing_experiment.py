@@ -1068,6 +1068,9 @@ def policy(state):
     margin = cfg.get('promotion_margin', .005)
     shared_contexts = cfg.get('shared_promotion_contexts', 2)
     plans = cfg.get('maximum_plans_per_evidence', 3)
+    plans = max(1, min(10, plans)) if type(plans) is int else 3
+    no_draft_plans = cfg.get('maximum_plans_without_draft', 10)
+    no_draft_plans = max(plans, min(20, no_draft_plans)) if type(no_draft_plans) is int else max(plans, 10)
     simulation_budget = cfg.get('simulation_budget_s', 240)
     trial_games = cfg.get('maximum_trial_games', 6)
     return {'mode': mode if mode in ('balanced', 'explore', 'exploit') else 'balanced',
@@ -1076,7 +1079,9 @@ def policy(state):
             'minimum_comparable_races': max(2, min(10, minimum_races)) if type(minimum_races) is int else 2,
             'promotion_margin': margin if racing_pace.number(margin) and 0 < margin < 1 else .005,
             'maximum_trial_games': max(2, min(24, trial_games)) if type(trial_games) is int else 6,
-            'maximum_plans_per_evidence': max(1, min(10, plans)) if type(plans) is int else 3,
+            'maximum_plans_per_evidence': plans,
+            'explore_until_ready_draft': cfg.get('explore_until_ready_draft', False) is True,
+            'maximum_plans_without_draft': no_draft_plans,
             'simulation_budget_s': simulation_budget if racing_pace.number(simulation_budget) and simulation_budget > 0 else 240,
             'shared_promotion_contexts': max(1, min(18, shared_contexts)) if type(shared_contexts) is int else 2,
             'callback_budget_ms': budget if racing_pace.number(budget) and budget > 0 else None}
@@ -1381,8 +1386,27 @@ def hypothesis_key(plan):
     return racing_validation.sha(json.dumps(concept).encode())
 
 
+def _has_ready_draft(state, focus, parent):
+    match_id = (focus or {}).get('match_id')
+    parent_sha = (parent or {}).get('bundle_sha256')
+    if not match_id or not parent_sha:
+        return False
+    for slot in ('draft', 'next_draft'):
+        draft = state.get(slot) or {}
+        meta = draft.get('racing_research') or {}
+        if (draft.get('ready') is True and draft.get('id') and draft.get('uploaded_id') != draft.get('id')
+                and applies(draft) and not meta.get('restore')
+                and meta.get('parent_sha256') == parent_sha and draft.get('source_match_id') == match_id):
+            return True
+    return False
+
+
 def plan_limit(state, key, *, local_review=False):
-    normal = policy(state)['maximum_plans_per_evidence']
+    settings = policy(state)
+    normal = settings['maximum_plans_per_evidence']
+    if (not local_review and settings['explore_until_ready_draft']
+            and not _has_ready_draft(state, improvement_plan.focus(state), champion(state))):
+        normal = max(normal, settings['maximum_plans_without_draft'])
     # One explicit operator-authorized extra plan, only in the local workspace.
     return normal + int(local_review and state.get('_local_racing_replan_basis') == key)
 
@@ -1564,6 +1588,8 @@ def command(argv):
     settings.add_argument('--promotion-margin', type=float, default=.005)
     settings.add_argument('--maximum-trial-games', type=int, choices=range(2, 25), default=6)
     settings.add_argument('--maximum-plans-per-evidence', type=int, choices=range(1, 11), default=3)
+    settings.add_argument('--explore-until-ready-draft', action='store_true')
+    settings.add_argument('--maximum-plans-without-draft', type=int, choices=range(1, 21), default=10)
     settings.add_argument('--simulation-budget-s', type=float, default=240.)
     review = modes.add_parser('review')
     review.add_argument('candidate', type=Path)
@@ -1614,7 +1640,8 @@ def command(argv):
                 'minimum_remaining_uploads': args.minimum_remaining_uploads,
                 'allow_adverse_exploration': not args.hold_adverse, 'callback_budget_ms': args.callback_budget_ms,
                 **{key: getattr(args, key) for key in ('minimum_comparable_races', 'shared_promotion_contexts',
-                    'promotion_margin', 'maximum_trial_games', 'maximum_plans_per_evidence', 'simulation_budget_s')}}
+                    'promotion_margin', 'maximum_trial_games', 'maximum_plans_per_evidence',
+                    'explore_until_ready_draft', 'maximum_plans_without_draft', 'simulation_budget_s')}}
             loop.save_state('racing', state)
             print(json.dumps(policy(state)))
             return

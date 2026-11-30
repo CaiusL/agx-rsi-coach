@@ -32,7 +32,7 @@ def should_defer(plan, context=None):
             and (context is None or plan.get('context') == context)
             and not fps_plan_lifecycle.retryable_deferral(plan))
 
-PROPOSAL_MAX_TOKENS = 1000
+PROPOSAL_MAX_TOKENS = None
 RECOVERY_MAX_TOKENS = 3000
 DETAILED_EVIDENCE = ('round_situation', 'peek_preaim_plan')
 RECOVERY_CONTRACT = (

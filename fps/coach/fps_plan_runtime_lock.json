@@ -3,13 +3,13 @@
   "plan_schema": 4,
   "agent_id": "7e814cca-e78e-42ba-9fb3-4c351f591a5c",
   "competition_id": "2a97f94f-816a-52b7-b4b8-5925db160245",
-  "bundle_sha256": "b1f4b75736e02c896e7f5da4626edcdd2f6f60ff1b88848540ba58fd6e348b40",
-  "agx_version_id": "e4862b7b-9ee0-43e9-ba53-03edd709e560",
-  "qualified_archive": "state/fps-architecture/trial-86/tactical/candidate.zip",
-  "receipt_sha256": "262495ff80f43d35fd122a2e01862110b638c2f50f061bdec37d1d9b718a30a3",
-  "qualification_sha256": "dee9a54f8a5d9ce0c8dc1987c5d2c580ddf189176eb3f4ca071c6f5e723f4581",
+  "bundle_sha256": "5857e05ad32f814d9a597790eea9ae884d5b3e7b524b43d7da387f08e515c54c",
+  "agx_version_id": "0fc9420b-b4df-4b4d-bf82-ebceb826763d",
+  "qualified_archive": "state/fps-architecture/schema4-repair/retake-release-pin/candidate.zip",
+  "receipt_sha256": "297a2bf40a955a723ffe150dc1a80aad1ccce0c67a68b1e90b1b394acf9f0f29",
+  "qualification_sha256": "4da28e2d9588bea4ee1f467d0d4d643ce2eeefbf001b4fd9117aaaf8b05c91a8",
   "protected_sha256": {
-    "agent.py": "984f9524153b618aa7ba1a0b4abafc5bb75339acc411ecfdb3a3ff4ec6298de4",
+    "agent.py": "64cddd64282b9a46a56d316c95a6bc5539485dae24e50f0139dcc3489eff8e6e",
     "weights/fps_navigation.npz": "431f77a25e535672e1ea959727c2d6f536c449589656c767519fb33d98b6e621",
     "nav_geometry.py": "95fcedd6bf87e6b3cb755451c33bb5ae0b63b3c4191f5c00cb1a98472a1258c3",
     "nav_budget.py": "b429bfa6b18bf91ac874c7c6434a38a2f29b6f78b934df9d88b152404ad6598c",
@@ -19,6 +19,5 @@
     "mirage_detour.py": "d392ef74d25a3421a030ddcad3024d6099789f8bf59678b1c66e72450ddabd22",
     "fps_release_fire_lanes.py": "2addad2e0166147c6e55f4a1ba096f39ea0d3a0370abe00a1ec2dd3620797a0a",
     "ct_ramps.py": "4c6e45a444a6d7035cfa03abad687b03dd59a8bb881af86ad40837bdc7752e2a"
-  },
-  "target_round_at": "2026-11-28T14:00:00+00:00"
+  }
 }
