@@ -91,6 +91,9 @@ def hosted_context(state, focus, reference):
                  'bundle_sha256': provenance['bundle_sha256'],
                  'name': reference.book.get('name')}]
     releases += state.get('release_identities') or []
+    # Match the retained identity sources used by series.played_bundles.
+    # The exact ZIP and protected gameplay members are still checked below.
+    releases += (state.get('counted_series') or {}).get('releases') or []
     selected = next((row for row in releases if identity['version_id'] and identity['source_hash']
                      and row.get('version_id') == identity['version_id']
                      and row.get('bundle_sha256') == identity['source_hash']), None)
@@ -197,7 +200,10 @@ def planning_context(cfg, state):
     reference_sha = pin.get('bundle_sha256') if isinstance(pin, dict) else None
     trace_path = fps_live_budget._verified_release_trace(focus)
     export = [trace.get(key) for key in ('status', 'sha256', 'file_size', 'file_mtime_ns')]
-    releases = hashlib.sha256(json.dumps(state.get('release_identities') or [], sort_keys=True).encode()).hexdigest()
+    releases = hashlib.sha256(json.dumps({
+        'releases': state.get('release_identities') or [],
+        'counted': (state.get('counted_series') or {}).get('releases') or [],
+    }, sort_keys=True).encode()).hexdigest()
     return [SCHEMA, POLICY_VERSION, focus.get('match_id'), trace.get('sha256'), selected.get('bundle_sha256'),
             getattr(cfg, 'llm_provider', None), getattr(cfg, 'omlx_model', None), policy, replay, situation_key,
             fps_peek_preaim_baseline.identity(), fps_ct_hold_baseline.identity(reference_sha), pin,

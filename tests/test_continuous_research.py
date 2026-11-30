@@ -108,8 +108,8 @@ class ContinuousResearchTests(unittest.TestCase):
         value['id']=loop.draft_id(value)
         return value
 
-    def finish(self,game='fps',candidate=None,status='completed'):
-        state=loop.load_state(game);identifier='a'*32;folder=self.root/'research'/identifier
+    def finish(self,game='fps',candidate=None,status='completed',identifier='a'*32):
+        state=loop.load_state(game);folder=self.root/'research'/identifier
         request={'id':identifier,'game':game,'status':'running','session_id':state['session']['id'],
                  'source_match_id':'source','working_id':continuous.working(state)['id'],
                  'result_context':continuous.result_context(state,game)}
@@ -381,6 +381,198 @@ class ContinuousResearchTests(unittest.TestCase):
         self.assertEqual(after['session']['attempts'], 1)
         self.assertEqual(after['research']['last_status'], 'stale_result')
         self.assertNotIn('prompt_budget_block', after['research'])
+
+    def context_failure(self, cfg, identifier):
+        state = loop.load_state('racing')
+        folder = self.finish(game='racing', identifier=identifier)
+        continuous.write(folder/'result.json', {'status': 'context_retrieval', 'seconds': 1,
+            'error': 'Racing context retrieval blocked: source unavailable',
+            'lookup_errors': [{'reference': 'source:missing', 'reason': 'Unknown reference'}],
+            'available_references': ['index:source:1'],
+            'block': continuous.prompt_budget_key(cfg, state)})
+        continuous.collect(self.root)
+        return loop.load_state('racing')
+
+    def test_context_failure_retries_once_then_holds_without_false_strategy_verdict(self):
+        cfg = SimpleNamespace(omlx_model='test', llm_provider='omlx')
+        state = loop.load_state('racing')
+        state['session']['attempts'] = 2
+        state['research'] = {'infrastructure_errors': 7}
+        state['improvement_plan'] = {'schema': 1, 'basis': 'basis', 'created_at': 'created',
+            'source_match_id': 'source', 'status': 'working', 'jobs': [
+                {'id': '1', 'status': 'implementing', 'attempts': 0, 'verdicts': []}]}
+        loop.save_state('racing', state)
+        first = self.context_failure(cfg, 'a' * 32)
+        self.assertEqual(first['research']['status'], 'retrying_context')
+        self.assertEqual(first['session']['attempts'], 1)
+        self.assertEqual(first['research']['infrastructure_errors'], 7)
+        self.assertEqual(first['research']['context_recovery']['failures'], 1)
+        self.assertFalse(continuous.eligible(first, sessions.timestamp(first['research']['last_finished_at']), game='racing'))
+        # Collection is idempotent, including the operational refund.
+        continuous.collect(self.root)
+        self.assertEqual(loop.load_state('racing'), first)
+        second = self.context_failure(cfg, 'b' * 32)
+        self.assertEqual(second['research']['status'], 'blocked_context')
+        self.assertIsNone(second['research']['retry_at'])
+        self.assertEqual(second['session']['attempts'], 0)
+        self.assertEqual(second['session']['no_progress'], 0)
+        self.assertEqual(second['research']['infrastructure_errors'], 7)
+        task = second['improvement_plan']['jobs'][0]
+        self.assertEqual((task['status'], task['attempts'], task['verdicts']), ('blocked_context', 0, []))
+        self.assertEqual(second['draft'], state['draft'])
+        self.assertNotIn('prompt_budget_block', second['research'])
+        self.assertEqual(continuous.research_hold(cfg, 'racing', second)['state'], 'blocked_context')
+        changed = copy.deepcopy(second)
+        changed['B']['last']['training'] = {'status': 'verified', 'sha256': 'new-evidence'}
+        with patch('coach.improvement_plan.holding', return_value=None):
+            self.assertIsNone(continuous.research_hold(cfg, 'racing', changed))
+        continuous.prepare_racing_recovery(changed, continuous.prompt_budget_key(cfg, changed))
+        self.assertNotIn('context_recovery', changed['research'])
+        self.assertNotIn('context_block', changed['research'])
+
+    def test_context_failure_advances_existing_jobs_without_resetting_plan_allowance(self):
+        state = loop.load_state('racing')
+        state['improvement_plan'] = {'basis': 'basis', 'created_at': 'created', 'status': 'working',
+            'jobs': [{'id': '1', 'status': 'implementing', 'attempts': 1, 'verdicts': [{'accepted': False}]},
+                     {'id': '2', 'status': 'queued', 'attempts': 0, 'verdicts': []}]}
+        result = {'block': 'inputs', 'error': 'Unknown reference'}
+        before = copy.deepcopy(state['improvement_plan']['jobs'][0])
+        self.assertEqual(continuous.recover_racing_context(state, result), 30)
+        self.assertEqual(continuous.recover_racing_context(state, result), 0)
+        self.assertEqual(state['research']['status'], 'queued')
+        self.assertEqual(state['improvement_plan']['status'], 'working')
+        self.assertEqual(state['improvement_plan']['jobs'][0]['attempts'], before['attempts'])
+        self.assertEqual(state['improvement_plan']['jobs'][0]['verdicts'], before['verdicts'])
+        self.assertNotIn('context_block', state['research'])
+        continuous.prepare_racing_recovery(state, 'inputs')
+        self.assertEqual(state['research']['context_recovery']['job_id'], '1')
+        self.assertEqual(continuous.recover_racing_context(state, result), 30)
+        self.assertEqual(state['research']['context_recovery']['failures'], 1)
+        self.assertEqual(state['research']['context_recovery']['job_id'], '2')
+
+    def test_context_failure_can_replan_only_inside_existing_admitted_budget(self):
+        from coach import racing_experiment
+        for used in (1, 3):
+            state = loop.load_state('racing')
+            state['racing_research'] = {'champion': {'bundle_sha256': 'parent'}, 'plan_attempts': {
+                str(i): {'basis': 'basis', 'status': 'implement'} for i in range(used)}}
+            state['improvement_plan'] = {'basis': 'basis', 'created_at': 'created',
+                'racing_attempt_id': '0', 'jobs': [{'id': '1', 'status': 'implementing', 'attempts': 0, 'verdicts': []}]}
+            result = {'block': 'inputs', 'error': 'Unknown reference'}
+            continuous.recover_racing_context(state, result)
+            delay = continuous.recover_racing_context(state, result)
+            self.assertEqual(len(state['racing_research']['plan_attempts']), used)
+            self.assertEqual(state['racing_research']['plan_attempts']['0']['status'], 'context_blocked')
+            self.assertEqual(state['research']['status'], 'queued' if used == 1 else 'blocked_context')
+            self.assertEqual(delay, 0 if used == 1 else None)
+            with patch.object(racing_experiment, 'basis', return_value='basis'):
+                self.assertEqual(racing_experiment.holding(SimpleNamespace(), state), used == 3)
+            self.assertNotIn('improvement_plan_generation', state)
+
+    def test_context_failure_before_admission_is_bounded_and_does_not_create_plan_attempts(self):
+        state = {}
+        result = {'block': 'inputs', 'error': 'Need an unavailable source'}
+        self.assertEqual(continuous.recover_racing_context(state, result), 30)
+        self.assertIsNone(continuous.recover_racing_context(state, result))
+        self.assertNotIn('racing_research', state)
+        self.assertNotIn('improvement_plan', state)
+        self.assertEqual(state['research']['status'], 'blocked_context')
+
+    def test_changed_context_result_refunds_without_blocking_new_evidence(self):
+        cfg = SimpleNamespace(omlx_model='test', llm_provider='omlx')
+        state = loop.load_state('racing')
+        state['session']['attempts'] = 1
+        loop.save_state('racing', state)
+        folder = self.finish(game='racing')
+        state['B']['last']['training'] = {'status': 'verified', 'sha256': 'new-evidence'}
+        loop.save_state('racing', state)
+        continuous.write(folder/'result.json', {'status': 'context_retrieval', 'seconds': 1,
+            'error': 'Old missing context', 'block': 'obsolete'})
+        continuous.collect(self.root)
+        after = loop.load_state('racing')
+        self.assertEqual(after['session']['attempts'], 0)
+        self.assertEqual(after['research']['status'], 'queued')
+        self.assertEqual(after['research']['last_status'], 'context_changed')
+        self.assertNotIn('context_recovery', after['research'])
+        self.assertNotIn('context_block', after['research'])
+
+    def test_worker_classifies_context_failure_separately_from_input_overflow(self):
+        from coach import racing_experiment
+        cfg = SimpleNamespace(base_url='test', account_key=lambda *args: 'test', omlx_model='test', llm_provider='omlx')
+        folder = self.finish(game='racing')
+        state = continuous.read(folder/'input.json')
+        state['racing_research'] = {'champion': {'bundle_sha256': 'parent'}}
+        continuous.write(folder/'input.json', state)
+        failure = racing_experiment.RacingContextError('Exact source unavailable',
+            lookup_errors=[{'reference': 'source:missing', 'reason': 'Unknown'}],
+            available_references=['index:source:1'])
+        before = (self.root/'racing.json').read_bytes()
+        with patch('coach.config.load', return_value=cfg), patch('coach.agx.Agx'), \
+             patch.object(loop, 'manual_improve', side_effect=failure), patch.object(loop, 'upload_draft') as publish:
+            continuous.run_worker(folder)
+        result = continuous.read(folder/'result.json')
+        self.assertEqual(result['status'], 'context_retrieval')
+        self.assertEqual(result['lookup_errors'], failure.lookup_errors)
+        self.assertEqual(result['available_references'], ['index:source:1'])
+        self.assertEqual(before, (self.root/'racing.json').read_bytes())
+        publish.assert_not_called()
+
+    def test_current_context_block_survives_restart_and_yields_to_other_game(self):
+        cfg = SimpleNamespace(llm_provider='omlx', omlx_model='test')
+        state = loop.load_state('racing')
+        key = continuous.context_recovery_key(state, continuous.prompt_budget_key(cfg, state))
+        state['research'] = {'status': 'blocked_context', 'context_block': key, 'last_error': 'Missing source'}
+        loop.save_state('racing', state)
+        self.assertTrue(continuous.cached_deferral(cfg, 'racing', loop.load_state('racing')))
+        with patch.object(continuous.subprocess, 'Popen') as spawn:
+            spawn.return_value.pid = 42
+            continuous.start_next(cfg, self.root)
+        self.assertEqual(continuous.job(self.root)['game'], 'fps')
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_current_runtime_hold_yields_to_racing_and_matches_queue(self):
+        cfg = SimpleNamespace(llm_provider='omlx', omlx_model='test')
+        fps = loop.load_state('fps')
+        fps['fps_planning'] = {'decision': 'manual_review', 'report': 'Exact played runtime must be verified.',
+                              'context': fps_plan_workflow.planning_context(cfg, fps)}
+        loop.save_state('fps', fps)
+        states = {game: loop.load_state(game) for game in ('fps', 'racing')}
+        before = copy.deepcopy(states)
+        queue = improvement_queue.view(states, {}, {}, 42, cfg=cfg)
+        rows = {row['game']: row for row in queue['items']}
+        self.assertEqual(rows['fps']['state'], 'manual_review_required')
+        self.assertIsNone(rows['fps']['position'])
+        self.assertEqual(rows['racing']['state'], 'queued')
+        self.assertEqual(states, before)
+        with patch.object(continuous.subprocess, 'Popen') as spawn:
+            spawn.return_value.pid = 42
+            continuous.start_next(cfg, self.root)
+        self.assertEqual(continuous.job(self.root)['game'], 'racing')
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_legacy_session_context_recovery_is_bounded_and_does_not_count_provider_error(self):
+        from coach import racing_experiment
+        cfg = SimpleNamespace(llm_provider='omlx', omlx_model='test')
+        state = loop.load_state('racing')
+        state['session'].pop('continuous_work')
+        before = copy.deepcopy(state['draft'])
+        failure = racing_experiment.RacingContextError('Exact source unavailable')
+        with patch.object(loop, 'load_state', return_value={}), \
+             patch.object(loop, 'refresh_match_evidence'), patch.object(loop, 'watch_manual_game'), \
+             patch.object(loop, 'refresh_racing_draft', return_value=False), \
+             patch.object(loop, 'review_selected_racing_completion', return_value=False), \
+             patch.object(loop, 'manual_improve', side_effect=failure) as model:
+            self.assertIn('Exact source unavailable', loop.session_step(cfg, 'racing', state, None))
+            self.assertEqual(state['session']['status'], 'retrying_context')
+            state['session']['retry_at'] = (self.now - timedelta(seconds=1)).isoformat()
+            loop.session_step(cfg, 'racing', state, None)
+            self.assertEqual(state['session']['status'], 'blocked_context')
+            loop.session_step(cfg, 'racing', state, None)
+            self.assertEqual(model.call_count, 2)
+        self.assertEqual(state['session']['attempts'], 0)
+        self.assertEqual(state['session'].get('infrastructure_errors', 0), 0)
+        self.assertEqual(state['session']['no_progress'], 0)
+        self.assertEqual(state['draft'], before)
 
     def test_data_wait_does_not_consume_error_budget_and_fresh_export_wakes_it(self):
         state=loop.load_state('fps');state['research']={'infrastructure_errors':7}

@@ -61,7 +61,41 @@ def _date(value):
     except (TypeError,ValueError):return None
 
 
-def view(states,activity,pending,coach_pid,now=None,research=None):
+def _research_hold(cfg,game,state):
+    """Use the worker's effective provider and evidence-bound disposition."""
+    from coach import continuous
+    from coach.config import load
+    if cfg.llm_provider == 'unavailable':
+        return {'state':'inference_blocked','reason':'Configure an available model provider to resume research.'}
+    selection=continuous.experiment_provider(STORE.parent,game,state)
+    try:worker_cfg=load(selection=selection) if selection else cfg
+    except ValueError as exc:
+        return {'state':'inference_blocked','reason':str(exc)}
+    return continuous.research_hold(worker_cfg,game,state)
+
+
+def _legacy_context_hold(cfg,game,state,now):
+    """Project only the operational holds honored by the legacy session loop."""
+    if cfg is None or game!='racing':return None
+    session=state.get('session') or {};research=state.get('research') or {}
+    statuses={'blocked_prompt_budget','blocked_context','retrying_context'}
+    if session.get('status') not in statuses and research.get('status') not in statuses:return None
+    from coach import continuous
+    block=continuous.prompt_budget_key(cfg,state)
+    if session.get('prompt_budget_block')==block:
+        return {'state':'blocked_prompt_budget','reason':session.get('last_error') or 'Required Racing context exceeds the prompt budget.'}
+    context_key=continuous.context_recovery_key(state,block)
+    if research.get('context_block')==context_key:
+        return {'state':'blocked_context','reason':research.get('last_error') or 'Required Racing context is unavailable.'}
+    retry=_date(session.get('retry_at'))
+    if (session.get('status')=='retrying_context' and retry and retry>now
+            and (research.get('context_recovery') or {}).get('key')==context_key):
+        return {'state':'retrying_context','not_before_at':retry.isoformat(),
+                'reason':session.get('last_error') or 'Retrying source context before implementation.'}
+    return None
+
+
+def view(states,activity,pending,coach_pid,now=None,research=None,cfg=None):
     now=now or datetime.now(timezone.utc)
     live=activity if coach_pid and activity.get('pid')==coach_pid else {}
     owner=live.get('game') if live.get('kind') in ('improvement','upload') else None
@@ -108,14 +142,23 @@ def view(states,activity,pending,coach_pid,now=None,research=None):
             row.update(state='running',started_at=live.get('started_at'),reason='Improvement cycle is running independently of submission.' if continuous else 'Improvement cycle is running.')
             if row.get('research_stage') == 'mac_validation':
                 row['reason'] = 'Validating the candidate in the Mac simulator.'
-        elif continuous and session.get('enabled') and not pinned and row['plan'] and row['plan']['status'] in ('waiting_evidence','waiting_result'):
-            row.update(state=row['plan']['status'],reason=row['plan']['reason'] or 'Planned work is complete; waiting for new evidence.')
         elif continuous and session.get('enabled') and not pinned:
-            retry=_date((state.get('research') or {}).get('retry_at'))
-            if retry and retry>now:
-                row.update(state='scheduled',not_before_at=retry.isoformat(),reason='Research retry backoff; scheduled submission runs independently.')
+            hold=_research_hold(cfg,game,state) if cfg is not None else None
+            if hold:
+                row.update(state=hold['state'],reason=hold['reason'])
+            elif cfg is None and row['plan'] and row['plan']['status'] in ('waiting_evidence','waiting_result'):
+                row.update(state=row['plan']['status'],reason=row['plan']['reason'] or 'Planned work is complete; waiting for new evidence.')
             else:
-                row.update(state='queued',reason='Ready for research; the submission cutoff does not stop improvement.')
+                research_status=state.get('research') or {}
+                retry=_date(research_status.get('retry_at'))
+                if retry and retry>now:
+                    if research_status.get('status')=='retrying_context':
+                        row.update(state='retrying_context',not_before_at=retry.isoformat(),
+                                   reason=research_status.get('last_error') or 'Retrying source context before implementation.')
+                    else:
+                        row.update(state='scheduled',not_before_at=retry.isoformat(),reason='Research retry backoff; scheduled submission runs independently.')
+                else:
+                    row.update(state='queued',reason='Ready for research; the submission cutoff does not stop improvement.')
         elif owner==game and live.get('kind')=='upload':
             row.update(state='uploading',reason='Publishing the selected draft; improvement is paused.')
         elif request.get('action')=='upload' or (stage=='upload' and not matches_remaining):
@@ -132,6 +175,8 @@ def view(states,activity,pending,coach_pid,now=None,research=None):
             row.update(state='stopped',reason='Improvement session is stopped.')
         elif stage=='complete':
             row.update(state='waiting_result',reason='Next improvement starts after a new played result is recorded.')
+        elif hold := _legacy_context_hold(cfg,game,state,now):
+            row.update(hold)
         elif session.get('status') == 'waiting_evidence':
             planning = state.get('racing_planning' if game == 'racing' else 'fps_planning') or {}
             row.update(state='waiting_evidence',reason=planning.get('reason') or
@@ -150,7 +195,7 @@ def view(states,activity,pending,coach_pid,now=None,research=None):
             elif stage=='stalled' and not session.get('strategy_retry_at'):
                 row.update(state='waiting_retry',reason='The next coach check will schedule a fresh diagnosis.')
             else:row.update(state='queued',reason='Ready for the next improvement cycle.')
-        if not coach_pid and row['state'] in ('queued','scheduled','running','release','uploading'):
+        if not coach_pid and row['state'] in ('queued','scheduled','retrying_context','running','release','uploading'):
             row.update(state='offline',reason='Coach is stopped; no start time is available.')
         rows[game]=row
     eligible=[g for g in dispatch if rows[g]['state']=='queued']

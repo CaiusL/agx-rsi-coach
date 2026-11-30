@@ -723,6 +723,7 @@ def _session_infrastructure_retry(game, state, error, *, evidence_poll=False):
 
 def session_step(cfg, game, state, client):
     """One local cycle, or one immutable scheduled upload. No auto submission mid-cycle."""
+    from coach.racing_experiment import RacingContextError
     session = state['session']
     from coach import upload_control
     control = upload_control.read()
@@ -992,6 +993,8 @@ def session_step(cfg, game, state, client):
         session['status'] = stage; save_state(game, state)
         return f"Session {stage}; selected draft waits for {session['upload_at']}."
     if session.get('retry_at') and now < sessions.timestamp(session['retry_at']):
+        if session.get('status') == 'retrying_context':
+            return f"Waiting for the bounded source-context retry at {session['retry_at']}; experiment budget unchanged."
         return f"Waiting to retry infrastructure at {session['retry_at']}; experiment budget unchanged."
     if session.get('continuous_work'):
         # Newly completed background exports belong to the publisher's state,
@@ -1018,6 +1021,10 @@ def session_step(cfg, game, state, client):
     if (game == 'racing' and session.get('prompt_budget_block')
             and session['prompt_budget_block'] == continuous.prompt_budget_key(cfg, state)):
         return session['last_error']
+    if game == 'racing':
+        continuous.prepare_racing_recovery(state, continuous.prompt_budget_key(cfg, state))
+        if (state.get('research') or {}).get('context_block'):
+            return state['research']['last_error']
     # Both games share a model. The earliest stop time prevents one game blocking the other's release.
     stops = [session['model_stop_at']]
     for other in GAMES:
@@ -1047,6 +1054,14 @@ def session_step(cfg, game, state, client):
         session['status'] = 'settling'
         awareness.stage(game,'release_cutoff',store=STATE/'awareness')
         interrupted = True
+    except RacingContextError as exc:
+        session['attempts'] = max(0, session['attempts'] - 1)
+        delay = continuous.recover_racing_context(state, {
+            'block': continuous.prompt_budget_key(cfg, state), 'error': str(exc),
+            'lookup_errors': exc.lookup_errors, 'available_references': exc.available_references})
+        session.update(status=state['research']['status'], last_error=str(exc))
+        session['retry_at'] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat() if delay is not None else None
+        return str(exc)
     except OmlxPromptBudgetError as exc:
         session['attempts'] = max(0, session['attempts'] - 1)
         session.update(status='blocked_prompt_budget', last_error=str(exc),

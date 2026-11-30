@@ -65,3 +65,36 @@ assert.match(panel, /Official · highland · wet · P4/);
 assert.doesNotMatch(panel, /Official[^·]*P1/);
 assert.match(panel, /Promoted abcdef from 123456/);
 console.log('Racing readiness dashboard passed');
+
+const improveButtons = {racing:element(),fps:element()};
+document.querySelector = selector => {
+  const match = /^\[data-improve="(racing|fps)"\]$/.exec(selector);
+  return match ? improveButtons[match[1]] : null;
+};
+const continuousGame = {session:{enabled:true,continuous_work:true},
+  research:{status:"blocked_prompt_budget",last_error:"Stale prompt error"}};
+for (const state of ["queued","running"]) {
+  elements.racingResearch.children=[];
+  context.testRenderGame("racing",continuousGame,null,{state,reason:"Current runnable work"});
+  assert.equal(elements.racingResearch.hidden,true);
+  assert.doesNotMatch(flatten(elements.racingResearch),/Stale prompt error/);
+}
+for (const [state,label] of [["blocked_context","Source context blocked"],["blocked_prompt_budget","Prompt budget blocked"],
+  ["retrying_context","Source context retry scheduled"]]) {
+  elements.racingResearch.children=[];
+  context.testRenderGame("racing",continuousGame,null,{state,reason:"Current source window unavailable"});
+  assert.equal(improveButtons.racing.textContent,label);
+  assert.equal(improveButtons.racing.title,"Current source window unavailable");
+  assert.match(flatten(elements.racingResearch),/Current source window unavailable/);
+  assert.doesNotMatch(flatten(elements.racingResearch),/Stale prompt error/);
+}
+context.testRenderGame("fps",continuousGame,null,{state:"manual_review_required",reason:"Verify the played package against the protected runtime"});
+assert.equal(improveButtons.fps.textContent,"Runtime review required");
+assert.match(improveButtons.fps.title,/played package/);
+for (const [status,label] of [["blocked_context","Source context blocked"],["blocked_prompt_budget","Prompt budget blocked"],
+  ["retrying_context","Source context retry scheduled"]]) {
+  context.testRenderGame("racing",{session:{enabled:true,status}});
+  assert.equal(improveButtons.racing.textContent,label);
+  assert.equal(improveButtons.racing.title,"");
+}
+console.log('Current research holds override stale dashboard metadata');

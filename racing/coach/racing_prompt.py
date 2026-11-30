@@ -141,14 +141,17 @@ def setup_messages(book, report, ledger):
     ]
 
 
+RETRIEVAL_VERSION = 'racing-context-v2'
 RETRIEVAL_RULE = (
     'Need context? Return ONLY {"decision":"inspect","references":["source:NAME"]} (1-4 refs). '
     'List source via index:source:1, find literal symbols via search:source:TERM, read exact lines via '
     'range:NAME:START-END (1-based, up to 60 lines/3000 bytes), or use listed source parts. '
     'Read-only archive, not filesystem tools; only planned names may be edited. '
-    'Use index:official:1, index:experiments:1, race:ID:FIELD, experiment:ID:functional, '
-    'simulation:ID or champion:strategy for evidence. Respect context_lookups_remaining; '
-    'request new detail, not repeats. Return the required final JSON when sufficient.'
+    'Use index:official:1, index:experiments:1 or champion:strategy for evidence. '
+    'current_race_reference identifies the current record; append :fields to list its concrete field references. '
+    'Copy evidence references from the catalogs, rather than inventing field names. '
+    'Respect context_lookups_remaining; request new detail, not repeats. '
+    'At zero lookups return the required final JSON, or need_evidence with a concrete reason.'
 )
 PACK_FRACTIONS = (.90, .75, .55, 0)
 
@@ -300,6 +303,27 @@ def adverse_summary(performance, track=None, weather=None):
                      'after': fields(relevant.get('after') or {}, 'end', 'completed_laps')}}
 
 
+def register_race(lookup, row):
+    """Expose fields already present in this authorized record, with bounded catalogs."""
+    ref = f"race:{row['match_id']}"
+    lookup[ref] = row
+    entries = []
+    for name, value in sorted(row.items()):
+        if not isinstance(name, str) or re.fullmatch(r'[A-Za-z_]\w*', name, re.ASCII) is None:
+            continue
+        field_ref = f'{ref}:{name}'
+        lookup[field_ref] = value
+        entries.append((field_ref, {'type': type(value).__name__}))
+    for offset in range(0, max(1, len(entries)), 12):
+        page = offset // 12 + 1
+        catalog_ref = f'{ref}:fields' + (f':{page}' if page > 1 else '')
+        lookup[catalog_ref] = {
+            'entries': dict(entries[offset:offset + 12]),
+            'next': f'{ref}:fields:{page + 1}' if len(entries) > offset + 12 else None,
+        }
+    return ref
+
+
 def evidence_records(research, track, weather, parent_sha, *, current=None):
     """Provide compact nearby records plus a lookup for deeper retained evidence."""
     optional_items, lookup, adverse = [], {}, {}
@@ -311,12 +335,8 @@ def evidence_records(research, track, weather, parent_sha, *, current=None):
         optional_items.append((relevance(row, track, weather, parent_sha), (section, ref, value)))
 
     for row in official:
-        ref = f"race:{row['match_id']}"
         # Use the separately catalogued simulation history rather than duplicating it in each race.
-        lookup[ref] = row
-        for section in ('pit_timeline', 'pace_comparison', 'lap_segments', 'race_telemetry', 'own_incident_events'):
-            if row.get(section):
-                lookup[f'{ref}:{section}'] = row[section]
+        ref = register_race(lookup, row)
         if row['match_id'] != current:
             add('official_history', ref, official_summary(row), row)
             indexes['official'][ref] = fields(row, 'track', 'weather', 'race_status', 'date')
@@ -426,27 +446,52 @@ def _source_search(term, lookup):
     return {'query': term, 'hits': hits, 'truncated': False}
 
 
-def resolve_references(references, lookup):
-    """Resolve known evidence or bounded source queries; never open user paths."""
+def available_references(lookup, reference=''):
+    """Return real discovery references, without exposing unrelated paths or records."""
+    if isinstance(reference, str) and reference.startswith('race:'):
+        race = ':'.join(reference.split(':')[:2])
+        if race + ':fields' in lookup:
+            return [race + ':fields']
+    return [ref for ref in ('index:source:1', 'index:official:1', 'index:experiments:1', 'champion:strategy')
+            if ref in lookup]
+
+
+def resolve_requests(references, lookup):
+    """Resolve each authorized reference independently; a bad sibling loses no data."""
     if not isinstance(references, list) or not 1 <= len(references) <= 4:
-        return None
-    details = {}
+        return {}, [{'reason': 'Use a list of 1-4 references.', 'available': available_references(lookup)}]
+    details, errors = {}, []
     for ref in references:
         if not isinstance(ref, str) or len(ref) > 100 or not ref.isprintable():
-            return None
+            errors.append({'reason': 'Use a printable reference of at most 100 characters.',
+                           'available': available_references(lookup)})
+            continue
         if ref.startswith('source:Driver.'):
             ref = 'source:' + ref.removeprefix('source:Driver.')
         elif ref.startswith('range:Driver.'):
             ref = 'range:' + ref.removeprefix('range:Driver.')
+        # Older instructions used FIELD as a placeholder. Treat that spelling
+        # as discovery, never as an invented race field or filesystem path.
+        if ref.startswith('race:') and ref.endswith(':FIELD') and ref[:-5] + 'fields' in lookup:
+            ref = ref[:-5] + 'fields'
         if ref in lookup:
-            value = lookup[ref]
+            details[ref] = lookup[ref]  # False, zero and null are valid evidence.
+            continue
         elif ref.startswith('range:'):
             value = _source_range(ref, lookup)
         elif ref.startswith('search:source:'):
             value = _source_search(ref.removeprefix('search:source:'), lookup)
         else:
-            return None
+            value = None
         if value is None:
-            return None
-        details[ref] = value
-    return details
+            errors.append({'reference': ref, 'reason': 'Unknown or invalid reference; use a listed ref or smaller range.',
+                           'available': available_references(lookup, ref)})
+        else:
+            details[ref] = value
+    return details, errors
+
+
+def resolve_references(references, lookup):
+    """Strict compatibility wrapper for callers that require the whole request."""
+    details, errors = resolve_requests(references, lookup)
+    return None if errors else details

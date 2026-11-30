@@ -312,10 +312,15 @@ def test_invalid_reference_has_one_bounded_correction():
 def test_repeated_lookup_is_operational_block_not_candidate_rejection():
     reply = {'decision': 'inspect', 'references': ['source:at']}
     with patch.object(racing_experiment, 'chat_json', return_value=reply) as provider:
-        with pytest.raises(racing_experiment.RacingContextError, match='already'):
+        with pytest.raises(racing_experiment.RacingContextError, match='allowance exhausted') as failure:
             racing_experiment._ask(config(), 'racing · test', 'Rules', {}, [],
                                    {'source:at': 'def at(self):\n    return 1'}, 3000, lookup_limit=4)
-    assert provider.call_count == 3
+    assert provider.call_count == 5
+    assert packet(provider.call_args_list[-1])['context_lookups_remaining'] == 0
+    assert 'already present' in failure.value.lookup_errors[0]['reason']
+    assert not isinstance(failure.value, omlx.OmlxPromptBudgetError)
+    assert isinstance(failure.value, omlx.OmlxTransportError)
+    assert failure.value.retryable is False
 
 
 def test_overlarge_requested_detail_can_be_narrowed_without_dropping_prior_context():
@@ -332,3 +337,131 @@ def test_overlarge_requested_detail_can_be_narrowed_without_dropping_prior_conte
     assert all(packet(call)['champion'] == 'exact' for call in provider.call_args_list)
     assert all(racing_prompt.prompt_usage(cfg, call.args[2], 3000)['wire_bytes'] <= 24000
                for call in provider.call_args_list)
+
+
+def test_race_fields_discover_actual_values_including_false_zero_and_null():
+    row = {'match_id': 'current', 'track': 'highland', 'complete': False,
+           'damage': 0, 'race_time_s': None, 'field': []}
+    _, lookup, _ = racing_prompt.evidence_records({'official': {'current': row}}, None, None, None,
+                                                  current='current')
+    details, errors = racing_prompt.resolve_requests(
+        ['race:current:track', 'race:current:complete', 'race:current:damage', 'race:current:race_time_s'], lookup)
+    assert errors == []
+    assert details == {'race:current:track': 'highland', 'race:current:complete': False,
+                       'race:current:damage': 0, 'race:current:race_time_s': None}
+    fields = racing_prompt.resolve_references(['race:current:FIELD'], lookup)['race:current:fields']
+    assert set(fields['entries']) == {f'race:current:{key}' for key in row}
+    assert fields['entries']['race:current:race_time_s']['type'] == 'NoneType'
+    assert racing_prompt.resolve_references(['race:current:field'], lookup)['race:current:field'] == []
+
+
+def test_actual_failed_lookup_sequence_reaches_authoring_without_losing_catalog():
+    identifier = '2a0369ec-9b01-40ef-ad33-b34807bba467'
+    row = {'match_id': identifier, 'track': 'highland', 'weather': 'saturated', 'pit_stops': []}
+    _, lookup, _ = racing_prompt.evidence_records({'official': {identifier: row}}, None, None, None,
+                                                  current=identifier)
+    _, sources = racing_prompt.source_records({'pit': 'def pit(self):\n    return None'})
+    lookup.update(sources)
+    replies = [
+        {'decision': 'inspect', 'references': ['index:official:1', f'race:{identifier}:track']},
+        {'decision': 'inspect', 'references': ['source:pit:1']},
+        {'decision': 'inspect', 'references': [f'race:{identifier}:FIELD']},
+        {'name': 'pit-window', 'parameters': {'stops': []}},
+    ]
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        result = racing_experiment._ask(config(), 'racing · test', 'Rules',
+            {'current_race_reference': f'race:{identifier}'}, [], lookup, 3000, lookup_limit=4)
+    assert result == replies[-1]
+    retained = packet(provider.call_args_list[-1])['requested_detail']
+    assert retained['index:official:1'] == lookup['index:official:1']
+    assert retained[f'race:{identifier}:track'] == 'highland'
+    assert retained['source:pit:1'] == sources['source:pit:1']
+    assert retained[f'race:{identifier}:fields']['entries'][f'race:{identifier}:pit_stops']['type'] == 'list'
+    assert all('context_lookup_error' not in packet(call) for call in provider.call_args_list)
+
+
+def test_mixed_valid_invalid_references_keep_valid_sibling_and_concrete_discovery():
+    lookup = {}
+    racing_prompt.register_race(lookup, {'match_id': 'current', 'track': 'highland'})
+    replies = [
+        {'decision': 'inspect', 'references': ['race:current:track', 'race:current:missing']},
+        {'decision': 'no_change', 'reason': 'A concrete result'},
+    ]
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        racing_experiment._ask(config(), 'racing · test', 'Rules', {}, [], lookup, 3000)
+    followup = packet(provider.call_args_list[-1])
+    assert followup['requested_detail'] == {'race:current:track': 'highland'}
+    assert followup['context_lookup_errors'][0]['reference'] == 'race:current:missing'
+    assert followup['context_lookup_errors'][0]['available'] == ['race:current:fields']
+    details, errors = racing_prompt.resolve_requests(['race:current:track', None], lookup)
+    assert details == {'race:current:track': 'highland'} and len(errors) == 1
+
+
+def test_oversized_utf8_sibling_preserves_prior_detail_and_fitting_sibling():
+    lookup = {'source:first': 'def first(self):\n    return 1',
+              'source:large': '雨' * 10000, 'source:last': 'def last(self):\n    return 2'}
+    replies = [
+        {'decision': 'inspect', 'references': ['source:first']},
+        {'decision': 'inspect', 'references': ['source:large', 'source:last']},
+        {'decision': 'no_change', 'reason': 'The bounded source is sufficient'},
+    ]
+    cfg = config()
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        racing_experiment._ask(cfg, 'racing · test', 'Rules', {'champion': 'exact'}, [], lookup, 3000)
+    final = packet(provider.call_args_list[-1])
+    assert final['requested_detail'] == {key: lookup[key] for key in ('source:first', 'source:last')}
+    assert final['context_lookups_remaining'] == 0
+    assert final['context_lookup_errors'][0]['reference'] == 'source:large'
+    assert all(racing_prompt.prompt_usage(cfg, call.args[2], 3000)['wire_bytes'] <= 24000
+               for call in provider.call_args_list)
+
+
+def test_two_invalid_lookups_still_get_the_bounded_final_answer_turn():
+    replies = [{'decision': 'inspect', 'references': ['unknown:one']},
+               {'decision': 'inspect', 'references': ['unknown:two']},
+               {'decision': 'need_evidence', 'reason': 'No supplied record answers this question'}]
+    with patch.object(racing_experiment, 'chat_json', side_effect=replies) as provider:
+        result = racing_experiment._ask(config(), 'racing · test', 'Rules', {}, [], {}, 3000)
+    assert result == replies[-1]
+    assert provider.call_count == 3
+    assert packet(provider.call_args_list[-1])['context_lookups_remaining'] == 0
+
+
+def test_worker_context_feedback_is_bounded_and_missing_source_is_not_authorship_rejection():
+    parent = {'bundle_sha256': 'a' * 64, 'id': 'exact-champion',
+              'code': racing_driver.snapshot(loop.runtime_code('racing'), racing_driver.baseline()),
+              'strategy': seed('racing')}
+    plan = {'methods': ['pit'], 'parameters': []}
+    failure = {'error': 'missing evidence ' * 100,
+               'lookup_errors': [{'reference': 'source:unknown', 'reason': 'not found ' * 100}] * 10,
+               'available_references': ['index:source:1'] * 20}
+    state = {'research': {'context_recovery': failure}}
+    diagnosis, diagnosis_options, _ = racing_experiment.diagnosis_context(state, {}, parent)
+    _, required, options, _ = racing_experiment.implementation_context(parent, plan, [], state, {})
+    assert 'previous_context_failure' not in required and 'previous_context_failure' not in diagnosis
+    summary = {key: value for section, key, value in options if section == 'previous_context_failure'}
+    assert summary == {key: value for section, key, value in diagnosis_options if section == 'previous_context_failure'}
+    assert len(summary['error']) <= 400 and len(summary['lookup_errors']) == 4
+    assert all(len(item['reason']) <= 160 for item in summary['lookup_errors'])
+    assert len(summary['available_references']) == 8
+    with patch.object(racing_experiment, 'chat_json',
+                      return_value={'decision': 'need_evidence', 'reason': 'Missing exact source'}) as provider:
+        with pytest.raises(racing_experiment.RacingContextError, match='Missing exact source'):
+            racing_experiment._implementation(config(), parent, plan, [], state, {})
+    assert packet(provider.call_args)['previous_context_failure'] == summary
+
+    # A retry with nearly full mandatory context must still reach the provider;
+    # omitting optional feedback is preferable to a new hard budget block.
+    cfg = config()
+    near_cap = {'champion': 'exact', 'padding': '', 'context_lookups_remaining': 2}
+    instructions = 'Rules ' + racing_prompt.RETRIEVAL_RULE
+    request = racing_prompt.pack(cfg, instructions, near_cap, [], 3000, fraction=0)
+    remaining = cfg.racing_prompt_byte_limit - racing_prompt.prompt_usage(cfg, request, 3000)['wire_bytes']
+    near_cap['padding'] = 'x' * (remaining - 32)
+    with patch.object(racing_experiment, 'chat_json', return_value={'name': 'bounded'}) as provider:
+        result = racing_experiment._ask(cfg, 'racing · test', 'Rules', near_cap, options, {}, 3000)
+    assert result == {'name': 'bounded'}
+    sent = packet(provider.call_args)
+    assert sent['padding'] == near_cap['padding']
+    assert 'previous_context_failure' not in sent
+    assert racing_prompt.prompt_usage(cfg, provider.call_args.args[2], 3000)['wire_bytes'] <= 24000

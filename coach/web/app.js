@@ -310,14 +310,14 @@
     return html;
   }
 
-  function renderRacingResearch(game) {
+  function renderRacingResearch(game, queue) {
     const panel = $("racingResearch");
     if (!panel) return;
     const research = game.racing_research;
-    const budgetBlock = game.research?.status === "blocked_prompt_budget" ? game.research.last_error : null;
-    panel.hidden = !research && !budgetBlock;
+    const contextReason = ["blocked_prompt_budget", "blocked_context", "retrying_context", "inference_blocked"].includes(queue?.state) ? queue.reason : null;
+    panel.hidden = !research && !contextReason;
     panel.textContent = "";
-    if (!research && !budgetBlock) return;
+    if (!research && !contextReason) return;
     const hash = value => value?.slice(0, 12) || "unavailable";
     const verdict = value => (value || "unknown").replaceAll("_", " ");
     const line = (text, tag = "p", parent = panel) => {
@@ -327,7 +327,7 @@
       return node;
     };
     line("Racing research", "h4");
-    if (budgetBlock) line(budgetBlock);
+    if (contextReason) line(contextReason);
     if (!research) return;
     if (research.champion?.id) line(`Champion ${research.champion.name} · ${hash(research.champion.bundle_sha256)} · ${verdict(research.champion.verdict)}`);
     if (research.active?.id) line(`Active ${research.active.name} · ${hash(research.active.bundle_sha256)}`);
@@ -465,12 +465,18 @@
     const directRound = g.round_authority?.author === "codex" && Date.now() < new Date(g.round_authority.round_at).getTime();
     if (impBtn) {
       impBtn.disabled = monitoring || directRound || !!session?.enabled || !!g.manual_pending || !!g.manual_running || !!g.busy;
-      const sessionLabels = { stalled: "Paused · no progress", uploaded: "Waiting for result", ready: "Ready for release", retrying_data: "Retrying data", missed_window: "Waiting for next round", cadence_skipped: "Waiting for result", waiting_upload_cadence: "Waiting for completed matches", waiting_evidence: "Awaiting evidence", waiting_no_change: "No change justified", manual_review_required: "Manual review required", duplicate_hypothesis: "Duplicate hypothesis", hypothesis_rejected: "Hypothesis rejected", research_budget_exhausted: "Research budget spent", monitoring_only: "Research paused", inference_blocked: "Model inference blocked", match_failed_review: "Match needs review", release_preflight: "Checking release", retrying_preflight: "Retrying release checks", confirmation_required: "Check AGX confirmation" };
+      impBtn.title = "";
+      const sessionLabels = { retrying_context: "Source context retry scheduled", blocked_context: "Source context blocked", blocked_prompt_budget: "Prompt budget blocked",
+        stalled: "Paused · no progress", uploaded: "Waiting for result", ready: "Ready for release", retrying_data: "Retrying data", missed_window: "Waiting for next round", cadence_skipped: "Waiting for result", waiting_upload_cadence: "Waiting for completed matches", waiting_evidence: "Awaiting evidence", waiting_no_change: "No change justified", manual_review_required: "Manual review required", duplicate_hypothesis: "Duplicate hypothesis", hypothesis_rejected: "Hypothesis rejected", research_budget_exhausted: "Research budget spent", monitoring_only: "Research paused", inference_blocked: "Model inference blocked", match_failed_review: "Match needs review", release_preflight: "Checking release", retrying_preflight: "Retrying release checks", confirmation_required: "Check AGX confirmation" };
       impBtn.textContent = session?.enabled ? sessionLabels[session.status] || "Session running" : g.manual_pending ? "Queued…" : (g.manual_running || g.busy) ? "Working…" : "Run sim + improve";
       if (session?.enabled && session.continuous_work) {
-        const researchLabels = { running: "Research running", scheduled: "Research retry scheduled", waiting_evidence: "Awaiting evidence", waiting_result: "Awaiting result", offline: "Coach offline" };
+        const researchLabels = { running: "Research running", scheduled: "Research retry scheduled", retrying_context: "Source context retry scheduled",
+          blocked_prompt_budget: "Prompt budget blocked", blocked_context: "Source context blocked", manual_review_required: "Runtime review required",
+          waiting_no_change: "No change justified", research_budget_exhausted: "Research allowance spent", inference_blocked: "Model inference blocked",
+          waiting_evidence: "Awaiting evidence", waiting_result: "Awaiting result", offline: "Coach offline" };
         impBtn.textContent = queue?.state === "running" && queue.research_stage === "mac_validation"
           ? "Mac sim running" : researchLabels[queue?.state] || "Research enabled";
+        impBtn.title = queue?.reason || "";
       }
       if (directRound) impBtn.textContent = "Codex-only round";
       if (monitoring) {
@@ -526,7 +532,7 @@
       qualityStatus.hidden = !quality;
       if (quality) qualityStatus.textContent = `Code quality: ${quality.status} · ${nf.format(quality.lines)} lines / ${(quality.bytes / 1024).toFixed(1)} KiB · review every ${quality.interval} completed matches · ${quality.matches_until_review ? `${quality.matches_until_review} matches until review` : "review due at next improvement"}${quality.summary ? ` · ${quality.summary}` : ""}${quality.retry_at ? ` · retry after ${localFromZ(quality.retry_at)}` : ""}`;
     }
-    if (game === "racing") renderRacingResearch(g);
+    if (game === "racing") renderRacingResearch(g, queue);
     const mlStatus = $(game + "MlStatus");
     if (mlStatus) {
       const ml = g.ml_adviser;

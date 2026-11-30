@@ -576,7 +576,10 @@ def board() -> dict:
     coach_pid=_coach_pid()
     pending={game:manual_jobs.read(STATE/f'manual_improve_{game}.json') for game in ('fps','racing')}
     from coach import continuous
-    queue=improvement_queue.view(states,improvement_queue.read(),pending,coach_pid,research=continuous.view(STATE))
+    try:research_cfg=load()
+    except ValueError:research_cfg=_ui_cfg or load_service()
+    queue=improvement_queue.view(states,improvement_queue.read(),pending,coach_pid,
+                                 research=continuous.view(STATE),cfg=research_cfg)
     monitor = upload_control.monitoring_only()
     return {
         "at": time.time(),

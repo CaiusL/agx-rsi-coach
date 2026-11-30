@@ -275,7 +275,7 @@ def collect(store):
                      state.get('improvement_plan_generation',0)!=current.get('plan_generation',0) or
                      result_context(state,game)!=original_context)
     stale=(not session.get('enabled') or working(state).get('id')!=current.get('working_id'))
-    if result.get('status') == 'prompt_budget' and session.get('id') == current.get('session_id'):
+    if result.get('status') in ('prompt_budget', 'context_retrieval') and session.get('id') == current.get('session_id'):
         session['attempts'] = max(0, session.get('attempts', 0) - 1)
     research.update(last_applied_job=current['id'],last_finished_at=datetime.now(timezone.utc).isoformat(),
                     last_status='stale_result' if stale else result.get('status'))
@@ -367,6 +367,8 @@ def collect(store):
                     if key in candidate:target[key]=candidate[key]
             research['last_error']=None
             research['infrastructure_errors']=0
+            research.pop('context_recovery', None)
+            research.pop('context_block', None)
             research.pop('waiting_evidence_version',None)
             delay=30 if accepted else 0 if changed_context else min(600,60*2**min(session.get('no_progress',0),3))
             plan = state.get('improvement_plan') or {}
@@ -405,6 +407,14 @@ def collect(store):
                 research['last_error'] = result['error']
                 research['prompt_budget_block'] = result['block']
             delay = 0
+        elif result.get('status') == 'context_retrieval':
+            if changed_context:
+                research.pop('context_recovery', None)
+                research.pop('context_block', None)
+                research.update(last_status='context_changed', last_error=None, status='queued')
+                delay = 0
+            else:
+                delay = recover_racing_context(state, result)
         elif result.get('status')=='waiting_evidence':
             if changed_context:
                 # Latest-only retention may remove an old job's trace while
@@ -420,9 +430,11 @@ def collect(store):
             research['last_error']=str(result.get('error') or 'Research result unavailable')[:1000]
             research['infrastructure_errors']=research.get('infrastructure_errors',0)+1
             delay=min(300,30*2**min(research['infrastructure_errors']-1,4))
-        research['retry_at']=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
+        research['retry_at']=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat() if delay is not None else None
         if result.get('status') == 'prompt_budget':
             research['status'] = 'blocked_prompt_budget' if not changed_context else 'queued'
+        elif result.get('status') == 'context_retrieval':
+            research.pop('prompt_budget_block', None)
         else:
             research.pop('prompt_budget_block', None)
             research['status']=('queued' if result.get('status') in ('completed','yielded') or
@@ -471,7 +483,66 @@ def prompt_budget_key(cfg, state):
     ], sort_keys=True).encode()).hexdigest()
 
 
-def cached_deferral(cfg,game,state):
+def context_recovery_key(state, block):
+    """Bind retrieval recovery to the exact inputs and admitted job, not a timer."""
+    from coach import improvement_plan
+    plan = state.get('improvement_plan') or {}
+    task = improvement_plan.current(plan) or {}
+    return hashlib.sha256(json.dumps([block, plan.get('basis'), plan.get('created_at'),
+        task.get('id'), task.get('attempts')], sort_keys=True).encode()).hexdigest()
+
+
+def prepare_racing_recovery(state, block):
+    """Drop obsolete operational holds without changing research evidence or budgets."""
+    research = state.get('research') or {}
+    key = context_recovery_key(state, block)
+    if (research.get('context_recovery') or {}).get('block') != block:
+        research.pop('context_recovery', None)
+    if research.get('context_block') != key:
+        research.pop('context_block', None)
+    if research.get('prompt_budget_block') != block:
+        research.pop('prompt_budget_block', None)
+
+
+def recover_racing_context(state, result):
+    """Retry once with feedback, then advance existing work without a false verdict."""
+    from coach import improvement_plan, racing_experiment
+    research = state.setdefault('research', {})
+    key = context_recovery_key(state, result['block'])
+    previous = research.get('context_recovery') or {}
+    failures = previous.get('failures', 0) + 1 if previous.get('key') == key else 1
+    plan = state.get('improvement_plan') or {}
+    task = improvement_plan.current(plan)
+    failure = {'key': key, 'block': result['block'], 'failures': failures, 'job_id': task.get('id') if task else None,
+               'at': datetime.now(timezone.utc).isoformat(), 'error': str(result['error'])[:1000],
+               'lookup_errors': (result.get('lookup_errors') or [])[:4],
+               'available_references': (result.get('available_references') or [])[:8]}
+    research.update(context_recovery=failure, last_error=failure['error'])
+    research.pop('context_block', None)
+    if failures < 2:
+        research['status'] = 'retrying_context'
+        return 30
+    if task:
+        task.update(status='blocked_context', stage='context', context_failure=failure)
+        plan['updated_at'] = failure['at']
+        if improvement_plan.current(plan):
+            plan.update(status='working', reason=None)
+            research['status'] = 'queued'
+            return 0
+        plan.update(status='waiting_result', reason='Source context could not be resolved; no candidate was evaluated.')
+        ledger = (state.get('racing_research') or {}).get('plan_attempts', {})
+        if admission := ledger.get(plan.get('racing_attempt_id')):
+            admission.update(status='context_blocked', error=failure['error'])
+        used = sum(row.get('basis') == plan.get('basis') for row in ledger.values())
+        if (racing_experiment.ready(state) and plan.get('racing_attempt_id') in ledger
+                and used < racing_experiment.plan_limit(state, plan.get('basis'))):
+            research['status'] = 'queued'
+            return 0
+    research.update(status='blocked_context', context_block=context_recovery_key(state, result['block']))
+    return None
+
+
+def _cached_deferral(cfg,game,state):
     """Honor the same evidence-bound hold as the publisher, including next drafts."""
     from coach import loop, improvement_plan
     if game=='fps':
@@ -480,6 +551,9 @@ def cached_deferral(cfg,game,state):
     from coach import racing_experiment
     research = state.get('research') or {}
     if research.get('prompt_budget_block') and research['prompt_budget_block'] == prompt_budget_key(cfg, state):
+        return True
+    if (research.get('context_block')
+            and research['context_block'] == context_recovery_key(state, prompt_budget_key(cfg, state))):
         return True
     if racing_experiment.ready(state):
         return racing_experiment.holding(cfg, state)
@@ -522,6 +596,40 @@ def cached_deferral(cfg,game,state):
     focus=target
     view={**state,'draft':working(state),'_candidate_focus':focus}
     return plan.get('context')==loop.racing_evidence_key(cfg,view,focus) and not loop.racing_completion_review_needed(view)
+
+
+def research_hold(cfg, game, state):
+    """Read-only scheduler disposition, also used by the dashboard."""
+    if not _cached_deferral(cfg, game, state):
+        return None
+    if game == 'fps':
+        plan = state.get('fps_planning') or {}
+        statuses = {'manual_review': 'manual_review_required', 'no_change': 'waiting_no_change',
+                    'budget_exhausted': 'research_budget_exhausted', 'inference_blocked': 'inference_blocked'}
+        return {'state': statuses.get(plan.get('decision'), 'waiting_evidence'),
+                'reason': plan.get('report') or plan.get('reason') or 'Waiting for new verified FPS evidence.'}
+    from coach import improvement_plan, racing_experiment
+    research = state.get('research') or {}
+    block = prompt_budget_key(cfg, state)
+    if research.get('prompt_budget_block') == block:
+        return {'state': 'blocked_prompt_budget', 'reason': research.get('last_error') or 'Required Racing context exceeds the prompt budget.'}
+    if research.get('context_block') == context_recovery_key(state, block):
+        return {'state': 'blocked_context', 'reason': research.get('last_error') or 'Required Racing context is unavailable.'}
+    if racing_experiment.ready(state):
+        parent = racing_experiment.champion(state)
+        key = racing_experiment.basis(cfg, state, improvement_plan.focus(state), parent)
+        plan = improvement_plan.matching(state, key) or {}
+        if plan.get('status') == 'waiting_evidence':
+            return {'state': 'waiting_no_change' if plan.get('diagnosis', {}).get('decision') == 'no_change' else 'waiting_evidence',
+                    'reason': plan.get('reason') or 'Waiting for new verified Racing evidence.'}
+        return {'state': 'research_budget_exhausted', 'reason': 'The plan allowance for this Racing evidence is exhausted. New evidence or an explicit replan is required.'}
+    plan = improvement_plan.view(state) or state.get('racing_planning') or {}
+    return {'state': 'waiting_result' if plan.get('status') == 'waiting_result' else 'waiting_evidence',
+            'reason': plan.get('reason') or 'Waiting for the current Racing experiment result or new evidence.'}
+
+
+def cached_deferral(cfg, game, state):
+    return research_hold(cfg, game, state) is not None
 
 
 def experiment_provider(store,game,state):
@@ -574,6 +682,8 @@ def start_next(cfg,store):
     if game=='racing':
         request['target_match_id']=target.get('match_id')
         request['prompt_budget_key'] = prompt_budget_key(worker_cfg, state)
+        for value in (state, work):
+            prepare_racing_recovery(value, request['prompt_budget_key'])
     write(folder/'input.json',work);write(Path(store)/'research/job.json',request)
     output=(folder/'worker.out').open('ab',buffering=0)
     try:
@@ -586,12 +696,13 @@ def start_next(cfg,store):
     request['pid']=_child.pid;request['status']='running';write(Path(store)/'research/job.json',request)
     session['attempts']=session.get('attempts',0)+1
     state['research']={**state.get('research',{}),'status':'running','job_id':identifier,'started_at':request['started_at']}
+    state['research'].pop('yield_reason', None)
     loop.save_state(game,state)
 
 
 def run_worker(folder):
     """No canonical state writes, no scheduled upload and no release-time alarm."""
-    from coach import loop
+    from coach import loop, racing_experiment
     from coach import upload_control
     from coach.config import load, worker_provider
     from coach.agx import Agx
@@ -609,7 +720,6 @@ def run_worker(folder):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         try:
             cfg=load();client=Agx(cfg.base_url,cfg.account_key(game,'A'))
-            from coach import racing_experiment
             evidence_driven = game == 'racing' and racing_experiment.ready(state)
             if game=='racing' and not evidence_driven:
                 from coach import racing_evaluation, racing_mac, racing_reference
@@ -623,6 +733,10 @@ def run_worker(folder):
             else:loop.manual_improve(cfg,game,state,client,request_id=current['id'],
                                     baseline_override=(state.get('session') or {}).get('baseline') if game=='racing' else None)
             result={'status':'completed'}
+        except racing_experiment.RacingContextError as exc:
+            result = {'status': 'context_retrieval', 'error': str(exc),
+                      'lookup_errors': exc.lookup_errors, 'available_references': exc.available_references,
+                      'block': current.get('prompt_budget_key') or prompt_budget_key(cfg, state)}
         except OmlxPromptBudgetError as exc:
             result = {'status': 'prompt_budget', 'error': str(exc),
                       'block': current.get('prompt_budget_key') or prompt_budget_key(cfg, state)}

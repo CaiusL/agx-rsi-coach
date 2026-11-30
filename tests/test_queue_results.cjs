@@ -30,4 +30,17 @@ const mac=queue.view({items:[{game:"racing",state:"running",research_stage:"mac_
   last_full_distance:{passed:11,total:18}}]},now);
 assert.equal(mac.status,"Mac sim running");
 assert.match(mac.html,/11\/18 passed · 18\/18 required to upload/);
+for (const [state,label] of [["blocked_context","Source context blocked"],["blocked_prompt_budget","Prompt budget blocked"],
+  ["manual_review_required","Runtime review required"],["research_budget_exhausted","Research allowance spent"]]) {
+  const held=queue.view({items:[{game:"racing",state,continuous_work:true,reason:"Exact current blocker"}]},now);
+  assert.ok(held.html.includes(label));
+  assert.match(held.html,/Exact current blocker/);
+  assert.match(held.html,/No start time scheduled/);
+  assert.match(held.html,/research held/);
+  assert.doesNotMatch(held.html,/research continues|Approx\./);
+}
+const retry=queue.view({items:[{game:"racing",state:"retrying_context",not_before_at:"2026-11-15T11:00:30Z",
+  continuous_work:true,reason:"Retry the smaller source window"}]},now);
+assert.match(retry.html,/Source context retry scheduled/);
+assert.match(retry.html,/30s remaining/);
 console.log("Improvement queue timing, uncertainty and escaping checks passed");

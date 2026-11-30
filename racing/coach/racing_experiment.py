@@ -344,12 +344,15 @@ def ready(state):
     return bool((state.get(STATE_KEY) or {}).get('champion') or (public.get('our_result') or {}).get('race_status'))
 
 
-class RacingContextError(OmlxPromptBudgetError):
+class RacingContextError(OmlxTransportError):
     """Bounded context retrieval failed before a strategy could be judged."""
     kind = 'context_retrieval'
+    retryable = False
 
-    def __init__(self, detail):
-        super().__init__('Racing context retrieval blocked: ' + detail, repackable=False)
+    def __init__(self, detail, *, lookup_errors=None, available_references=None):
+        super().__init__('Racing context retrieval blocked: ' + detail)
+        self.lookup_errors = lookup_errors or []
+        self.available_references = available_references or []
 
 
 def _ask(cfg, label, instructions, required, optional, lookup, max_tokens, *, lookup_limit=2):
@@ -360,7 +363,29 @@ def _ask(cfg, label, instructions, required, optional, lookup, max_tokens, *, lo
     required = {**required, 'context_lookups_remaining': lookup_limit}
     seen = set()
     fraction_index = 0
-    corrected = False
+    lookup_errors = []
+
+    def feedback(packet, errors):
+        # Diagnostics must not displace previously accepted exact anchors or
+        # convert an unfit optional lookup into a hard prompt-budget failure.
+        clean = {key: value for key, value in packet.items()
+                 if key not in ('context_lookup_error', 'context_lookup_errors')}
+        if not errors:
+            return clean
+        message = errors[0]['reason']
+        for extra in ({'context_lookup_error': message, 'context_lookup_errors': errors},
+                      {'context_lookup_error': message}, {}):
+            updated = {**clean, **extra}
+            try:
+                racing_prompt.pack(cfg, instructions, updated, [], max_tokens, fraction=0)
+            except OmlxPromptBudgetError:
+                continue
+            return updated
+        # The original required packet was already checked by pack. A genuine
+        # change in the provider's mandatory context budget must still surface.
+        racing_prompt.pack(cfg, instructions, clean, [], max_tokens, fraction=0)
+        return clean
+
     for lookup_number in range(lookup_limit + 1):
         last_error = None
         for index in range(fraction_index, len(racing_prompt.PACK_FRACTIONS)):
@@ -386,32 +411,31 @@ def _ask(cfg, label, instructions, required, optional, lookup, max_tokens, *, lo
             return reply
         if lookup_number == lookup_limit:
             raise RacingContextError('lookup allowance exhausted without a final answer. '
-                                     'The current strategy job and evidence were retained.')
-        details = racing_prompt.resolve_references(reply.get('references'), lookup)
+                                     'The current strategy job and evidence were retained.',
+                                     lookup_errors=lookup_errors,
+                                     available_references=racing_prompt.available_references(lookup))
+        details, lookup_errors = racing_prompt.resolve_requests(reply.get('references'), lookup)
         old = required.get('requested_detail', {})
-        error = None
-        if details is None:
-            error = 'Unknown or invalid reference. Use a listed source/record, a literal search, or a smaller line range.'
-        elif all(ref in old for ref in details):
-            error = 'The requested details are already present in requested_detail. Request new detail or return final JSON.'
-        else:
-            updated = {**required, 'requested_detail': {**old, **details},
-                       'context_lookups_remaining': lookup_limit - lookup_number - 1}
-            updated.pop('context_lookup_error', None)
-            try:
-                # Never silently discard prior exact anchors or send an oversized
-                # mandatory packet. Give one bounded opportunity to narrow it.
-                racing_prompt.pack(cfg, instructions, updated, [], max_tokens, fraction=0)
-            except OmlxPromptBudgetError:
-                error = 'Requested detail would exceed the remaining prompt budget. Use a narrower source range or record field.'
-            else:
-                required = updated
+        updated = {key: value for key, value in required.items()
+                   if key not in ('context_lookup_error', 'context_lookup_errors')}
+        updated['context_lookups_remaining'] = lookup_limit - lookup_number - 1
+        for ref, value in details.items():
+            if ref in old:
+                lookup_errors.append({'reference': ref,
+                    'reason': 'Requested detail is already present; return final JSON or request new detail.'})
                 continue
-        if corrected:
-            raise RacingContextError(error + ' One context correction has already been used.')
-        corrected = True
-        required = {**required, 'context_lookup_error': error,
-                    'context_lookups_remaining': lookup_limit - lookup_number - 1}
+            proposed = {**updated, 'requested_detail': {**updated.get('requested_detail', {}), ref: value}}
+            try:
+                # Fit each reference separately: one oversized record must not
+                # discard a valid sibling or any earlier exact source anchor.
+                racing_prompt.pack(cfg, instructions, proposed, [], max_tokens, fraction=0)
+            except OmlxPromptBudgetError:
+                lookup_errors.append({'reference': ref,
+                    'reason': 'Requested detail exceeds the prompt budget; use a narrower source range or record field.',
+                    'available': racing_prompt.available_references(lookup, ref)})
+            else:
+                updated = proposed
+        required = feedback(updated, lookup_errors)
     raise AssertionError('Racing context lookup loop did not terminate')
 
 
@@ -491,6 +515,21 @@ def recent_authorship_failures(research, focus, parent):
             for row in rows[:3]]
 
 
+def previous_context_failure(state):
+    """Give the bounded worker recovery concrete feedback, not a blind replay."""
+    failure = ((state or {}).get('research') or {}).get('context_recovery') or {}
+    if not failure:
+        return None
+    errors = []
+    for error in (failure.get('lookup_errors') or [])[:4]:
+        if isinstance(error, dict):
+            errors.append({key: str(error[key])[:160] for key in ('reference', 'reason') if key in error})
+    return {'error': str(failure.get('error') or '')[:400], 'lookup_errors': errors,
+            'available_references': [ref[:100] for ref in (failure.get('available_references') or [])[:8]
+                                     if isinstance(ref, str)],
+            'instruction': 'Use available references or a narrower field/range; do not repeat the failed lookup.'}
+
+
 def diagnosis_context(state, focus, parent):
     from coach import racing_winner_ghosts
     research = data(state)
@@ -517,6 +556,7 @@ def diagnosis_context(state, focus, parent):
     required = {
         'champion': racing_prompt.champion_summary(parent),
         'current_race': racing_prompt.official_summary(result, current=True) if result else None,
+        'current_race_reference': racing_prompt.register_race(lookup, result) if result else None,
         'current_objective': previous.get('objective') if previous.get('source_match_id') == focus.get('match_id') else None,
         'historical_discrepancy': racing_validation.PARKLAND_P9,
         'adverse_official': racing_prompt.adverse_official(research, track, weather, parent['bundle_sha256'], result.get('match_id')),
@@ -528,7 +568,10 @@ def diagnosis_context(state, focus, parent):
         'retained_evidence': {'official': len(research['official']), 'experiments': len(research['experiments'])},
         'recent_authorship_failures': recent_authorship_failures(research, focus, parent),
     }
-    leading = []
+    # Recovery guidance is useful, but must never make the original mandatory
+    # contract exceed its budget. Keep each complete diagnostic field optional.
+    leading = [('previous_context_failure', key, value)
+               for key, value in (previous_context_failure(state) or {}).items()]
     legacy = sorted(enumerate(state.get('racing_sim_attempts') or []),
                     key=lambda item: (item[1].get('baseline_sha256') == parent['bundle_sha256'],
                                       str(item[1].get('scope') or '').startswith(f'{track}:'), item[0]), reverse=True)
@@ -606,7 +649,9 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
                     'forbidden_names': sorted(racing_strategy.FORBIDDEN_NAMES),
                 },
                 'latest_repair': racing_prompt.fields(feedback[-1], *repair_fields) if feedback else None}
-    optional, complete = [], []
+    optional = [('previous_context_failure', key, value)
+                for key, value in (previous_context_failure(state) or {}).items()]
+    complete = []
     for name, method in methods.items():
         ref = f'source:{name}'
         if len(indexes[name]['parts']) == 1:
@@ -668,7 +713,7 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
                 optional.append(('repair_artifact', ref, rejected['artifact']))
         if result:
             required['current_race'] = racing_prompt.official_summary(result, current=True)
-            lookup[f'race:{current}'] = result
+            required['current_race_reference'] = racing_prompt.register_race(lookup, result)
         required['adverse_simulation'] = adverse
         required['adverse_official'] = racing_prompt.adverse_official(
             research, evidence_track, evidence_weather, parent['bundle_sha256'], current)
@@ -733,6 +778,9 @@ def _implementation(cfg, parent, plan, feedback, state=None, focus=None):
         'Inspect source parts/ranges or the rejected artifact reference. Do not guess missing source.',
         required, optional, lookup, 12000,
         lookup_limit=6 if len(methods) > 1 or plan.get('helpers') or plan.get('modules') else 4)
+    if artifact.get('decision') == 'need_evidence' and isinstance(artifact.get('reason'), str) and artifact['reason'].strip():
+        raise RacingContextError(artifact['reason'][:500],
+                                 available_references=racing_prompt.available_references(lookup))
     return normalize_method_edits(artifact, methods)
 
 

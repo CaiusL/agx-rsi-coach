@@ -53,7 +53,7 @@ def _evidence_key(state, focus):
 
 
 def _run_cycle(store, request, state, focus):
-    from coach import config, fps_local_rsi, racing_local_rsi, training
+    from coach import config, fps_local_rsi, racing_experiment, racing_local_rsi, training
     from coach.omlx import OmlxOutputBudgetError, OmlxPromptBudgetError, OmlxTransportError
 
     game = request['game']
@@ -79,12 +79,12 @@ def _run_cycle(store, request, state, focus):
             check_enabled()
     except training.EvidenceUnavailable as exc:
         stage, verdict = 'need_evidence', {'match_id': match_id, 'reason': str(exc)}
-    except OmlxPromptBudgetError as exc:
-        if game != 'racing' or exc.kind != 'context_retrieval':
-            raise
+    except racing_experiment.RacingContextError as exc:
         stage, verdict = 'context_blocked', {
             'match_id': match_id, 'reason': str(exc) + ' Restart local RSI after changing the authoring inputs or model.',
             'wait_state': 'context_blocked', 'more_work': False}
+    except OmlxPromptBudgetError:
+        raise
     except OmlxOutputBudgetError:
         raise
     except OmlxTransportError as exc:
