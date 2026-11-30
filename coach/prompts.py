@@ -142,7 +142,12 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
     )
     scope = (
         "Return one JSON object with the map_id from hosted_context.match_review and one changed field "
-        "from allowed_choices. Include name (48 characters), thesis (600 characters), observed_weakness, "
+        "from allowed_choices placed directly as a top-level JSON key mapped to its new value "
+        '(for example {"map_id":"<map_id>","<field_from_allowed_choices>":<value>,"name":"...",'
+        '"thesis":"...","observed_weakness":"...","expected_improvement":"...","falsifier":"...",'
+        '"evidence_rounds":[1,2]}). Do not wrap the change in "field"/"value", "changed_field"/"proposed_value", '
+        'or "decision":"experiment", and do not add extra keys. '
+        "Include name (48 characters), thesis (600 characters), observed_weakness, "
         "expected_improvement, falsifier, and evidence_rounds with two or three distinct verified round numbers. "
         "Cite own_live_rounds from the appropriate side. Each field needs at least two supporting rounds. "
         "A team win can contain the same actionable evidence as a loss. "

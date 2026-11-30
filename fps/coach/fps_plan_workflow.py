@@ -241,7 +241,11 @@ def _guided_target(raw, review):
         raise ValueError('Cite two or three distinct verified round numbers')
     fields = raw.keys() & fps_plan_guidance.PLAN_SIGNALS.keys()
     if not fields:
-        raise ValueError('Choose an evidenced tactical field')
+        raise ValueError(
+            'Choose an evidenced tactical field directly as a top-level JSON key '
+            '(for example {"map_id": "<map_id>", "<field_from_allowed_choices>": <value>, ...}); '
+            'do not use "decision", "field"/"value", or "changed_field"/"proposed_value" wrapper keys.'
+        )
     rounds = {row['round']: row for row in review['own_live_rounds']}
     expected_side = fps_plan_guidance.PLAN_SIGNALS[next(iter(fields))][0]
     if any(rounds.get(n, {}).get('side') != expected_side for n in cited):
