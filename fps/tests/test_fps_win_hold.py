@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from coach import continuous, fps_plan_workflow, loop, outcomes, sessions
 from tests.test_draft_upload import state_for
 
@@ -97,21 +99,29 @@ def test_automatic_publication_needs_additional_evidence_after_a_win():
     assert fps_plan_workflow.publication_issue(state, draft, focus)
 
 
-def test_win_preserves_an_explicit_round_reservation(monkeypatch):
+@pytest.mark.parametrize('authorized_revision', [True, False])
+def test_win_preserves_an_explicit_round_reservation(monkeypatch, authorized_revision):
     session_dependencies(monkeypatch)
     state = state_for()
     now = datetime.now(timezone.utc)
     state['session'] = sessions.new({'start_at': (now + timedelta(minutes=11)).isoformat()}, now)
     state['B']['last'] = result('win', 1, [3, 13])
     state['draft'] = {'id': 'pinned', 'ready': True, 'author': 'codex'}
+    if authorized_revision:
+        state['draft']['harness_revision'] = {'user_authorized': True}
     state['round_authority'] = {'author': 'codex', 'round_at': state['session']['round_at'],
                                 'draft_id': state['draft']['id']}
     upload = Mock(return_value=True)
     monkeypatch.setattr(loop, 'upload_draft', upload)
 
     loop.session_step(SimpleNamespace(), 'fps', state, object())
-    upload.assert_called_once()
-    assert state['session']['status'] == 'uploaded'
+    if authorized_revision:
+        upload.assert_called_once()
+        assert state['session']['status'] == 'uploaded'
+    else:
+        upload.assert_not_called()
+        assert state['session']['status'] == 'no_candidate'
+    assert state['round_authority']['draft_id'] == 'pinned'
 
 
 def test_worker_eligibility_queues_fps_after_a_win():

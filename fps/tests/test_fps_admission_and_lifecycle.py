@@ -205,6 +205,46 @@ class LegacyFPSDraftUploadSkipTests(unittest.TestCase):
         self.assertEqual(state["session"]["status"], "no_candidate")
         self.assertIn("no new validated FPS plan draft", message)
 
+    def test_settling_preflights_plans_and_authorized_revisions_only(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from coach import loop, sessions, upload_control
+
+        cases = (
+            ("legacy", {}, False),
+            ("unauthorized_revision", {"author": "codex",
+                                       "harness_revision": {"user_authorized": False}}, False),
+            ("plan", {"validation_stage": fps_plan_workflow.STAGE}, True),
+            ("authorized_revision", {"author": "codex",
+                                     "harness_revision": {"user_authorized": True}}, True),
+        )
+        for name, metadata, eligible in cases:
+            with self.subTest(draft=name):
+                now = datetime.now(timezone.utc)
+                session = sessions.new(
+                    {"start_at": (now + timedelta(minutes=12, seconds=30)).isoformat()}, now)
+                draft = {"id": name, "strategy": {"name": name}, "ready": True, **metadata}
+                state = {"phase": "play_B", "A": {"last": {}}, "B": {"last": {}},
+                         "draft": draft, "session": session}
+                preflight = Mock(return_value=(None, "PASS synthetic preflight"))
+                with patch.object(upload_control, "read", return_value={"paused": False, "generation": 1}), \
+                        patch.object(loop, "save_state"), \
+                        patch.object(loop, "load_state", return_value={}), \
+                        patch.object(loop, "refresh_match_evidence"), \
+                        patch.object(loop.fps_evaluation, "corpus", return_value=[]), \
+                        patch.object(loop, "validate_release", preflight), \
+                        patch.object(loop, "upload_draft") as upload:
+                    loop.session_step(SimpleNamespace(), "fps", state, None)
+                upload.assert_not_called()
+                self.assertEqual(session["status"], "settling")
+                if eligible:
+                    preflight.assert_called_once_with("fps", state, draft["id"])
+                    self.assertEqual(session["settling_preflight_draft"], draft["id"])
+                else:
+                    preflight.assert_not_called()
+                    self.assertNotIn("settling_preflight_draft", session)
+
 
 if __name__ == "__main__":
     unittest.main()

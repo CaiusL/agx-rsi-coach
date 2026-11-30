@@ -7,11 +7,20 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from coach import config, continuous, training, sessions, loop
+from coach import config, continuous, fps_plan_workflow, training, sessions, loop
 from coach.strategies import seed
 from coach.agx import AgxError
 
 MID = 'e81a049f-04bd-435f-9c45-4520abd37944'
+
+
+def scheduled_draft(game):
+    """Eligible scheduling input; upload/preflight is mocked by these tests."""
+    draft = {'strategy': seed(game), 'code': 'code', 'ready': True}
+    if game == 'fps':
+        draft['validation_stage'] = fps_plan_workflow.STAGE
+    draft['id'] = loop.draft_id(draft)
+    return draft
 
 
 def export(seat=2):
@@ -111,7 +120,7 @@ class SessionTests(unittest.TestCase):
 
     def test_scheduled_release_selects_exactly_one_snapshot(self):
         s=copy.deepcopy(self.session);s['upload_at']=(self.now-timedelta(seconds=1)).isoformat()
-        book=seed('fps');draft={'strategy':book,'code':'code','ready':True};draft['id']=loop.draft_id(draft)
+        draft=scheduled_draft('fps')
         state={'session':s,'draft':draft,'phase':'play_A','A':{},'B':{}}
         with patch.object(loop,'save_state'),patch.object(loop,'upload_draft',return_value=True) as upload:
             loop.session_step(None,'fps',state,None)
@@ -129,8 +138,7 @@ class SessionTests(unittest.TestCase):
                 second = {**first, 'match_id': 'second'}
                 failed = {**first, 'match_id': 'failed', 'status': 'failed'}
                 older = {**first, 'match_id': 'old', 'created_at': (started - timedelta(seconds=1)).isoformat()}
-                draft = {'strategy': seed(game), 'code': 'code', 'ready': True}
-                draft['id'] = loop.draft_id(draft)
+                draft = scheduled_draft(game)
                 due = {'start_at': (self.now + timedelta(minutes=11)).isoformat()}
                 session = sessions.new(due, self.now)
                 session['continuous_work'] = True
