@@ -172,5 +172,39 @@ class RetakeQualificationValidationTests(unittest.TestCase):
         self.assertFalse(fps_plan._retake_release_qualification(failed_pytest, bundle_sha))
 
 
+class LegacyFPSDraftUploadSkipTests(unittest.TestCase):
+    def test_scheduled_upload_skips_obsolete_pre_plan_fps_draft(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from coach import loop, sessions, upload_control
+
+        now = datetime.now(timezone.utc)
+        session = sessions.new({"start_at": (now + timedelta(minutes=11)).isoformat()}, now)
+        legacy_draft = {
+            "id": "legacy-draft-id",
+            "strategy": {"name": "stationary-travel-threshold"},
+            "ready": True,
+        }
+        state = {
+            "phase": "play_B",
+            "A": {"last": {}},
+            "B": {"last": {}},
+            "draft": legacy_draft,
+            "session": session,
+        }
+        upload_mock = Mock(side_effect=AssertionError("upload_draft must not run for legacy FPS drafts"))
+        with patch.object(upload_control, "read", return_value={"paused": False, "generation": 1}), \
+                patch.object(loop, "save_state", Mock()), \
+                patch.object(loop, "refresh_match_evidence", Mock()), \
+                patch.object(loop.fps_evaluation, "corpus", return_value=[]), \
+                patch.object(loop.improvement_queue, "mark", Mock()), \
+                patch.object(loop, "upload_draft", upload_mock):
+            message = loop.session_step(SimpleNamespace(), "fps", state, None)
+        upload_mock.assert_not_called()
+        self.assertEqual(state["session"]["status"], "no_candidate")
+        self.assertIn("no new validated FPS plan draft", message)
+
+
 if __name__ == "__main__":
     unittest.main()

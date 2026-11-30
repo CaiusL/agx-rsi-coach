@@ -930,17 +930,20 @@ def session_step(cfg, game, state, client):
         session['status'] = 'release_preflight'
         session.pop('error',None)
         save_state(game, state)
-        from coach import upload_control
+        from coach import fps_plan_workflow, upload_control
         alternate = ('account' in upload_control.read() and hasattr(client, 'api_key') and
                      upload_control.account_key(upload_control.target()) != client.api_key)
-        if not draft.get('ready') or (not alternate and draft.get('uploaded_id') == draft.get('id')):
+        legacy_fps = (game == 'fps' and not fps_plan_workflow.is_plan(draft)
+                      and not _operator_fps_revision(draft))
+        if not draft.get('ready') or legacy_fps or (not alternate and draft.get('uploaded_id') == draft.get('id')):
             if draft.get('ready') and draft.get('uploaded_id')==draft.get('id') and state[watched].get('live_hash')==draft.get('id'):
                 series.admitted(state,draft)
             session['status'] = 'no_candidate'
             if game == 'racing' and session.get('continuous_work'):
                 racing_experiment.record_opportunity(state, session.get('round_at'), selected_id, 'retained_active')
             save_state(game, state)
-            return 'Session ended; no new validated draft to upload.'
+            return ('Session ended; no new validated FPS plan draft to upload.'
+                    if legacy_fps else 'Session ended; no new validated draft to upload.')
         try:
             deadline = sessions.timestamp(session['round_at'])-timedelta(minutes=10)
             with sessions.until(deadline.isoformat()):
@@ -969,9 +972,12 @@ def session_step(cfg, game, state, client):
         save_state(game, state)
         return f"Session release {session['status']}; selected one draft for {session['round_at']}."
     if stage=='settling' and game=='fps':
+        from coach import fps_plan_workflow
         draft=state.get('draft') or {}
         selected=draft.get('id')
-        if selected and draft.get('ready') and selected!=draft.get('uploaded_id') and selected!=session.get('settling_preflight_draft'):
+        if (selected and draft.get('ready') and selected!=draft.get('uploaded_id')
+                and selected!=session.get('settling_preflight_draft')
+                and (fps_plan_workflow.is_plan(draft) or _operator_fps_revision(draft))):
             deadline=sessions.timestamp(session['upload_at'])
             for peer_game in GAMES:
                 if peer_game==game:continue
