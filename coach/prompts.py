@@ -135,18 +135,30 @@ EXPERIMENT RULES:
 
 def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback=None):
     map_plan = "map_profiles" in plan
-    coordinated = (
-        'Schema 4 permits an L2 pair only for default_site with t_departure_delay_ticks or expect_site with '
-        'ct_departure_delay_ticks. Cite the same hypothesis and explain in coordination why one change is insufficient. '
-        if "tactical_schema" in plan else ''
-    )
-    scope = (
+    schema4 = "tactical_schema" in plan
+    shape_rule = (
+        "Return one JSON object with the map_id from hosted_context.match_review in either of two allowed shapes, "
+        "with each changed tactical field placed directly as a top-level JSON key mapped to its new value: "
+        '(1) L1 single-field change: {"map_id":"<map_id>","<field_from_allowed_choices>":<value>,"name":"...",'
+        '"thesis":"...","observed_weakness":"...","expected_improvement":"...","falsifier":"...",'
+        '"evidence_rounds":[1,2]}; or '
+        '(2) L2 coordinated pair (only default_site with t_departure_delay_ticks, or expect_site with '
+        'ct_departure_delay_ticks): {"map_id":"<map_id>","default_site":<value>,"t_departure_delay_ticks":<value>,'
+        '"coordination":"why one change is insufficient","name":"...","thesis":"...","observed_weakness":"...",'
+        '"expected_improvement":"...","falsifier":"...","evidence_rounds":[1,2]} '
+        '(or the expect_site + ct_departure_delay_ticks pair). '
+        'Do not wrap changes in "field"/"value", "changed_field"/"proposed_value", '
+        'or "decision":"experiment", and do not add extra keys. '
+        if schema4 else
         "Return one JSON object with the map_id from hosted_context.match_review and one changed field "
         "from allowed_choices placed directly as a top-level JSON key mapped to its new value "
         '(for example {"map_id":"<map_id>","<field_from_allowed_choices>":<value>,"name":"...",'
         '"thesis":"...","observed_weakness":"...","expected_improvement":"...","falsifier":"...",'
         '"evidence_rounds":[1,2]}). Do not wrap the change in "field"/"value", "changed_field"/"proposed_value", '
         'or "decision":"experiment", and do not add extra keys. '
+    )
+    scope = (
+        shape_rule +
         "Include name (48 characters), thesis (600 characters), observed_weakness, "
         "expected_improvement, falsifier, and evidence_rounds with two or three distinct verified round numbers. "
         "Cite own_live_rounds from the appropriate side. Each field needs at least two supporting rounds. "
@@ -162,7 +174,6 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
         "Use paired tests for commanded departure, arrival, and objective completion. Local trials alone cannot establish win gains. "
         "If protected gameplay needs work, return decision manual_review with component, observed_weakness, "
         "qualification_test, and one to three evidence_rounds. "
-        + coordinated
         if map_plan else
         "Return one JSON object with exactly one changed field from allowed_choices "
         "at top level, plus a short name and thesis. "

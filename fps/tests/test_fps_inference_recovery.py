@@ -34,7 +34,8 @@ def review_rows():
 
 
 def inference():
-    return {'calls': 0, 'prompt_bytes': 0, 'input_tokens': 0, 'max_tokens': 0,
+    return {'calls': 0, 'prompt_bytes': 0, 'input_tokens': 0, 'max_tokens': None,
+            'max_tokens_policy': 'provider_default', 'max_tokens_omitted': 0,
             'seconds': 0.0, 'retry_tokens': 0, 'attempts': []}
 
 
@@ -64,10 +65,13 @@ class BoundedProposalTests(unittest.TestCase):
             raw = self.bounded(meter)
         self.assertEqual(raw, {'decision': 'no_change', 'reason': 'ok'})
         self.assertEqual(meter['calls'], 1)
-        self.assertEqual(meter['max_tokens'], 1000)
+        self.assertIsNone(meter['max_tokens'])
+        self.assertEqual(meter['max_tokens_policy'], 'provider_default')
+        self.assertEqual(meter['max_tokens_omitted'], 1)
         self.assertEqual(meter['input_tokens'], 220)
         self.assertEqual(meter['attempts'][0]['stage'], 'normal')
-        self.assertEqual(model.call_args.kwargs['max_tokens'], 1000)
+        self.assertEqual(meter['attempts'][0]['max_tokens_policy'], 'provider_default')
+        self.assertIsNone(model.call_args.kwargs['max_tokens'])
         self.assertEqual(model.call_args.kwargs['think'], False)
 
     def test_output_budget_exhaustion_recovers_once_with_reduced_contract(self):
@@ -77,7 +81,10 @@ class BoundedProposalTests(unittest.TestCase):
         with patch('coach.loop.chat_json', side_effect=[exhausted, {'decision': 'no_change', 'reason': 'ok'}]) as model:
             raw = self.bounded(meter)
         self.assertEqual(raw['decision'], 'no_change')
-        self.assertEqual([call.kwargs['max_tokens'] for call in model.call_args_list], [1000, 3000])
+        self.assertEqual([call.kwargs['max_tokens'] for call in model.call_args_list], [None, 3000])
+        self.assertEqual(meter['max_tokens'], 3000)
+        self.assertEqual(meter['max_tokens_policy'], 'mixed')
+        self.assertEqual(meter['max_tokens_omitted'], 1)
         self.assertIn('output allowance', model.call_args_list[1].args[2][-1]['content'])
         self.assertEqual([row['stage'] for row in meter['attempts']], ['normal', 'reduced_contract'])
         self.assertEqual(meter['calls'], 2)

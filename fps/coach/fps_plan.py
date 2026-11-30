@@ -395,20 +395,54 @@ def _map_reference(pin=None) -> Reference:
     return Reference(blob, members, book, _identity(blob, members, book, provenance, schema), qualification)
 
 
+_RETAKE_REQUIRED_CHECKS = frozenset({
+    "reproducible_exact_package", "tight_defuses", "ct_survival", "plant_and_routes",
+    "objective", "functional_rotations", "physical_navigation", "obstruction",
+    "recorded_runtime", "runtime_gates", "schema4_and_ml", "regression_suites",
+})
+
+
 def _retake_release_qualification(report, bundle_sha256):
+    from coach.fps_live_budget import LIMITS
+
     checks = report.get("checks") or {}
     replays = report.get("replay_runtime") or []
+    tight = report.get("tight_defuses") or {}
+    survival = report.get("ct_survival") or {}
+    python_suite = report.get("python") or {}
+    evidence = report.get("evidence_sha256") or {}
+    try:
+        suite_tests = int(python_suite.get("tests", 0))
+    except (TypeError, ValueError):
+        suite_tests = 0
     return (
         report.get("release_eligible") is True
         and report.get("bundle_sha256") == bundle_sha256
-        and isinstance(checks, dict) and bool(checks)
+        and isinstance(checks, dict) and _RETAKE_REQUIRED_CHECKS <= checks.keys()
         and all(value is True for value in checks.values())
-        and checks.get("schema4_and_ml") is True
-        and checks.get("runtime_gates") is True
-        and checks.get("recorded_runtime") is True
+        and isinstance(tight, dict)
+        and type(tight.get("original")) is int and type(tight.get("candidate")) is int
+        and tight["original"] > 0 and tight["candidate"] >= tight["original"]
+        and isinstance(survival, dict)
+        and type(survival.get("original")) is int and type(survival.get("candidate")) is int
+        and survival["original"] > 0 and survival["candidate"] >= survival["original"]
+        and type(report.get("t_plant_routes")) is int and report["t_plant_routes"] > 0
+        and type(report.get("default_action_pairs_real_clock")) is int
+        and report["default_action_pairs_real_clock"] > 0
+        and isinstance(python_suite, dict) and str(python_suite.get("errors")) == "0"
+        and str(python_suite.get("failures")) == "0" and suite_tests > 0
+        and isinstance(evidence, dict) and bool(evidence)
         and isinstance(replays, list) and bool(replays)
-        and all(isinstance(row, dict) and row.get("ok") is True and row.get("callback_cpu_overruns") == 0
-                for row in replays)
+        and all(
+            isinstance(row, dict) and row.get("ok") is True
+            and row.get("callback_cpu_overruns") == 0
+            and row.get("violations") == []
+            and isinstance(row.get("seat_cpu_ms"), (int, float))
+            and 0 < row["seat_cpu_ms"] <= LIMITS["seat_total_cpu_ms"]
+            and isinstance((row.get("callback_cpu") or {}).get("maximum_ms"), (int, float))
+            and 0 < row["callback_cpu"]["maximum_ms"] <= LIMITS["subsequent_callback_cpu_ms"]
+            for row in replays
+        )
     )
 
 

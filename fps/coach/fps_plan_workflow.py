@@ -22,8 +22,8 @@ POLICY_VERSION = fps_plan_lifecycle.POLICY_VERSION
 WIN_HOLD = 'held_after_win'
 RUNTIME_HOLD = 'held_for_manual_runtime'
 EVIDENCE_HOLD = 'awaiting_played_evidence'
-DEFERRED = {'no_change', 'manual_review', 'need_evidence', 'duplicate', 'rejected', 'budget_exhausted',
-            'monitoring_only', 'inference_blocked'}
+DEFERRED = {'no_change', 'manual_review', 'need_evidence', 'duplicate', 'rejected', 'research_retained',
+            'budget_exhausted', 'monitoring_only', 'inference_blocked'}
 PROMPT_BYTE_LIMIT = 60_000
 
 
@@ -307,10 +307,24 @@ def _spent_tokens(usage):
 
 
 def _record_attempt(inference, record):
+    cap = record.get('max_tokens')
+    record['max_tokens_policy'] = 'provider_default' if cap is None else 'explicit'
     inference['attempts'].append(record)
     inference['calls'] += 1
     inference['prompt_bytes'] += record.get('prompt_bytes') or 0
-    inference['max_tokens'] += record.get('max_tokens') or 0
+    if cap is None:
+        inference['max_tokens_omitted'] = inference.get('max_tokens_omitted', 0) + 1
+        if inference.get('max_tokens') in (None, 0) and not any(item.get('max_tokens') is not None for item in inference['attempts']):
+            inference['max_tokens'] = None
+    else:
+        inference['max_tokens'] = (inference.get('max_tokens') or 0) + cap
+    omitted = inference.get('max_tokens_omitted', 0)
+    if omitted == 0:
+        inference['max_tokens_policy'] = 'explicit'
+    elif omitted == inference['calls']:
+        inference['max_tokens_policy'] = 'provider_default'
+    else:
+        inference['max_tokens_policy'] = 'mixed'
     inference['seconds'] = round(inference['seconds'] + (record.get('seconds') or 0), 3)
     if record.get('input_tokens') is not None:
         inference['input_tokens'] += record['input_tokens']
@@ -471,6 +485,44 @@ def scope(snapshot, archive=None, *, study=None):
     return archive, identity
 
 
+def classify_admission(tactical, *, experimental=None):
+    """Classify local tactical evaluation into one of four explicit admission states."""
+    if experimental is None:
+        experimental = validation_policy.experimental('fps')
+    ok = bool(tactical.get('ok'))
+    admissible = bool(tactical.get('admissible'))
+    gain = tactical.get('gain') is True
+    qualified = bool(ok and admissible and gain)
+    exp_ready = bool(ok and admissible and not qualified and experimental)
+    if qualified:
+        state = 'qualified_improvement'
+    elif exp_ready:
+        state = 'experimental_ready'
+    elif ok and admissible:
+        state = 'research_only'
+    else:
+        state = 'blocked'
+    return {
+        'state': state,
+        'passed': qualified or exp_ready,
+        'qualified_improvement': qualified,
+        'experimental_ready': exp_ready,
+        'admissible': admissible,
+        'gain': gain,
+    }
+
+
+def publication_policy_issue(receipt, assessment):
+    """Single source of truth for FPS publication eligibility checks."""
+    assessment = assessment or {}
+    if assessment.get('admissible') is False:
+        return 'The current paired evaluation is not admissible for publication.'
+    if receipt.get('caution') and (receipt.get('corroborated') is not True
+                                   or assessment.get('gain') is not True):
+        return 'The incumbent has strong results. Publication requires corroboration and a paired benefit.'
+    return None
+
+
 def assess(snapshot, focus, *, archive=None, study=None, splits=None):
     from coach import fps_engine_maps, fps_live_budget, fps_obstruction_trial, fps_plan_evidence, loop
 
@@ -524,12 +576,14 @@ def assess(snapshot, focus, *, archive=None, study=None, splits=None):
                 **study_kwargs, **({'splits': tuple(splits)} if splits is not None else {}))
         if any(row.get('status') != 'measured' or row.get('errors') for row in tactical['constituents'].values()):
             tactical.update(ok=False, reason='A constituent could not be measured on the same incumbent.')
-    qualified = bool(tactical.get('ok') and tactical.get('gain') and tactical.get('admissible'))
-    tactical['qualified_improvement'] = qualified
-    tactical['experimental_trial'] = bool(tactical.get('ok') and not qualified and validation_policy.experimental('fps'))
-    passed = qualified or tactical['experimental_trial']
+    admission = classify_admission(tactical)
+    tactical['qualified_improvement'] = admission['qualified_improvement']
+    tactical['experimental_trial'] = admission['experimental_ready']
+    tactical['admission_state'] = admission['state']
+    passed = admission['passed']
     verdict = {key: tactical.get(key) for key in ('lever', 'gain', 'admissible', 'qualified_improvement',
-                                                  'experimental_trial', 'reason', 'identity', 'summary')}
+                                                  'experimental_trial', 'admission_state', 'reason',
+                                                  'identity', 'summary')}
     report.append(('PASS' if passed else 'FAIL') + ' fps_plan_tactics: ' + json.dumps(verdict, sort_keys=True))
     return passed, '\n'.join(report), {**tactical, 'preservation': preserved}
 
@@ -910,7 +964,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 stale=len(stale_rows))
             return None, ('NOTE fps_plan_tactics: This evidence epoch exhausted its bounded research budget; '
                           'it reopens when new official evidence arrives.'), hosted, 'budget_exhausted'
-        if (state.get('fps_planning') or {}).get('decision') in ('duplicate', 'rejected'):
+        if (state.get('fps_planning') or {}).get('decision') in ('duplicate', 'rejected', 'research_retained'):
             allowed = fps_plan_lifecycle.alternatives(choices, epoch_rows, [row.get('fields') for row in duplicate_rows])
             choices = {field: choices[field] for field in allowed}
             if not choices:
@@ -924,7 +978,8 @@ def propose(cfg, state, client, focus, *, local_review=False):
     history = [{key: row[key] for key in ('source_match_id', 'map_id', 'lever', 'fields', 'value',
                                           'accepted', 'selection', 'gain', 'result') if key in row}
                for row in previous[-6:]]
-    inference = {'calls': 0, 'prompt_bytes': 0, 'input_tokens': 0, 'max_tokens': 0,
+    inference = {'calls': 0, 'prompt_bytes': 0, 'input_tokens': 0, 'max_tokens': None,
+                 'max_tokens_policy': 'provider_default', 'max_tokens_omitted': 0,
                  'seconds': 0.0, 'retry_tokens': 0, 'attempts': [], 'epoch_resources': resources}
     for round_index in range(fps_plan_lifecycle.MAX_PROPOSAL_ROUNDS):
         cited = None
@@ -1086,9 +1141,15 @@ def propose(cfg, state, client, focus, *, local_review=False):
     if guided:
         caution = bool(outcome in ('win', 'draw') or benchmark.get('is_top_frag') is True
                        or benchmark.get('team_leading_damage') and benchmark.get('team_leading_kills'))
-        eligible = not local_review and passed and (not caution or (repeated and tactical.get('gain') is True))
+        receipt_candidate = {'caution': caution, 'corroborated': repeated}
+        policy_block = publication_policy_issue(receipt_candidate, tactical)
+        eligible = bool(not local_review and passed and policy_block is None)
+        admission_state = (tactical.get('admission_state') or ('qualified_improvement' if tactical.get('qualified_improvement') else 'experimental_ready' if passed else 'blocked'))
+        if passed and not eligible:
+            admission_state = 'research_only'
         snapshot['publication'] = {'eligible': eligible, 'source_match_id': hosted['match_id'],
                                    'outcome': outcome, 'corroborated': repeated, 'caution': caution,
+                                   'admission_state': admission_state,
                                    'evidence_qualified': bool(tactical.get('qualified_improvement')),
                                    'trial_only': bool(passed and not tactical.get('qualified_improvement'))}
     if passed and not local_review:
@@ -1100,6 +1161,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
            'source_match_id': snapshot['source_match_id'], 'experiment': snapshot['experiment'],
            'selection': 'release_candidate' if passed and not local_review and (not guided or eligible) else
                         'research_only' if passed else 'rejected',
+           'admission_state': (snapshot.get('publication') or {}).get('admission_state') or tactical.get('admission_state'),
            'incumbent': base_book, 'played_version_id': hosted.get('version_id'), 'validation': {
                'report': report, 'summary': tactical.get('summary'),
            }, 'publication': snapshot.get('publication'), 'evidence_epoch': epoch,
@@ -1107,8 +1169,9 @@ def propose(cfg, state, client, focus, *, local_review=False):
            'result': tactical.get('reason') or report.splitlines()[-1][:500]}
     row['evaluation_reservation'] = reservation
     row['inference'] = {key: inference[key] for key in
-                        ('calls', 'prompt_bytes', 'input_tokens', 'max_tokens', 'seconds',
-                         'retry_tokens', 'prompt_compaction', 'blocked', 'fallback') if key in inference}
+                        ('calls', 'prompt_bytes', 'input_tokens', 'max_tokens', 'max_tokens_policy',
+                         'max_tokens_omitted', 'seconds', 'retry_tokens', 'prompt_compaction',
+                         'blocked', 'fallback') if key in inference}
     if guided:
         row['research_budget'] = fps_plan_lifecycle.budget_status(epoch_rows + [row], duplicates=len(duplicate_rows), resources=resources)
         if not passed:
@@ -1125,17 +1188,23 @@ def propose(cfg, state, client, focus, *, local_review=False):
     if passed and local_review:
         return snapshot, report, hosted, 'local_review'
     if passed and guided and not snapshot['publication']['eligible']:
-        return None, report + '\nNOTE fps_plan_tactics: Local trial retained. Publication needs corroboration and a paired benefit.', hosted, 'no_change'
+        hosted['reason'] = 'Local trial retained. Publication needs corroboration and a paired benefit.'
+        hosted['research_status'] = fps_plan_lifecycle.wait_state(
+            'research_retained', hosted, budget=row['research_budget'], choices=choices,
+            rows=epoch_rows + [row], stale=len(stale_rows),
+            duplicates=[item.get('fields') for item in duplicate_rows])
+        return None, report + '\nNOTE fps_plan_tactics: Local trial retained. Publication needs corroboration and a paired benefit.', hosted, 'research_retained'
     return (snapshot if passed else None), report, hosted, 'implemented' if passed else 'rejected'
 
 
 def release_key(snapshot, archive, identity, focus):
     from coach import fps_engine_maps, fps_mirage_seat2, fps_obstruction_trial
 
-    files = ('fps_plan.py', 'fps_plan_workflow.py', 'fps_plan_evidence.py',
-             'fps_mirage_seat2.py', 'gate_fps.py', 'validate.py', 'fps_live_budget.py',
-             'fps_obstruction_trial.py', 'fps_full_navigation.py', 'fps_engine_sim.py',
-             'fps_training_geometry.py', 'fps_objectives.py', 'fps_tactics.py', 'validation_policy.py')
+    files = ('fps_plan.py', 'fps_plan_workflow.py', 'fps_plan_evidence.py', 'fps_plan_metrics.py',
+             'fps_plan_lifecycle.py', 'fps_mirage_seat2.py', 'gate_fps.py', 'validate.py',
+             'fps_live_budget.py', 'fps_obstruction_trial.py', 'fps_full_navigation.py',
+             'fps_engine_sim.py', 'fps_training_geometry.py', 'fps_objectives.py', 'fps_tactics.py',
+             'validation_policy.py')
     fingerprints = [hashlib.sha256(source_file(name).read_bytes()).hexdigest() for name in files]
     fingerprints += [(item['map']['id'], item['map_sha256']) for item in fps_engine_maps.maps()]
     fingerprints.append(fps_obstruction_trial.plan_preservation_identity(archive))
@@ -1143,8 +1212,9 @@ def release_key(snapshot, archive, identity, focus):
     if fps_plan.is_map_schema(identity['schema']):
         fingerprints.append(fps_ct_hold_baseline.identity(identity['reference']['bundle_sha256']))
         fingerprints.append(fps_peek_preaim_baseline.identity())
-    return hashlib.sha256(json.dumps([snapshot['id'], identity, snapshot['fps_plan'].get('baseline'),
-                                      snapshot.get('experiment'), snapshot.get('publication'), focus, fingerprints,
+    return hashlib.sha256(json.dumps([snapshot['id'], POLICY_VERSION, identity,
+                                      snapshot['fps_plan'].get('baseline'), snapshot.get('experiment'),
+                                      snapshot.get('publication'), focus, fingerprints,
                                       validation_policy.view('fps')], sort_keys=True).encode()).hexdigest()
 
 
@@ -1164,10 +1234,7 @@ def publication_issue(state, draft, focus):
     if (receipt.get('eligible') is not True or receipt.get('source_match_id') != focus.get('match_id')
             or (winning_match(state, focus) or {}).get('match_id') not in (None, receipt['source_match_id'])):
         return 'The selected FPS draft needs publication evidence for the latest official result.'
-    if receipt.get('caution') and (receipt.get('corroborated') is not True
-                                   or (draft.get('assessment') or {}).get('gain') is not True):
-        return 'The incumbent has strong results. Publication requires corroboration and a paired benefit.'
-    return None
+    return publication_policy_issue(receipt, draft.get('assessment'))
 
 
 def remember_result(state, focus):

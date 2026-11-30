@@ -120,7 +120,8 @@ def test_verified_win_research_keeps_candidate_local_until_corroboration(monkeyp
     focus = {'match_id': 'winning-1', 'seat': 0, 'team': 0, 'status': 'succeeded', 'round_wins': [13, 2],
              'training': {}}
     candidate, _, hosted, decision = fps_plan_workflow.propose(cfg, state, None, focus)
-    assert candidate is None and decision == 'no_change' and hosted['research'] == 'investigate'
+    assert candidate is None and decision == 'research_retained' and hosted['research'] == 'investigate'
+    assert hosted['research_status']['state'] == 'research_retained'
     assert state['fps_plan_attempts'][0]['selection'] == 'research_only'
     focus['match_id'] = 'winning-2'
     candidate, _, _, decision = fps_plan_workflow.propose(cfg, state, None, focus)

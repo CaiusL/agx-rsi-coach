@@ -390,8 +390,9 @@ def audit():
             "invalid_proposals": invalid, "behavior": behavior,
             "evaluator_limits": ([fps_plan_evidence.LIMITS] if isinstance(fps_plan_evidence.LIMITS, str)
                                  else list(fps_plan_evidence.LIMITS)) + [
-                "Rotation levers report decision and guard evidence only; _objective_delta is not computed for "
-                "them, so they can never set gain.",
+                "Rotation levers measure physical retake/defuse outcomes across fixed scenario probes and can set "
+                "gain when a defuse is added or the aggregate median retake delta improves by at least 1.0 s; "
+                "however, a single-scenario improvement can be diluted in the median across unchanged control probes.",
                 "default_site completion compares the new route with the old route to a different destination; a "
                 "faster opening is a route property, not an opponent-aware tactical gain.",
                 "Site rollouts have no opponents, damage, kills or sound; no opening-exposure signal can be "
@@ -1322,8 +1323,9 @@ def report():
         f"- Under the frozen paired evaluator, {len(gain_ids)} of {len(b_ledger)} enumerated neighbors set `gain` "
         f"({', '.join(gain_ids) if gain_ids else 'none'}); {len(objective_rows)} produced measurable opening or "
         f"retake rows, {len(defuse_rows)} changed a retake defuse outcome and {len(loss_rows)} lost one.",
-        "- Differences are real but narrow and uneven: rotation timing and departure timing change the command "
-        "trace, yet the evaluator cannot attribute a gain to them; site changes do reach objective outcomes.",
+        "- Differences are real but narrow and uneven: rotation timing measures physical retake/defuse probes "
+        "(though single-scenario gains can be diluted in the median across control probes), reducing an existing "
+        "departure delay can earn speed gain, and opponent-exposure timing benefits remain unmeasured locally.",
         "- The accepted foundation itself fails to settle the CT opening within 60 s on 2 of 5 maps during the "
         "audit (borgo, molo) while dust2, mirage and nevaio settle in 10-13 s. That is a behaviour difference "
         "inside the legal space, not a plan choice.", "",
@@ -1355,8 +1357,9 @@ def report():
         "- `expect_site` gain comes from the same frozen CT opening and reveal procedure on the same map, seat "
         "and reset (a faster paired retake component under the gain estimator); that is objective-level "
         "evidence under this evaluator only.",
-        "- Rotation and departure levers never produce a gain in this evaluator, even when their command changes "
-        "and their guards hold. No kill, damage, survival or win-rate gain is measurable locally.",
+        "- Rotation levers can produce local retake/defuse gain in principle (subject to median aggregation across "
+        "probes) and reducing an existing departure delay can earn speed gain, while opponent-exposure benefits "
+        "(kills, damage, survival, win rate) remain outside local evaluator coverage.",
         "- Component attribution: `propose()` and the diagnostics/prompts are byte-unchanged, so no gain is "
         "attributed to proposal quality or shared diagnostics; memory records attempts but no reuse effect was "
         "measured; the changed component is selection (measured safe candidates replace unmeasured proposals). "

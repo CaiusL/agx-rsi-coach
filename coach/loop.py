@@ -1789,6 +1789,7 @@ def manual_fps_plan(cfg, state, client, request_id):
         'status': 'waiting_runtime' if hosted.get('status') == fps_plan_workflow.RUNTIME_HOLD else (
             'waiting_evidence' if decision == 'need_evidence' else
             'inference_blocked' if decision == 'inference_blocked' else
+            'research_retained' if decision == 'research_retained' else
             'no_upload' if candidate else 'duplicate_skipped' if decision == 'duplicate' else 'no_candidate'),
         'research_status': wait,
         'reason': hosted.get('reason'),
@@ -2123,8 +2124,8 @@ def validate_fps_plan_release(state, draft):
     passed, report, assessment = fps_plan_workflow.assess(draft, runtime_focus, archive=archive)
     if not passed:
         return 'FPS plan failed current preflight: '+', '.join(sorted(failed_checks(report))), report
-    if (draft.get('publication') or {}).get('caution') and not assessment.get('gain'):
-        issue = 'The current paired evaluation did not reproduce a publication benefit.'
+    if (receipt := draft.get('publication')) and (
+            issue := fps_plan_workflow.publication_policy_issue(receipt, assessment)):
         return issue, report + '\nFAIL fps_plan_publication_evidence: ' + issue
     if (fps_plan_workflow.release_key(draft, archive, identity, runtime_focus) != key
             or generation != upload_control.generation()):

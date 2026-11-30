@@ -11,7 +11,7 @@ two validation retries inside a round and at most six candidate evaluations
 import hashlib
 import json
 
-POLICY_VERSION = 'fps-plan-lifecycle-2'
+POLICY_VERSION = 'fps-plan-lifecycle-3'
 RESEARCH_BUDGET = {'hypotheses': 3, 'llm_attempts': 6, 'evaluations': 6, 'validation_retries': 2}
 MAX_PROPOSAL_ROUNDS = 2
 
@@ -21,6 +21,7 @@ WAIT_STATES = {
     'need_evidence': {'session': 'waiting_evidence', 'retry': 'dependency', 'operator': False},
     'duplicate': {'session': 'duplicate_hypothesis', 'retry': 'new_hypothesis', 'operator': False},
     'rejected': {'session': 'hypothesis_rejected', 'retry': 'new_hypothesis', 'operator': False},
+    'research_retained': {'session': 'research_retained', 'retry': 'new_hypothesis', 'operator': False},
     'budget_exhausted': {'session': 'research_budget_exhausted', 'retry': 'new_evidence', 'operator': False},
     'monitoring_only': {'session': 'monitoring_only', 'retry': 'operator', 'operator': True},
     'inference_blocked': {'session': 'inference_blocked', 'retry': 'operator', 'operator': True},
@@ -83,7 +84,7 @@ def budget_status(rows, *, duplicates=0, resources=None):
 def retryable_deferral(plan):
     """A retryable hypothesis outcome is not a terminal cached evidence hold."""
     plan = plan or {}
-    if plan.get('decision') not in ('duplicate', 'rejected'):
+    if plan.get('decision') not in ('duplicate', 'rejected', 'research_retained'):
         return False
     wait = (plan.get('hosted_context') or {}).get('research_status') or {}
     budget = wait.get('budget') or {}
