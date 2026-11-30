@@ -31,6 +31,23 @@ The repository includes the public racing template and validated track assets. C
 
 Use the test command above so the test package installs its isolation first: model traces go to temporary storage, and an unmocked model request fails locally before reaching a provider. Unit tests never generate real model responses or write model-call entries into the running dashboard.
 
+### Reproduce the reviewed FPS v87 repair
+
+The [v87 replay repair plan and evidence](fps/docs/FPS_LOSS_REPAIR_2026_11_30.md)
+describe the weapon-selection, combat-tracking, and navigation fixes from the
+reviewed Molo and Nevaio losses. Build its exact local candidate using the
+original v87 ZIP supplied locally:
+
+```bash
+python -m coach.fps_loss_repair \
+  --reference /path/to/original-v87.zip \
+  --output /tmp/fps-v87-loss-repair
+```
+
+This produces a candidate ZIP, repaired executable source, and hash manifest.
+The original source and replay exports are not distributed with the patch.
+The command does not upload to AGX or change the protected runtime selection.
+
 ## Choose a model provider
 
 Edit `.env`, then restart the coach and dashboard. Change the base URL, model ID, and key together.
