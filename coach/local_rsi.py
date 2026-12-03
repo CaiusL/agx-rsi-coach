@@ -48,8 +48,11 @@ def _check_enabled(game):
 
 def _evidence_key(state, focus):
     trace = focus.get('training') or {}
+    from coach import fps_plan_workflow
+    archives = fps_plan_workflow.archive_dependency(state, focus) if trace.get('game') == 'fps' else None
     return (focus.get('match_id'), focus.get('status'), focus.get('seat'),
-            trace.get('version_id'), trace.get('source_hash'), continuous.evidence_version(state))
+            trace.get('version_id'), trace.get('source_hash'), continuous.evidence_version(state), archives,
+            state.get('outcome_account'))
 
 
 def _run_cycle(store, request, state, focus):

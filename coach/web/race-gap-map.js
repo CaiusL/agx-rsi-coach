@@ -176,7 +176,9 @@ function startGapInspector(report) {
   const inspector = byId('gap-inspector');
   byId('gap-target').textContent = remaining.length
     ? `${remaining.length} conditions outside ±${report.target_gap_s} s after four laps. Choose a condition and a section to inspect.`
-    : `No saved four-lap time is outside ±${report.target_gap_s} s.`;
+    : report.cases.some(row => Number.isFinite(row.sim?.gap_s))
+      ? `No saved four-lap time is outside ±${report.target_gap_s} s.`
+      : 'Gap maps appear once a four-lap comparison is available.';
   inspector.hidden = false;
   byId('gap-detail').hidden = !remaining.length;
   if (!remaining.length) {

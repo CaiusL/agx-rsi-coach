@@ -30,8 +30,11 @@ def weather_path(store, match):
 
 def retain_weather(store, record, files, sources):
     path = _weather_path(store, record['match_id'], 'weather-with-events')
-    if path.is_file():
-        return
+    if not path.is_file():
+        training._save(path, recorded_weather(record, files, sources))
+
+
+def recorded_weather(record, files, sources):
     for name in ('frames', 'events'):
         if public_match_data.sha(files[name]) != sources[name]['sha256']:
             raise ValueError('Public weather sources changed after verification.')
@@ -43,9 +46,17 @@ def retain_weather(store, record, files, sources):
     rows = [[row['tick'] - start, *(row['weather'][name] for name in WEATHER_COLUMNS)]
             for row in public_match_data.rows(files['frames'])
             if row.get('phase') == 'race' and row['tick'] >= start]
-    if (not rows or rows[0][0] > 12 or rows[-1][0]/60 < record['elapsed_s']
+    finish_s = record.get('elapsed_s')
+    # A proposal can use a complete weather tape even if nobody finished the race.
+    required_s = finish_s
+    if required_s is None:
+        ends = [row['tick'] for row in events if row.get('kind') == 'race_closed']
+        if len(ends) != 1 or ends[0] <= start:
+            raise ValueError('The race end tick is missing from the weather recording.')
+        required_s = (ends[0] - start - 18)/60
+    if (not rows or rows[0][0] > 12 or rows[-1][0]/60 < required_s
             or any(not 0 < b[0] - a[0] <= 18 for a, b in zip(rows, rows[1:]))):
-        raise ValueError('Recorded weather does not cover the winner’s race.')
+        raise ValueError('Recorded weather does not cover the race.')
     by_tick = {row[0]: row for row in rows}
     weather_event_ticks = set()
     for event in events:
@@ -60,10 +71,10 @@ def retain_weather(store, record, files, sources):
             raise ValueError('Public weather frame and event disagree on the condition.')
         by_tick[tick] = observation
         weather_event_ticks.add(tick)
-    training._save(path, {'match_id':record['match_id'], 'track':record['track'], 'profile':record['weather'],
-                         'official_finish_s':record['elapsed_s'], 'frame_sha256':sources['frames']['sha256'],
-                         'event_sha256':sources['events']['sha256'], 'weather_event_ticks':sorted(weather_event_ticks),
-                         'columns':['tick', *WEATHER_COLUMNS], 'rows':[by_tick[tick] for tick in sorted(by_tick)]})
+    return {'match_id':record['match_id'], 'track':record['track'], 'profile':record['weather'],
+            'official_finish_s':finish_s, 'frame_sha256':sources['frames']['sha256'],
+            'event_sha256':sources['events']['sha256'], 'weather_event_ticks':sorted(weather_event_ticks),
+            'columns':['tick', *WEATHER_COLUMNS], 'rows':[by_tick[tick] for tick in sorted(by_tick)]}
 
 
 def reference(store, focus):

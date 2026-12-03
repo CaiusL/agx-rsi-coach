@@ -465,3 +465,63 @@ def test_worker_context_feedback_is_bounded_and_missing_source_is_not_authorship
     assert sent['padding'] == near_cap['padding']
     assert 'previous_context_failure' not in sent
     assert racing_prompt.prompt_usage(cfg, provider.call_args.args[2], 3000)['wire_bytes'] <= 24000
+
+
+def test_compact_racing_adapter_budget_reporting_and_legacy_upgrade(tmp_path, monkeypatch):
+    import hashlib
+    from coach import racing_validation
+    from coach.bundle import build
+
+    wrapper = loop.runtime_code('racing')
+    adapted = racing_strategy.dispatcher(wrapper)
+    overhead = len(adapted.encode()) - len(wrapper.encode())
+    assert overhead < 1800
+
+    # Legacy trusted adapter upgrades cleanly; untrusted tampering still raises.
+    legacy = '_rsi_legacy = True\n'
+    legacy_wrapper = wrapper.rstrip() + racing_strategy.ADAPTER_MARKER + legacy
+    with pytest.raises(ValueError, match='Archived weather adapter differs'):
+        racing_strategy.dispatcher(legacy_wrapper)
+    monkeypatch.setattr(racing_strategy, 'LEGACY_ADAPTER_SHA256',
+                        frozenset({hashlib.sha256(legacy.encode()).hexdigest()}))
+    assert racing_strategy.dispatcher(legacy_wrapper) == adapted
+
+    # Near-1-MiB parent: compact scoped edit passes; oversized edit reports exact bytes.
+    driver = racing_driver.baseline()
+    strategy = seed('racing')
+    filler = '# ' + ('a' * 200_000) + '\n'
+    base_modules = {f'pad_{i}.py': filler for i in range(4)}
+    base_code = racing_driver.snapshot(wrapper, driver, modules=base_modules)
+    base_blob = build('racing', strategy, base_code)
+    current_source = racing_validation.source_budget({'code': base_code, 'strategy': strategy})['source_bytes']
+    # Leave ~2,300 B total source headroom (similar to a packed production archive).
+    pad_needed = (1024 ** 2 - current_source) - 2300
+    assert pad_needed > 20
+    modules = {**base_modules, 'pad_tail.py': '# ' + ('b' * (pad_needed - 3)) + '\n'}
+    tight_code = racing_driver.snapshot(wrapper, driver, modules=modules)
+    tight_blob = build('racing', strategy, tight_code)
+    archive = tmp_path / 'tight-parent.zip'
+    archive.write_bytes(tight_blob)
+    parent = {'bundle_sha256': racing_validation.sha(tight_blob), 'archive': str(archive),
+              'code': tight_code, 'strategy': strategy, 'id': 'tight-parent'}
+
+    budget = racing_validation.source_budget(parent, scoped=True, methods=['brake_capacity'])
+    assert 2200 <= budget['source_headroom_bytes'] <= 2400
+    assert budget['scoped_adapter_overhead_bytes'] == overhead
+    assert budget['available_edit_bytes'] > 0
+
+    plan = {'track': 'parkland', 'weather': 'dry', 'methods': ['brake_capacity'], 'parameters': [],
+            'hypothesis': 'Tight compact scoped braking check'}
+    diagnosis, _, _ = racing_experiment.diagnosis_context({}, {}, parent)
+    _, impl_required, _, _ = racing_experiment.implementation_context(parent, plan, [])
+    assert diagnosis['package_budget']['source_headroom_bytes'] == budget['source_headroom_bytes']
+    assert impl_required['artifact_contract']['package_budget']['available_edit_bytes'] == budget['available_edit_bytes']
+
+    compact_cand = racing_strategy.apply(parent, plan, {'name': 'compact-brake', 'methods': {
+        'brake_capacity': 'def brake_capacity(self):\n    return 6.0'}})
+    racing_validation.package_integrity(build('racing', compact_cand['strategy'], compact_cand['code']))
+
+    bloated_cand = racing_strategy.apply(parent, plan, {'name': 'bloated-brake', 'methods': {
+        'brake_capacity': 'def brake_capacity(self):\n    x = ' + repr('z' * 4000) + '\n    return 6.0'}})
+    with pytest.raises(racing_driver.PackageBudgetError, match='exceeds the kit source budget'):
+        racing_validation.package_integrity(build('racing', bloated_cand['strategy'], bloated_cand['code']))

@@ -8,6 +8,40 @@ from coach.racing_multicar import NativeField, _following_cap
 
 
 class MulticarReplayTests(unittest.TestCase):
+    def test_native_collision_distinguishes_crossover_levels_and_keeps_boundary_sweeps(self):
+        levels = [{"kind": "bridge", "s_start": 4750., "s_end": 4770.},
+                  {"kind": "tunnel", "s_start": 2350., "s_end": 2400.}]
+        for ego, ego_before, peer_start, peer_end, collision in (
+            (4755., 4754., 2380., 2381., False),
+            (2381., 2380., 4754., 4755., False),
+            (4755., 4754., 4753., 4754., True),
+            (4755., 4751.5, 2380., 2381., True),
+            (4755., 4754., 2397., 2398.5, True),
+        ):
+            with self.subTest(ego=ego, ego_before=ego_before, peer_start=peer_start, peer_end=peer_end):
+                replay = NativeField.__new__(NativeField)
+                replay.track = SimpleNamespace(id='crossover', raw={'structures': levels},
+                                               project=Mock(return_value=(ego_before, 0., 0)))
+                replay.contact, replay.ego, replay.wall, replay.gaps = None, None, 3., {}
+                replay._advance_while_ego_in_pit = Mock()
+                replay._positions = Mock(return_value={'1': (peer_start, 0., 30.)})
+                replay.native = Mock()
+                replay.native.swept_obb_check.return_value = (True, -.2)
+                rival = SimpleNamespace(x=.5, y=-2., yaw=0., s=peer_start)
+                replay.field = SimpleNamespace(sims={'1': SimpleNamespace(state=rival)})
+
+                def step(*_):
+                    rival.s, rival.y = peer_end, 2.
+                    return []
+
+                replay._step_field = step
+                state = SimpleNamespace(x=1., y=0., yaw=0., s=ego, i_trk=0, n=0., vx=30., vy=0.)
+                rules = SimpleNamespace(geometry=Mock(), _station=ego, events=[])
+                rules.geometry.wall_clearance.return_value = (2., None)
+                self.assertEqual(replay.check_step(rules, 100, (0., 0., 0.), state), collision)
+                self.assertEqual(replay.native.swept_obb_check.call_count, int(collision))
+                self.assertEqual(len(rules.events), int(collision))
+
     def test_closing_rival_can_brake_for_live_ego_without_blocking_an_open_lane(self):
         rival = (999., 0., 30.)
         self.assertLess(_following_cap(rival, [(8., 0., 21.)], 1000.), 21.)

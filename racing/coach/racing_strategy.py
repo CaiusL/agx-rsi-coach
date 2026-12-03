@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import hashlib
 import io
 import json
 import math
@@ -34,6 +35,9 @@ FORBIDDEN_NAMES = {
 }
 ADAPTER = ROOT / 'racing/runtime/condition_policy.py'
 ADAPTER_MARKER = '\n# COMP trusted condition policy\n'
+LEGACY_ADAPTER_SHA256 = frozenset({
+    '84dded6ef837bf3eaa253da4a1913908c65cbf73c457b6b35bc69e42e7647b3e',
+})
 MATRIX = tuple((track, weather) for track in racing_coverage.TRACKS for weather in racing_coverage.PROFILES)
 
 
@@ -59,9 +63,11 @@ def dispatcher(wrapper):
     base, marker, archived = wrapper.partition(ADAPTER_MARKER)
     source = ADAPTER.read_text()
     if marker:
-        if archived != source:
-            raise ValueError('Archived weather adapter differs from the current trusted adapter')
-        return wrapper
+        if archived == source:
+            return wrapper
+        if hashlib.sha256(archived.encode()).hexdigest() in LEGACY_ADAPTER_SHA256:
+            return base.rstrip() + ADAPTER_MARKER + source
+        raise ValueError('Archived weather adapter differs from the current trusted adapter')
     names = {node.name for node in ast.parse(base).body if isinstance(node, ast.FunctionDef)}
     if not {'_apply', 'init', 'act', 'select_track'} <= names:
         raise ValueError('This archived dispatcher requires an operator-reviewed weather adapter')
@@ -354,15 +360,19 @@ def apply(parent, plan, artifact):
         wrapper = dispatcher(wrapper)
     if book == parent['strategy'] and source == racing_driver.unpack(parent['code'])[1]:
         raise ValueError('The proposed strategies have the same effective source and parameters')
-    name = artifact.get('name')
-    if not isinstance(name, str):
-        raise ValueError('Supply a distinct strategy name')
-    book.update(name=name[:48], thesis=plan['hypothesis'][:600])
-    if not book['name'].strip() or book['name'] == parent['strategy'].get('name'):
-        raise ValueError('An experiment needs a distinct strategy name')
     code = racing_driver.snapshot(wrapper, source, racing_profiles.profiles(parent['code']),
                                   modules=modules, pace_imports=pace_imports)
-    return {'strategy': book, 'code': code}
+    candidate = {'strategy': book, 'code': code}
+    name = artifact.get('name')
+    name = name[:48] if isinstance(name, str) else ''
+    parent_name = (parent['strategy'].get('name') or '').strip().casefold()
+    if not name.strip() or name.strip().casefold() == parent_name:
+        digest = functional_identity(candidate)
+        name = f'Racing {digest[:16]}'
+        if name.casefold() == parent_name:
+            name = f'Racing {digest[:24]}'
+    book.update(name=name, thesis=plan['hypothesis'][:600])
+    return candidate
 
 
 def package_changes(parent_blob, candidate_blob, parent, candidate, plan, artifact):
@@ -430,14 +440,21 @@ def integrate(parent, steps, name):
                                     'thesis': 'Combine independently confirmed strategy changes.'}}
 
 
-def functional_identity(candidate):
+def functional_identity(candidate, *, legacy=False):
     """Ignore prose, comments and source formatting when checking repeated experiments."""
-    import hashlib
     wrapper, driver = racing_driver.unpack(candidate['code'])
-    tree = ast.parse(driver)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            node.body = _without_docstring(node.body)
+    def source_key(source):
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                node.body = _without_docstring(node.body)
+        return ast.dump(tree)
+
     book = {key: value for key, value in candidate['strategy'].items() if key not in ('name', 'thesis')}
-    key = json.dumps([ast.dump(ast.parse(wrapper)), ast.dump(tree), book], sort_keys=True)
+    parts = [ast.dump(ast.parse(wrapper)), source_key(driver), book]
+    if not legacy:
+        modules, pace_imports = racing_driver.package_support(candidate['code'])
+        if modules or pace_imports:
+            parts.append([{name: source_key(body) for name, body in modules.items()}, pace_imports])
+    key = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()

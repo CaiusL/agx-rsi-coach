@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
-from coach import fps_engine_maps, fps_engine_sim, fps_plan, fps_plan_metrics
+from coach import fps_engine_maps, fps_engine_sim, fps_opening_encounter, fps_plan, fps_plan_metrics
 from coach.fps_live_budget import HELPERS, _load
 from coach.fps_tactics import base_observation
 from coach.gate_fps import action_error
@@ -529,7 +529,7 @@ def _rotation_cases(policies, plans, mapping, nav, lever, world=None, *, fuse_se
 
 
 def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=None, splits=("standard", "held_out"),
-                   reset_seed=RESET_SEED, fuse_seconds=ROTATION_FUSE_SECONDS):
+                   reset_seed=RESET_SEED, fuse_seconds=ROTATION_FUSE_SECONDS, encounter_rows=None):
     openings, rotations = [], []
     for record in records:
         world = env.World(record)
@@ -537,6 +537,9 @@ def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=Non
         lanes = {(case["side"], case["target"]): case for case in nav.scenarios(mapping) if case["origin"] == "spawn"}
         for side, role, seat, mode in OPENING_ROLES[lever]:
             origin = lanes[(side, "A")]
+            used_targets = sorted({plans[key][lever] for key in ("reference", "candidate")})
+            opposition = (fps_opening_encounter.fixtures(world, [lanes[(side, target)] for target in used_targets])
+                          if encounter_rows is not None else {})
             # The existing held-out generator is keyed by route ID. Generate
             # the reset once and apply that identical pose/yaw to both sites.
             varied = nav.varied_resets(world, [origin], reset_seed)[0]
@@ -544,6 +547,7 @@ def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=Non
                 if split not in splits:
                     continue
                 treatments = {}
+                contact = {}
                 for key, plan in plans.items():
                     lane = lanes[(side, plan[lever])]
                     case = {
@@ -558,6 +562,16 @@ def _opening_cases(policies, plans, lever, records, nav, env, *, delay_field=Non
                             case = nav.ct_setup_case(case, hold)
                     treatments[key] = _opening_run(policies[key], world, case, role, nav,
                                                    fuse_seconds=fuse_seconds)
+                    if arm_fixture := fps_opening_encounter.resolve_fixture(opposition.get(split), lane["target"]):
+                        _init(policies[key], seat)
+                        encounter = fps_opening_encounter.Encounter(world, arm_fixture, side)
+                        observed = nav.run_case(world, case, policies[key], encounter=encounter)
+                        contact[key] = {**_objective_metrics(observed, case), **encounter.metrics(),
+                                        "fixture_position": arm_fixture["position"]}
+                if encounter_rows is not None:
+                    encounter_rows.append({"map_id": mapping["id"], "side": side, "role": role, "split": split,
+                                           "fixture": opposition.get(split),
+                                           **(contact or {"reference": {}, "candidate": {}})})
                 declared = all((result["emitted_decision"] or {}).get("site") == result["selected_site"]
                                for result in treatments.values())
                 commands = [treatments[key]["first_objective_command"] for key in ("reference", "candidate")]
@@ -586,14 +600,14 @@ def evaluator_identity():
     files = [Path(__file__), Path(__file__).with_name("gate_fps.py"), Path(__file__).with_name("fps_tactics.py"),
              Path(__file__).with_name("fps_plan_metrics.py")]
     from coach import fps_engine_env as env, fps_full_navigation as nav
-    files.extend(Path(module.__file__) for module in (env, nav, fps_engine_sim))
+    files.extend(Path(module.__file__) for module in (env, nav, fps_engine_sim, fps_opening_encounter))
     return {"schema": SCHEMA, "reset_seed": RESET_SEED,
             "sha256": {file.name: _sha(file.read_bytes()) for file in files}}
 
 
 def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, fields=None, records=None,
              study=None, splits=("standard", "held_out"), reset_seed=RESET_SEED,
-             retake_fuse_seconds=ROTATION_FUSE_SECONDS) -> dict:
+             retake_fuse_seconds=ROTATION_FUSE_SECONDS, predicted_outcome=None) -> dict:
     """Measure the actual changed decisions across exact verified ZIPs."""
     archives = {"reference": reference_archive, "candidate": candidate_archive}
     identities = {key: fps_plan.verify(archive, study=study) for key, archive in archives.items()}
@@ -618,6 +632,9 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
         "gain": False, "cases": [], "rotations": [], "limits": LIMITS,
         "retake_fuse_seconds": retake_fuse_seconds,
     }
+    encounter_rows = [] if predicted_outcome == 'opening_survival' else None
+    if encounter_rows is not None:
+        result['opening_survival'] = fps_opening_encounter.summarize([])
     identity["evaluator_sha256"] = evaluator_identity()["sha256"]
     try:
         from coach import fps_engine_env as env, fps_full_navigation as nav
@@ -647,7 +664,8 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
                 else:
                     rows, rotations = _opening_cases(policies, plans, opening_field, records, nav, env,
                                                      delay_field=delay_field, splits=splits, reset_seed=reset_seed,
-                                                     fuse_seconds=retake_fuse_seconds)
+                                                     fuse_seconds=retake_fuse_seconds,
+                                                     encounter_rows=encounter_rows)
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         return {**result, "status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
 
@@ -702,6 +720,14 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     score["rotation_guard_failures"] = guard_failures
     objective_losses = score.get("lost_completions", []) + score.get("lost_defuses_after_setup", [])
     local_gain = fps_plan_metrics.gain(score)
+    if encounter_rows is not None:
+        encounter = fps_opening_encounter.summarize(encounter_rows)
+        result['opening_survival'] = encounter
+        score['opponent_free_objective_gain'] = local_gain
+        score['opening_survival'] = {key: encounter[key] for key in ('status', 'cohorts', 'gain')}
+        score['evidence_levels']['L4_contextual'] = ('paired synthetic first-contact probes' if encounter['status'] == 'measured'
+                                                     else 'unmeasured opening-survival claim')
+        local_gain = encounter['gain']
     expected_changes = len(rows) if opening_field in OPENING_ROLES else 1
     ok = bool(changed and changed >= expected_changes and paired == len(decisions) and not errors and not guard_failures)
     reason = "Paired callbacks emitted a different legal plan decision."

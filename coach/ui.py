@@ -25,7 +25,7 @@ from coach.omlx import TRACE, _trace, request_payload
 from coach import manual_jobs,series,hybrid_ml,improvement_queue,fps_code_quality,model_switch,awareness,racing_rules,validation_policy
 from coach import racing_experiment, racing_retained
 from coach import release_preview, sessions, upload_control
-from coach import local_rsi
+from coach import monitor_accounts, local_rsi
 
 STATE = ROOT / "state"
 WEB = Path(__file__).resolve().parent / "web"
@@ -148,7 +148,7 @@ def _slot(game: str, record: dict,series_start=None) -> dict:
         try:
             import uuid
             mid=str(uuid.UUID(str(last.get('match_id'))))
-            played=json.loads((STATE/'logs'/'fps'/f'{mid}.json').read_text())
+            played=json.loads((monitor_accounts.logs(STATE, game)/f'{mid}.json').read_text())
             version=(played.get('played_strategy') or {}).get('name')
         except (OSError,ValueError,TypeError):pass
         kda={'kills':facts.get('our_kills'),'deaths':facts.get('our_deaths'),'assists':facts.get('our_assists'),
@@ -198,7 +198,7 @@ def game_overview(game: str, state: dict) -> dict:
         try:
             import uuid
             mid = str(uuid.UUID(str(latest['last_match'])))
-            logged = json.loads((STATE/'logs'/game/(mid+'.json')).read_text())
+            logged = json.loads((monitor_accounts.logs(STATE, game)/(mid+'.json')).read_text())
             latest['name'] = (logged.get('played_strategy') or {}).get('name')
         except (OSError, ValueError, TypeError):
             pass
@@ -368,12 +368,14 @@ def _rounds(*, background: bool = False) -> dict:
 
 
 def fps_draft_release_blocker(state, draft):
-    from coach import fps_plan, fps_plan_workflow
+    from coach import fps_plan_workflow
     from coach.loop import _operator_fps_revision
 
+    if fps_plan_workflow.is_played_research(draft):
+        return fps_plan_workflow.RESEARCH_ONLY_REASON
     if fps_plan_workflow.is_plan(draft):
         try:
-            fps_plan.require_protected_runtime(fps_plan_workflow.shared_agent_id(state), draft.get('fps_plan') or {})
+            fps_plan_workflow.require_draft_runtime(state, draft.get('fps_plan') or {}, draft=draft)
         except (OSError, ValueError) as exc:
             return str(exc)
     elif not _operator_fps_revision(draft):
@@ -438,10 +440,14 @@ def manual_result_view(state,game):
         focus = slot.get('last') or {}
         trace = focus.get('training') or {}
         if focus.get('match_id') and hosted.get('match_id'):
-            try:
-                pin = fps_plan.protected_runtime_pin(fps_plan_workflow.shared_agent_id(state)) or {}
-            except (OSError, ValueError):
-                pin = {}
+            latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+            if state.get('fps_monitor_upload') and latest.get('version_id') and latest.get('bundle_sha256'):
+                pin = {'agx_version_id': latest['version_id'], 'bundle_sha256': latest['bundle_sha256']}
+            else:
+                try:
+                    pin = fps_plan.protected_runtime_pin(fps_plan_workflow.shared_agent_id(state)) or {}
+                except (OSError, ValueError):
+                    pin = {}
             if (result['status'] in ('waiting_evidence', 'waiting_runtime')
                     and focus['match_id'] != hosted['match_id'] and pin and focus.get('status') == 'succeeded'):
                 package = series.played_identity('fps', focus)
@@ -523,7 +529,7 @@ def board() -> dict:
     games = {}
     states = {}
     for game in ("racing", "fps"):
-        path = STATE / f"{game}.json"
+        path = monitor_accounts.state_path(STATE, game)
         try:
             state = json.loads(path.read_text()) if path.is_file() else {}
         except (OSError, json.JSONDecodeError):
@@ -535,7 +541,11 @@ def board() -> dict:
         racing_research = racing_experiment.view(state) if game == 'racing' and state.get('racing_research') else None
         if racing_research is not None and _ui_cfg is not None:
             from coach.loop import uploads_remaining
-            if key := _ui_cfg.account_key('racing', 'A'):
+            try:
+                key = upload_control.account_key(upload_control.target())
+            except ValueError:
+                key = _ui_cfg.account_key('racing', 'A')
+            if key:
                 racing_research['uploads_remaining'] = uploads_remaining(_ui_cfg, key)
         games[game] = {
             **game_overview(game, state),
@@ -566,12 +576,13 @@ def board() -> dict:
             "A": _slot(game,state.get('A') or {},(state.get('counted_series') or {}).get('starts_at')),
             "B": _slot(game,state.get('B') or {},(state.get('counted_series') or {}).get('starts_at')),
         }
-    try:
-        selected_key = upload_control.account_key(upload_control.target())
-        for game in games:
-            games[game]['upload_target_is_observed'] = bool(_ui_cfg and selected_key == _ui_cfg.account_key(game, 'A'))
-    except ValueError:
-        for game in games:
+    cfg = _ui_cfg or load_service()
+    for game in games:
+        try:
+            selected_key = upload_control.account_key(upload_control.target())
+            observed_key = monitor_accounts.key(cfg, STATE, game)
+            games[game]['upload_target_is_observed'] = selected_key == observed_key
+        except ValueError:
             games[game]['upload_target_is_observed'] = False
     coach_pid=_coach_pid()
     pending={game:manual_jobs.read(STATE/f'manual_improve_{game}.json') for game in ('fps','racing')}
@@ -581,6 +592,9 @@ def board() -> dict:
     queue=improvement_queue.view(states,improvement_queue.read(),pending,coach_pid,
                                  research=continuous.view(STATE),cfg=research_cfg)
     monitor = upload_control.monitoring_only()
+    monitors = {game: monitor_accounts.view(cfg, state, STATE, game) for game, state in states.items()}
+    if 'racing_monitor_upload' in states['racing'] and not monitors['racing']['reason']:
+        _, monitors['racing']['reason'] = racing_experiment.research_parent(states['racing'])
     return {
         "at": time.time(),
         "monitoring_only": monitor,
@@ -590,6 +604,7 @@ def board() -> dict:
         "events": events, "games": games, "rounds": _rounds(background=True),
         "coach_pid": coach_pid, "omlx": _omlx_models(),"improvement_queue":queue,
         "model_provider":model_switch.status(),
+        **{f'{game}_monitor': view for game, view in monitors.items()},
         "upload_control":{**upload_control.read(), "monitoring_only": monitor,
                           "runtime_ready":upload_control.runtime_ready(coach_pid),
                           "account":upload_control.target(), "accounts":upload_control.accounts()},
@@ -600,7 +615,7 @@ def context_bundle() -> dict:
     """Real coach state the chat can attach, so answers are about this run."""
     games = {}
     for game in ("racing", "fps"):
-        path = STATE / f"{game}.json"
+        path = monitor_accounts.state_path(STATE, game)
         try:
             state = json.loads(path.read_text()) if path.is_file() else {}
         except (OSError, json.JSONDecodeError):
@@ -820,11 +835,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "unauthorized"}, 401)
             return
         path = self.path.split("?", 1)[0]
+        monitor_game = next((game for game in monitor_accounts.GAMES if path == f'/api/{game}-monitor'), None)
         local_action = path.rsplit('/', 1)[-1]
         local_game = next((game for game in local_rsi.GAMES if path == f"/api/games/{game}/{local_action}"), None)
         if local_action not in ('local-rsi', 'stop-local-rsi', 'replan-local-rsi'):
             local_game = None
-        if (upload_control.monitoring_only() and path != '/api/upload-control'
+        if (upload_control.monitoring_only() and path != '/api/upload-control' and not monitor_game
                 and not (local_game and (local_action == 'stop-local-rsi' or upload_control.local_rsi_enabled(local_game)))):
             self.close_connection = True
             self._json({"error": "Monitoring-only mode allows dashboard and evidence reads."}, 409)
@@ -876,6 +892,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'error':'The Mac sim could not prepare the proposal replay.'}, 422)
             else:
                 self._json(replay)
+            return
+        if monitor_game:
+            origin = self.headers.get('Origin')
+            if origin and origin != 'http://' + self.headers.get('Host', ''):
+                self._json({'error':'Open the dashboard directly to select a monitoring account.'}, 403)
+                return
+            if not isinstance(payload, dict) or not isinstance(payload.get('account'), str):
+                self._json({'error':'Choose a monitoring account.'}, 400)
+                return
+            try:
+                pending = monitor_accounts.request(_ui_cfg or load_service(), STATE, monitor_game, payload['account'])
+            except ValueError as exc:
+                self._json({'error':str(exc)}, 400)
+                return
+            except OSError:
+                self._json({'error':'Could not save the monitoring account.'}, 500)
+                return
+            self._json({'ok':True, 'pending':bool(pending)}, 202)
             return
         if path == '/api/upload-control':
             origin = self.headers.get('Origin')
@@ -977,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             upload_control.require_allowed()
-            state = json.loads((STATE / f'{game}.json').read_text())
+            state = json.loads(monitor_accounts.state_path(STATE, game).read_text())
             result = upload_test.submit(load_service(), game, state, payload.get('draft_id'),
                                         payload.get('bundle_sha256'), payload.get('api_key'), payload.get('agent_id'))
         except AgxError as exc:
@@ -997,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             upload_control.require_allowed()
-            state = json.loads((STATE / f"{game}.json").read_text())
+            state = json.loads(monitor_accounts.state_path(STATE, game).read_text())
             draft = draft_view(state)
             if not draft or not draft["ready"] or draft["id"] != selected_id:
                 self._json({"error": "Select the current validated draft before uploading."}, 409)

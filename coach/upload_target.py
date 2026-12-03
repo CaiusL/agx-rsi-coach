@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import json
 import os
 import uuid
-from coach import upload_control
+from coach import monitor_accounts, round_control, series, upload_control
 from coach.agx import Agx, loads, new_key
 
 
@@ -47,13 +47,16 @@ def submit(cfg, game, state, selected_id, account, request_id=None, *, validatio
     if prior.get('status') in ('in_progress', 'uncertain'):
         raise ValueError('An earlier upload for this account needs AGX confirmation before another can start.')
     draft = state.get('draft') or {}
+    destination_key = upload_control.account_key(account)
+    round_control.require_upload_allowed(
+        monitor_accounts.publication_state(cfg, loop.STATE, game, destination_key), draft)
     if validation_report is None:
         error, report = loop.validate_release(game, state, selected_id)
         if error:
             raise ValueError(error)
     else:
         report = validation_report
-    client = Agx(cfg.base_url, upload_control.account_key(account))
+    client = Agx(cfg.base_url, destination_key)
     competition = loop.GAMES[game]['competition_id']
     _, _, raw = client.get(f'/api/v1/python-submissions/competitions/{competition}/registration')
     registration = loads(raw)
@@ -78,6 +81,9 @@ def submit(cfg, game, state, selected_id, account, request_id=None, *, validatio
     release_id = new_key()
     receipt = {'status':'in_progress', 'game':game, 'account':account, 'agent_id':agent_id,
                'draft_id':selected_id, 'request_id':request_id, 'release_id':release_id,
+               'account_id': monitor_accounts.account_id(destination_key),
+               'parent': draft.get('played_parent') or {'match_id': draft.get('source_match_id'),
+                   'bundle_sha256': (draft.get('racing_research') or {}).get('parent_sha256')},
                'started_at':datetime.now(timezone.utc).isoformat()}
     write(game, account, receipt)
     session = state.get('session') or {}
@@ -102,8 +108,12 @@ def submit(cfg, game, state, selected_id, account, request_id=None, *, validatio
                    finished_at=datetime.now(timezone.utc).isoformat())
     write(game, account, receipt)
     if ok:
+        publication = series.publication_identity(receipt.get('attempt') or {})
         state.setdefault('target_uploads', {})[account] = {'started_at':receipt['started_at'],
-                                                           'draft_id':selected_id, 'release_id':release_id}
+            'draft_id':selected_id, 'release_id':release_id, 'publication': publication, 'parent': receipt['parent']}
+        if game == 'racing' and publication:
+            from coach import racing_experiment
+            racing_experiment.record_publication(state, draft, publication)
     if scheduled and ok:
         session['target_receipt'] = {'account':account, 'draft_id':selected_id, 'release_id':release_id}
     label = next((a['label'] for a in upload_control.accounts() if a['id'] == account), 'selected account')

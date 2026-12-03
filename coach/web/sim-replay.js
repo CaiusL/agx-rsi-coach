@@ -76,7 +76,7 @@ function startReplay(data) {
     byId('replay-finish').textContent = `${ghost.result.completed_laps} laps · ${seconds(ghost.result.elapsed_s)}`;
   } else {
     byId('replay-title').textContent = data.current_comparison ? `${titleCase(data.track)} · Current build vs winner` :
-      proposal ? `${titleCase(data.track)} harness proposal replay` : `${titleCase(data.track)} Mac sim replay`;
+      proposal ? `${titleCase(data.track)} ${data.saved_preview ? 'saved ' : ''}harness proposal replay` : `${titleCase(data.track)} Mac sim replay`;
     byId('replay-weather').textContent = data.weather;
     if (baseline) byId('legend-baseline').textContent = baseline.label;
     byId('legend-candidate').textContent = candidate.label;
@@ -94,14 +94,17 @@ function startReplay(data) {
     const verdict = proposal.verdict.ok ? 'Harness test passed' : 'Harness test stopped';
     const through = candidate.result.recorded_weather_through_s;
     const heldWeather = candidate.result.elapsed_s > through ? ` The sim held the last recorded weather after ${seconds(through)}.` : '';
-    note.textContent = `${verdict} · ${proposal.verdict.reason} The playback below is a separate solo preview.${heldWeather}`;
+    const saved = data.saved_preview ? `Replay unavailable for ${data.saved_preview.requested_name}. Showing the saved preview for ${proposal.name}. ` : '';
+    const winnerStatus = ghost ? '' : ' The source race has no verified winner finish.';
+    note.textContent = `${saved}${verdict} · ${proposal.verdict.reason} The playback below is a separate solo preview.${winnerStatus}${heldWeather}`;
     note.hidden = false;
     byId('replay-margin-card').hidden = true;
     byId('replay-margin-note').hidden = true;
   }
-  if (data.record) {
+  const sourceMatch = data.record?.match_id || (proposal ? data.source_match_id : null);
+  if (sourceMatch) {
     const source = byId('replay-source');
-    source.href = `https://agx.cool/#/matches/${encodeURIComponent(data.record.match_id)}`;
+    source.href = `https://agx.cool/#/matches/${encodeURIComponent(sourceMatch)}`;
     source.hidden = false;
   }
   if (differentRace) {
@@ -134,11 +137,12 @@ function startReplay(data) {
     const crossings = recordedRuns.map(run => run.result.lap_crossings_s[laps - 1]);
     if (!ghostOnly && crossings.every(Number.isFinite)) {
       const gap = elapsed => {
-        const value = elapsed - crossings[2];
+        const value = elapsed - ghost.result.lap_crossings_s[laps - 1];
         return `${value < 0 ? '−' : '+'}${seconds(Math.abs(value))}`;
       };
       const pace = byId('replay-winner-pace');
-      const result = data.current_comparison ? gap(crossings[1]) : `${gap(crossings[0])} → ${gap(crossings[1])}`;
+      const result = data.current_comparison ? gap(candidate.result.lap_crossings_s[laps - 1]) :
+        `${gap(crossings[0])} → ${gap(crossings[1])}`;
       pace.textContent = `After ${laps} ${laps === 1 ? 'lap' : 'laps'} vs ${ghost.label} · ${result}`;
       pace.hidden = false;
     }
@@ -522,30 +526,29 @@ async function showWinnerComparison() {
       const outcome = tr.insertCell();
       if (!sim) {
         outcome.textContent = pendingText[row.state];
-        if (currentComparison) tr.insertCell().textContent = '—';
-        continue;
+      } else {
+        const end = sim.end === 'finished' ? (sim.clean ? 'clean finish' : 'finish with incident') : sim.end.replaceAll('_', ' ');
+        outcome.textContent = `${sim.completed_laps} laps · ${end}`;
+        const event = sim.events?.[0];
+        if (event) {
+          const note = document.createElement('small');
+          note.className = 'comparison-case-note';
+          const station = Number.isFinite(event.s_m) ? ` at ${Math.round(event.s_m).toLocaleString()} m` : '';
+          note.textContent = `${titleCase(event.kind.replaceAll('_', ' '))}${station}`;
+          outcome.append(note);
+        }
+        if (sim.held_weather_tail_s > 0) {
+          const note = document.createElement('small');
+          note.className = 'comparison-case-note';
+          note.textContent = `Last weather held for ${seconds(sim.held_weather_tail_s)}`;
+          outcome.append(note);
+        }
       }
-      const end = sim.end === 'finished' ? (sim.clean ? 'clean finish' : 'finish with incident') : sim.end.replaceAll('_', ' ');
-      outcome.textContent = `${sim.completed_laps} laps · ${end}`;
-      const event = sim.events[0];
-      if (event) {
-        const note = document.createElement('small');
-        note.className = 'comparison-case-note';
-        const station = Number.isFinite(event.s_m) ? ` at ${Math.round(event.s_m).toLocaleString()} m` : '';
-        note.textContent = `${titleCase(event.kind.replaceAll('_', ' '))}${station}`;
-        outcome.append(note);
-      }
-      if (sim?.held_weather_tail_s > 0) {
-        const note = document.createElement('small');
-        note.className = 'comparison-case-note';
-        note.textContent = `Last weather held for ${seconds(sim.held_weather_tail_s)}`;
-        outcome.append(note);
-      }
-      if (currentComparison && winner.playable) {
+      if (currentComparison && winner?.playable) {
         const link = document.createElement('a');
-        link.href = `/sim-replay.html?winners=current&match=${encodeURIComponent(winner.match_id)}`;
-        link.textContent = 'Watch replay';
-        link.setAttribute('aria-label', `Watch ${titleCase(row.track)} ${titleCase(row.weather)} replay`);
+        link.href = `/sim-replay.html?${sim ? 'winners=current&match=' : 'view=winner&ghost='}${encodeURIComponent(winner.match_id)}`;
+        link.textContent = sim ? 'Watch replay' : 'Watch winner';
+        link.setAttribute('aria-label', `Watch ${titleCase(row.track)} ${titleCase(row.weather)} ${sim ? 'comparison' : 'winner'} replay`);
         tr.insertCell().append(link);
       } else if (currentComparison) tr.insertCell().textContent = '—';
     }
@@ -611,6 +614,7 @@ async function loadSelection() {
     link.hidden = false;
     return startReplay(winnerOnly ? winner : { ...matched, record: winner.record, ghost: winner.ghost });
   }
+  if (winnerOnly) return startReplay(winner);
   const sim = await loadReplay().catch(() => null);
   if (sim?.track?.toLowerCase() !== winner.track) return startReplay({ ...winner, missingComparison: true });
   link.href = compareGhost ? url : `${url}&compare=1`;

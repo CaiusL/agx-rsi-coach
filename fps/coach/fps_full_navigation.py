@@ -286,7 +286,7 @@ def ct_setup_case(case, hold):
             'graph_distance_m': math.dist(case['start'], point)}
 
 
-def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=None):
+def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=None,encounter=None):
     if not case['waypoints']:
         return {**{k:v for k,v in case.items() if k!='waypoints'},'status':'unavailable','reason':'Missing start/mid/site or no public graph route',
                 'arrived':False,'prompt_completion':False}
@@ -392,10 +392,14 @@ def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=
                 obs['round_tick']=obs['match_tick']=start_tick+index*3
                 obs['me'].update({k:getattr(state,k) for k in ('x','y','z','vx','vy','vz','yaw','pitch','grounded','crouch','movement_mode','ladder_id')})
                 if carrier:obs['bomb']['position']=before
+                if encounter is not None and not encounter.observe(obs):
+                    break
                 action=policy.act(copy.deepcopy(obs));obs.pop('map',None)
                 from coach.gate_fps import action_error
                 problem=action_error(action)
                 if problem or getattr(policy,'_gate_empty_errors',[]):raise ValueError(problem or 'Suppressed policy exception')
+                if encounter is not None:
+                    encounter.act(action, obs['match_tick'])
             distance=math.dist(before,case['goal']);near=distance<(case['radius']-.5 if case['mode']=='plant' else 2.8)
             task=near and state.grounded and (learner or action.get('use')==('plant' if case['mode']=='plant' else 'defuse'))
             if task and not learner:task=objective_ready(world,state,case,held)
@@ -435,7 +439,8 @@ def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=
             # work is performed exclusively by the agent's actual use commands.
             held=held+1 if task and math.hypot(state.vx,state.vy)<=.1+1e-9 else 0
             max_held=max(held,max_held)
-            arrived=settled>=settled_count if learner or case['mode']=='setup' else held*DT>=work_s
+            completed=settled>=settled_count if learner or case['mode']=='setup' else held*DT>=work_s
+            arrived=completed or (encounter is not None and arrived)
             # ML has no plant/defuse work. Being inside the much wider site
             # zone must not hide a stall outside its exact-centre endpoint.
             motion.step(state,action,index,objective_work=(not learner and task and stationary) or (final_near and stationary))
@@ -445,7 +450,7 @@ def run_case(world,case,policy,*,learner=False,navigation='raw',traversal_costs=
                     aim_error=type(exc).__name__+': '+str(exc)[:150]
                     aim=None
             if learner:previous=action_index
-            if arrived:break
+            if arrived and (encounter is None or encounter.complete or encounter.contact is None):break
         except Exception as exc:error=type(exc).__name__+': '+str(exc)[:180];break
     elapsed_ticks=index if fuse_expired else index+1
     result=outcome(case,elapsed_ticks*DT,arrived,motion,allowance,[state.x,state.y,state.z],

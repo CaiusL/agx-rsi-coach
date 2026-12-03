@@ -165,13 +165,28 @@ def run(match, seat, package, source, checkpoint=None, compare=None, target=None
             rank=1+sum(key(v['completed_laps'],v['race_status'],v['control_line_crossing_s'],peers[int(k)]['s'])<trial
                        for k,v in field.items() if int(k)!=seat)
     original=slim(ours)
+    calibration = None
+    package_sha = pub.sha(package)
+    if package_sha == verified['source_hash']:
+        official_time = ours.get('control_line_crossing_s')
+        comparable_finish = (result['end'] == 'finished' and ours.get('race_status') == 'finished'
+                             and simulated_laps == ours.get('completed_laps') and official_time is not None)
+        calibration = {'match_id': match, 'official_position': ours.get('final_position'),
+                       'predicted_position': rank,
+                       'position_error': rank - ours['final_position']
+                       if rank is not None and type(ours.get('final_position')) is int else None,
+                       'lap_error': simulated_laps - ours['completed_laps']
+                       if type(ours.get('completed_laps')) is int else None,
+                       'finish_time_error_s': round(result['elapsed_s'] - official_time, 3) if comparable_finish else None}
     p3_progress=next((car['s'] for car in final_frame['cars'] if car['seat']==p3seat),None) if final_frame else None
     return dict(match=match,seat=seat,track=track.id,weather=official['weather_by_phase']['race'],official_deadline_s=limit/60,checkpoint_tick=grid['tick'],
                 official=original,p3_seat=p3seat,p3=slim(p3),p3_terminal_station_m=p3_progress,forecast_rank=rank,
                 p3_lap_delta=simulated_laps-final_laps,
                 p3_timed_finish_gap_s=result['elapsed_s']-p3['control_line_crossing_s']
                 if result['end']=='finished' and p3['race_status']=='finished' and simulated_laps==final_laps else None,
-                evaluator=field_fingerprint(),bundle_sha256=pub.sha(package),raced_sha256=verified['source_hash'],
+                evaluator=field_fingerprint(),bundle_sha256=package_sha,raced_sha256=verified['source_hash'],
+                parent_calibration=calibration,
+                field_assumptions='Recorded rivals, recorded weather, local ego dynamics and a fixed race deadline.',
                 effective_design_sha256=design_sha,
                 trace_sha256=verified['sha256'],
                 frame_sha256=official['source_files']['frames']['sha256'],

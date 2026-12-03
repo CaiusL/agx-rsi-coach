@@ -11,7 +11,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
-MAX_DAILY_UPLOADS = 5
 DEFAULT_RACING_PROMPT_BYTES = 24_000
 _worker_selection = ContextVar('worker_model_selection', default=None)
 
@@ -120,7 +119,7 @@ def _service_settings(values):
         racing_a=values.get("RACING_A_KEY", ""), racing_b=values.get("RACING_B_KEY", ""),
         fps_a=values.get("FPS_A_KEY", ""), fps_b=values.get("FPS_B_KEY", ""),
         poll_seconds=max(15, int(values.get("POLL_SECONDS") or 60)),
-        max_uploads=min(configured_cap, MAX_DAILY_UPLOADS) if configured_cap > 0 else MAX_DAILY_UPLOADS,
+        max_uploads=max(0, configured_cap),
         ui_host=values.get("UI_HOST") or "127.0.0.1", ui_token=values.get("UI_TOKEN", ""),
         counted_start_at=counted_start,
     )

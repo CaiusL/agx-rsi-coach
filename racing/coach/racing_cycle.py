@@ -3,7 +3,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 
-from coach import racing_reference, training
+from coach import monitor_accounts, racing_reference, training
 
 
 @lru_cache(maxsize=20)
@@ -219,7 +219,7 @@ def _priority_cases(state, latest):
         return
     targets = [(damage[0]['scope'], damage[0])] if damage else unresolved(state, None if parked else scope)
     for target,case in targets:
-        path = loop.STATE/'logs/racing'/f"{case['match_id']}.json"
+        path = monitor_accounts.logs(loop.STATE, 'racing')/f"{case['match_id']}.json"
         try:
             focus = _cached(path)['result']
         except (KeyError,OSError,ValueError):
@@ -258,7 +258,7 @@ def restore_priority_replay(client,state,latest):
             continue
         if verified_replay(mid):
             continue
-        focus = {**_cached(loop.STATE/'logs/racing'/f'{mid}.json')['result'], '_racing_research_replay':True}
+        focus = {**_cached(monitor_accounts.logs(loop.STATE, 'racing')/f'{mid}.json')['result'], '_racing_research_replay':True}
         focus['training'] = training.read(client,'racing',focus,background=True)
         if (focus['training'] or {}).get('status') == 'verified':
             racing_match_data.read(client,focus,background=True)
@@ -267,7 +267,7 @@ def restore_priority_replay(client,state,latest):
 def verified_replay(mid):
     from coach import loop, racing_incident
     try:
-        focus = _cached(loop.STATE/'logs/racing'/f'{mid}.json')['result']
+        focus = _cached(monitor_accounts.logs(loop.STATE, 'racing')/f'{mid}.json')['result']
         raw, summary = training.paths('racing', mid, focus['seat'])
         trace = _cached(summary)
         stat = raw.stat()

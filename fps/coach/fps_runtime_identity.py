@@ -59,6 +59,27 @@ def latest_activation(state, store, agent):
     return current
 
 
+def _monitored_runtime(state, package):
+    latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+    if not (latest.get('version_id') and latest.get('bundle_sha256') and package):
+        return None
+    if not (series.matches_publication(package, latest)
+            and package.get('version_id') == latest['version_id']):
+        return None
+    schema = None
+    for path in fps_plan_workflow._find_archives_by_sha256(latest['bundle_sha256'], state=state):
+        try:
+            blob = path.read_bytes()
+            if fps_plan._sha(blob) == latest['bundle_sha256']:
+                members = fps_plan._members(blob, None)
+                schema = fps_plan._schema(fps_plan._literal_book(members['strategy.py']))
+                break
+        except (OSError, ValueError, KeyError, TypeError, SyntaxError):
+            continue
+    return {'version_id': latest['version_id'], 'bundle_sha256': latest['bundle_sha256'],
+            'schema': schema, 'source': 'monitored_played'}
+
+
 def view(state, latest, store):
     agent = fps_plan_workflow.shared_agent_id(state)
     try:
@@ -73,14 +94,16 @@ def view(state, latest, store):
         historical = next((row for row in state.get('match_outcomes', [])
                            if row.get('match_id') == latest['match_id'] and row.get('seat') == latest.get('seat')), {})
         package = historical.get('played_package')
+    protected = _monitored_runtime(state, package) if 'fps_monitor_upload' in state else None
+    if protected is None and pin:
+        protected = {'version_id': pin['agx_version_id'], 'bundle_sha256': pin['bundle_sha256'],
+                     'schema': pin.get('plan_schema'), 'target_round_at': pin.get('target_round_at')}
     return {
         'latest_played': ({**package, 'match_id': latest['match_id']} if package else
                           {'match_id': latest['match_id'], 'status': 'awaiting_verified_own_seat'}
                           if latest.get('match_id') else None),
         'latest_activated': latest_activation(state, store, agent),
-        'protected_runtime': ({'version_id': pin['agx_version_id'], 'bundle_sha256': pin['bundle_sha256'],
-                               'schema': pin.get('plan_schema'), 'target_round_at': pin.get('target_round_at')}
-                              if pin else None),
+        'protected_runtime': protected,
         'selected_research_candidate': ({'draft_id': selected['id'],
                                          'name': (selected.get('strategy') or {}).get('name'),
                                          'bundle_sha256': selected_bundle,

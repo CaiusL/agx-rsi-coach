@@ -124,8 +124,20 @@ def protected_runtime_pin(agent_id: str | None) -> dict | None:
     return pin
 
 
-def require_protected_runtime(agent_id: str | None, identity: dict) -> None:
+def require_protected_runtime(agent_id: str | None, identity: dict, *,
+                              expected: dict[str, str] | None = None,
+                              version_label: str | None = None) -> None:
     """Keep every gameplay ZIP member byte-for-byte through tactical releases."""
+    if expected is not None:
+        if (not isinstance(expected, dict) or "agent.py" not in expected or _STRATEGY in expected
+                or not all(isinstance(name, str) and isinstance(digest, str) and len(digest) == 64
+                           for name, digest in expected.items())):
+            raise ValueError("Invalid FPS protected runtime checksums")
+        if identity.get("protected_sha256") != expected:
+            label = version_label or "the verified played build"
+            raise ValueError(f"The tactical plan runtime differs from active AGX version {label}. "
+                             "Tactical drafts must use its exact gameplay files.")
+        return
     pin = protected_runtime_pin(agent_id)
     if pin is not None and identity.get("protected_sha256") != pin["protected_sha256"]:
         raise ValueError(f"The tactical plan runtime differs from active AGX version {pin['agx_version_id']}. "
@@ -349,6 +361,14 @@ def active_reference(agent_id: str | None) -> Reference:
         return _STUDY_REFERENCE
     pin = protected_runtime_pin(agent_id)
     return plan_reference(pin.get("plan_schema", SCHEMA) if pin else SCHEMA)
+
+
+def research_reference(agent_id: str | None, *, monitored=False) -> Reference:
+    """Use the approved tactical foundation for research across monitored accounts."""
+    if monitored and _STUDY_REFERENCE is None and not protected_runtime_pin(agent_id):
+        pin = json.loads(_RUNTIME_LOCK.read_bytes())
+        return plan_reference(pin["plan_schema"])
+    return active_reference(agent_id)
 
 
 def _map_reference(pin=None) -> Reference:
@@ -616,6 +636,42 @@ def release_reference(directory: Path, *, expected_bundle: str, expected_version
                   "release_directory": str(directory.resolve()),
                   "agx_contract_id": receipt.get("contract_id"), "admission": receipt["admission"],
                   "activation_state": "reported_inactive", "study_reference": True}
+    return Reference(blob, members, book, _identity(blob, members, book, provenance, schema))
+
+
+def played_research_reference(blob: bytes, *, version_id: str, bundle_sha256: str, match_id: str,
+                              research_only: bool = True, contract_id: str | None = None,
+                              protected_sha256: dict[str, str] | None = None) -> Reference:
+    """Validate the exact local copy of a verified played package for planning."""
+    from coach.fps_hybrid_validation import validate_archive
+
+    if _sha(blob) != bundle_sha256:
+        raise ValueError("FPS research ZIP differs from the verified replay")
+    package = validate_archive(blob)
+    if not package["ok"]:
+        raise ValueError("FPS research ZIP failed package checks: " + "; ".join(package["errors"]))
+    members = _members(blob, None)
+    if protected_sha256 is not None:
+        if (not isinstance(protected_sha256, dict) or "agent.py" not in protected_sha256
+                or _STRATEGY in protected_sha256):
+            raise ValueError("FPS archive metadata lacks valid protected member checksums")
+        actual_protected = {name: _sha(data) for name, data in members.items() if name != _STRATEGY}
+        if actual_protected != protected_sha256:
+            raise ValueError("FPS ZIP protected members differ from the admitted AGX build")
+    book = _literal_book(members[_STRATEGY])
+    schema = _schema(book)
+    if not is_map_schema(schema):
+        raise ValueError("FPS played research requires a supported map plan schema")
+    _validated(book, book, schema)
+    provenance = {
+        "bundle_sha256": bundle_sha256,
+        "agx_version_id": version_id,
+        "played_match_id": match_id,
+        "agx_contract_id": contract_id or _CONTRACT_ID,
+        "monitored_played": True,
+    }
+    if research_only:
+        provenance["research_only"] = True
     return Reference(blob, members, book, _identity(blob, members, book, provenance, schema))
 
 

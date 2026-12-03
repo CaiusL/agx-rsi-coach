@@ -1,5 +1,6 @@
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from coach import racing_distance_runner, racing_incident, racing_traffic
 
@@ -52,6 +53,37 @@ class RecordedRivalStationTests(unittest.TestCase):
                 self.assertEqual(rival['seat'], car['seat'])
                 self.assertAlmostEqual(rival['gap_m'], 15.)
                 self.assertLess(abs(rival['dn']), .5)
+
+    def test_recorded_collision_distinguishes_crossover_levels(self):
+        track = racing_distance_runner.Track('crossover')
+        bridge = next(z for z in track.raw['structures'] if z['kind'] == 'bridge')
+        tunnel = next(z for z in track.raw['structures'] if z['kind'] == 'tunnel')
+        bridge_s = (bridge['s_start'] + bridge['s_end']) / 2
+        tunnel_s = (tunnel['s_start'] + tunnel['s_end']) / 2
+        previous = (0., 0., 0.)
+        state = SimpleNamespace(x=1., y=0., yaw=0., s=bridge_s, i_trk=0)
+        for peer_s, own_before, collision in ((tunnel_s, bridge_s, False), (bridge_s, bridge_s, True),
+                                               (tunnel_s, bridge['s_start'] - .01, True)):
+            with self.subTest(peer=peer_s, own_before=own_before):
+                traffic = racing_traffic.RaceTraffic.__new__(racing_traffic.RaceTraffic)
+                traffic.track, traffic.traffic_until = track, 104
+                traffic.contact, traffic.wall, traffic.gaps = None, 3., {}
+                peers = {101: {1: (.5, -2., 0., peer_s, 0., 0.)},
+                         102: {1: (.5, 2., 0., peer_s, 0., 0.)}}
+                traffic._peers = peers.__getitem__
+                rules = SimpleNamespace(geometry=Mock(), _station=bridge_s, events=[])
+                rules.geometry.wall_clearance.return_value = (2., None)
+                with patch.object(track, 'project', return_value=(own_before, 0., 0)):
+                    self.assertEqual(traffic.check_step(rules, 101, previous, state), collision)
+                if collision:
+                    self.assertLess(traffic.contact['clearance_m'], 0.)
+                else:
+                    self.assertEqual(traffic.gaps, {})
+                    traffic.ticks, traffic.hold, traffic.blocker = (101, 102), {}, None
+                    traffic.contact = {'seat': 1, 'tick': 102}
+                    traffic.own_poses = {101: (*previous, bridge_s), 102: (1., 0., 0., bridge_s)}
+                    traffic.peer_rows = {1: {tick: rows[1] for tick, rows in peers.items()}}
+                    self.assertGreater(traffic.recorded_contact_clearance(), 5.)
 
     def test_crossing_wrap_preserves_a_continuous_gap(self):
         track = racing_distance_runner.Track('parkland')

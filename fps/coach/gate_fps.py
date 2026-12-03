@@ -636,9 +636,13 @@ def main():
     parser.add_argument('--preserve-peek', action='store_true')
     parser.add_argument('--plan-only', action='store_true')
     parser.add_argument('--study-release', type=Path)
+    parser.add_argument('--study-archive', type=Path)
     parser.add_argument('--study-bundle')
     parser.add_argument('--study-version')
     parser.add_argument('--study-submission')
+    parser.add_argument('--study-match')
+    parser.add_argument('--study-contract')
+    parser.add_argument('--study-research-only', action='store_true')
     args = parser.parse_args()
     if not args.plan_only:
         return run_gate(args, args.folder)
@@ -670,18 +674,33 @@ def main():
 
 
 def _study_scope(args, parser):
-    """Opt-in guard: assess an inactive release only when its identity is proven."""
+    """Opt-in guard: assess an inactive or verified monitored release only when its identity is proven."""
     from contextlib import nullcontext
 
-    if args.study_release is None:
-        return nullcontext()
-    if not (args.study_bundle and args.study_version and args.study_submission):
-        parser.error('--study-release requires --study-bundle, --study-version and --study-submission')
-    from coach import fps_plan
-    study = fps_plan.release_reference(args.study_release, expected_bundle=args.study_bundle,
-                                       expected_version=args.study_version,
-                                       expected_submission=args.study_submission)
-    return fps_plan.study_scope(study)
+    if args.study_release is not None and args.study_archive is not None:
+        parser.error('Use either --study-release or --study-archive, not both')
+    if args.study_release is not None:
+        if not (args.study_bundle and args.study_version and args.study_submission):
+            parser.error('--study-release requires --study-bundle, --study-version and --study-submission')
+        from coach import fps_plan
+        study = fps_plan.release_reference(args.study_release, expected_bundle=args.study_bundle,
+                                           expected_version=args.study_version,
+                                           expected_submission=args.study_submission)
+        return fps_plan.study_scope(study)
+    if args.study_archive is not None:
+        if not (args.study_bundle and args.study_version and args.study_match):
+            parser.error('--study-archive requires --study-bundle, --study-version and --study-match')
+        from coach import fps_plan
+        study = fps_plan.played_research_reference(
+            args.study_archive.read_bytes(),
+            version_id=args.study_version,
+            bundle_sha256=args.study_bundle,
+            match_id=args.study_match,
+            research_only=args.study_research_only,
+            contract_id=args.study_contract,
+        )
+        return fps_plan.study_scope(study)
+    return nullcontext()
 
 
 def contract_actions(agent, folder, record):

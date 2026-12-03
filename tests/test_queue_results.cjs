@@ -31,7 +31,9 @@ const mac=queue.view({items:[{game:"racing",state:"running",research_stage:"mac_
 assert.equal(mac.status,"Mac sim running");
 assert.match(mac.html,/11\/18 passed · 18\/18 required to upload/);
 for (const [state,label] of [["blocked_context","Source context blocked"],["blocked_prompt_budget","Prompt budget blocked"],
-  ["manual_review_required","Runtime review required"],["research_budget_exhausted","Research allowance spent"]]) {
+  ["manual_review_required","Runtime review required"],["research_budget_exhausted","Research allowance spent"],
+  ["research_retained","Local trial retained"],["duplicate_hypothesis","Duplicate hypothesis"],
+  ["hypothesis_rejected","Hypothesis rejected"]]) {
   const held=queue.view({items:[{game:"racing",state,continuous_work:true,reason:"Exact current blocker"}]},now);
   assert.ok(held.html.includes(label));
   assert.match(held.html,/Exact current blocker/);

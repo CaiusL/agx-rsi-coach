@@ -2,7 +2,9 @@
 
 from functools import lru_cache
 import hashlib
+import io
 import json
+from copy import deepcopy
 from pathlib import Path
 import zipfile
 
@@ -205,6 +207,67 @@ def _setup(state, focus):
     return None
 
 
+_DESIGN_FIELDS = {
+    'front_wing': ('aero', 'front_wing'),
+    'rear_wing': ('aero', 'rear_wing'),
+    'fuel_load_kg': ('power_unit', 'fuel_load_kg'),
+    'ballast_kg': ('mass', 'ballast_kg'),
+    'gear_ratios': ('gearbox', 'ratios'),
+    'brake_bias_front_pct': ('brakes', 'bias_front_pct'),
+    'ers_harvest_level': ('power_unit', 'ers_harvest_level'),
+    'radiator_opening': ('cooling', 'radiator_opening'),
+    'start_compound': ('tyres', 'start_compound'),
+    'pressure_front_psi': ('tyres', 'pressure_front_psi'),
+    'pressure_rear_psi': ('tyres', 'pressure_rear_psi'),
+}
+
+
+def restore_parent(store, digest):
+    from coach import training
+
+    with_hash = store / 'releases/by-sha256' / f'{digest}.zip'
+    for path in (with_hash, *sorted((store / 'experiments/racing').rglob('*.zip'))):
+        if not path.is_file():
+            continue
+        with path.open('rb') as handle:
+            if hashlib.file_digest(handle, 'sha256').hexdigest() == digest:
+                break
+    else:
+        raise training.EvidenceUnavailable('Waiting for the exact ZIP of the latest verified Racing replay.')
+    path = path.resolve()
+    stat = path.stat()
+    return deepcopy(_restored_parent(path, digest, stat.st_size, stat.st_mtime_ns))
+
+
+@lru_cache(maxsize=4)
+def _restored_parent(path, digest, size, mtime_ns):
+    from coach import bundle, loop, racing_validation, training
+    blob = racing_validation.archive({'archive': path, 'bundle_sha256': digest})
+    racing_validation.package_integrity(blob)
+    with zipfile.ZipFile(io.BytesIO(blob)) as played:
+        book = series.archive_book(played)
+        modules = {name: played.read(name).decode() for name in played.namelist()
+                   if name.endswith('.py') and name not in ('agent.py', 'formula_driver.py', 'strategy.py')}
+        code = racing_driver.snapshot(played.read('agent.py').decode(), played.read('formula_driver.py').decode(),
+                                      modules=modules)
+        design = json.loads(played.read('design.json'))
+        with zipfile.ZipFile(io.BytesIO(bundle.build('racing', book, code))) as rebuilt:
+            reconstructed = json.loads(rebuilt.read('design.json'))['design']
+        # Some externally packaged trials changed the sealed car independently of strategy.py.
+        for key, (section, field) in _DESIGN_FIELDS.items():
+            actual = design['design'][section][field]
+            if actual != reconstructed[section][field]:
+                book[key] = actual
+        with zipfile.ZipFile(io.BytesIO(bundle.build('racing', book, code))) as rebuilt:
+            protected = set(played.namelist()) - {'strategy.py', 'design.json'}
+            if (set(played.namelist()) != set(rebuilt.namelist())
+                    or any(played.read(name) != rebuilt.read(name) for name in protected)
+                    or design != json.loads(rebuilt.read('design.json'))):
+                raise training.EvidenceUnavailable('The Racing ZIP was found, but its editable parent could not be reconstructed.')
+    return {'id': digest, 'source_id': loop.digest(book, code), 'strategy': book, 'code': code,
+            'archive': str(path), 'bundle_sha256': digest}
+
+
 def observe(state, focus):
     """Promote only a verified, classified first-place result from the played ZIP."""
     from coach import racing_rules, training
@@ -275,10 +338,23 @@ def played_parent(state, focus):
     if focus.get('status') != 'succeeded' or type(focus.get('seat')) is not int:
         return focus, {}, None
     replay, baseline = comparison(state, focus, {}, winner=False)
+    if not baseline and 'racing_monitor_upload' in state:
+        from coach import monitor_accounts, training
+        played = series.played_identity('racing', focus)
+        if played and not monitor_accounts.baseline_issue(state, 'racing', played):
+            try:
+                newest = state['racing_monitor_upload']['latest']
+                baseline = {**restore_parent(training.STORE.parent, played['bundle_sha256']),
+                            'series_version': newest['number'], 'ready': True}
+                replay = {**focus, 'racing_archive': {key: baseline[key] for key in
+                          ('id', 'source_id', 'archive', 'bundle_sha256')}}
+            except (OSError, TypeError, SyntaxError, KeyError, ValueError, zipfile.BadZipFile, training.EvidenceUnavailable):
+                pass
     if not baseline:
         return replay, baseline, None
     return replay, baseline, {**provenance(replay), 'version_id':focus['training']['version_id'],
-                              'source_id':baseline['source_id']}
+                              'source_id':baseline['source_id'], 'seat': focus['seat'],
+                              **{key: focus[key] for key in ('account_id', 'agent_id') if focus.get(key)}}
 
 
 def release_issue(state, draft, focus):

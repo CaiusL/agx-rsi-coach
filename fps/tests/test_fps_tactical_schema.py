@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from coach import fps_foundation, fps_plan, fps_plan_guidance, fps_plan_workflow, loop, release
+from coach import fps_foundation, fps_live_budget, fps_plan, fps_plan_guidance, fps_plan_lifecycle
+from coach import fps_plan_workflow, loop, release
 from coach.strategies import render
 
 
@@ -103,7 +104,6 @@ def test_verified_win_research_keeps_candidate_local_until_corroboration(monkeyp
         'status': 'verified_runtime_observation', 'match_id': focus['match_id'], 'seat': 0, 'version_id': 'v4',
         'source_hash': ref.identity['bundle_sha256'], 'sha256': 'trace', 'round_wins': focus['round_wins'],
     })
-    from coach import fps_live_budget
     monkeypatch.setattr(fps_live_budget, '_verified_release_trace', lambda _focus: 'verified trace')
     monkeypatch.setattr(fps_plan_guidance, 'match_review', lambda *_args: review)
     monkeypatch.setattr(fps_plan_workflow, 'assess',
@@ -128,3 +128,68 @@ def test_verified_win_research_keeps_candidate_local_until_corroboration(monkeyp
     assert decision == 'implemented' and candidate['experiment']['level'] == 'L2'
     assert candidate['publication']['corroborated']
     assert fps_plan_workflow.publication_issue(state, candidate, focus) is None
+
+
+@pytest.mark.parametrize(('tried', 'calls', 'evaluations', 'field', 'decision'), [
+    (3, 3, 3, 'ct_departure_delay_ticks', 'research_retained'),
+    (4, 4, 4, 'ct_rotate_quiet_seconds', 'research_retained'),
+    (5, 5, 5, None, 'budget_exhausted'),
+    (3, 6, 3, None, 'budget_exhausted'),
+    (3, 3, 6, None, 'budget_exhausted'),
+    (3, 3, 3, None, 'no_change'),
+])
+def test_extra_hypotheses_require_untried_replay_support_and_budget(
+        monkeypatch, schema4, tried, calls, evaluations, field, decision):
+    focus = {'match_id': 'verified-win', 'seat': 0, 'team': 0, 'status': 'succeeded',
+             'round_wins': [13, 2], 'training': {}}
+    reference_sha = schema4.identity['bundle_sha256']
+    observation = {'status': 'verified_runtime_observation', 'match_id': focus['match_id'],
+                   'seat': 0, 'version_id': 'v4', 'source_hash': reference_sha, 'sha256': 'trace',
+                   'round_wins': focus['round_wins']}
+    epoch = fps_plan_lifecycle.evidence_epoch(observation)
+    fields = [('default_site', 'B'), ('t_departure_delay_ticks', 30), ('expect_site', 'A'),
+              ('ct_departure_delay_ticks', 30), ('ct_rotate_quiet_seconds', 19)]
+    rounds = [{'round': index, 'side': 'T', 'exposed_opening': True} for index in (1, 2)]
+    if decision == 'no_change':
+        fields[2] = ('t_departure_delay_ticks', 60)
+    else:
+        rounds.extend({'round': index, 'side': 'CT', 'exposed_opening': True,
+                       'covered_quiet_at_hold_s': 10, 'late_plant_response': True} for index in (3, 4))
+    resources = {'llm_attempts': calls, 'evaluations': evaluations}
+    state = {'A': {'last': focus}, 'B': {}, 'fps_planning': {'decision': 'implemented'},
+             'fps_plan_resources': {f'{reference_sha}:{epoch}': resources},
+             'fps_plan_attempts': [{'lever': lever, 'fields': [lever], 'value': value,
+                                    'source_match_id': focus['match_id'], 'reference_sha256': reference_sha,
+                                    'evidence_epoch': epoch} for lever, value in fields[:tried]]}
+    monkeypatch.setattr(fps_plan_workflow, 'hosted_context', lambda *_: dict(observation))
+    monkeypatch.setattr(fps_live_budget, '_verified_release_trace', lambda _: 'verified trace')
+    monkeypatch.setattr(fps_plan_guidance, 'match_review', lambda *_: {'map_id': MAP, 'own_live_rounds': rounds})
+    assess = Mock(return_value=(True, 'PASS paired comparison', {'gain': True}))
+    monkeypatch.setattr(fps_plan_workflow, 'assess', assess)
+    proposal = {'map_id': MAP, 'evidence_rounds': [3, 4], 'name': 'Test CT timing',
+                'thesis': 'Compare arrival timing.', 'observed_weakness': 'CT opening exposure.',
+                'expected_improvement': 'Reach cover earlier.', 'falsifier': 'Exposure is unchanged.'}
+    if field:
+        proposal[field] = dict(fields)[field]
+
+    def reply(_url, _model, messages, *_args, **_kwargs):
+        offered = json.loads(messages[-1]['content'])['allowed_choices']
+        assert set(offered) == {lever for lever, _ in fields[tried:]}
+        return proposal
+
+    model = Mock(side_effect=reply)
+    monkeypatch.setattr(loop, 'chat_json', model)
+    cfg = SimpleNamespace(omlx_url='local', omlx_model='test', omlx_key='')
+
+    candidate, _, hosted, result = fps_plan_workflow.propose(cfg, state, None, focus)
+
+    assert candidate is None and result == decision
+    assert model.call_count == assess.call_count == int(field is not None)
+    assert resources == {'llm_attempts': calls + model.call_count, 'evaluations': evaluations + assess.call_count}
+    budget = hosted['research_status']['budget']
+    assert budget['allowance']['hypotheses'] == 5
+    assert budget['allowance']['llm_attempts'] == budget['allowance']['evaluations'] == 6
+    if field:
+        assert state['fps_plan_attempts'][-1]['lever'] == field
+        assert budget['used']['hypotheses'] == tried + 1
+        assert hosted['research_status']['another_hypothesis'] is (tried == 3)

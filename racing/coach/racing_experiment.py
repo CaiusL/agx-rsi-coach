@@ -13,7 +13,11 @@ from coach.omlx import OmlxError, OmlxPromptBudgetError, OmlxTransportError, cha
 
 SCHEMA = 1
 STATE_KEY = 'racing_research'
-AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v3'
+AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v4'
+AUTHORSHIP_FAILURES = ('authorship', 'parse', 'contract')
+ARTIFACT_FIELDS = frozenset(('methods', 'edits', 'parameters', 'helpers', 'modules'))
+ARTIFACT_METADATA = frozenset(('name', 'decision', 'reason', 'thesis', 'evidence', 'notes',
+                              'attribution', 'scope_note', 'scope_justification', 'references'))
 OBJECTIVES = ('reliability', 'qualifying', 'race pace', 'sector losses', 'damage', 'braking',
               'cornering', 'acceleration', 'racing line', 'traffic', 'car setup', 'tyres',
               'pit strategy', 'energy', 'weather', 'launch')
@@ -188,6 +192,24 @@ def champion(state):
     return (state.get(STATE_KEY) or {}).get('champion') or {}
 
 
+def research_parent(state, focus=None):
+    """Resolve the monitored version's exact played ZIP for Racing research."""
+    if 'racing_monitor_upload' not in state:
+        return champion(state), None
+    from coach import monitor_accounts
+    focus = improvement_plan.focus(state) if focus is None else focus
+    played = series.played_identity('racing', focus)
+    if reason := monitor_accounts.baseline_issue(state, 'racing', played or {}):
+        return {}, reason
+    if focus.get('status') != 'succeeded' or not racing_reference._public(focus):
+        return {}, 'Waiting for the monitored Racing replay and verified race results.'
+    _, parent, identity = racing_reference.played_parent(state, focus)
+    if not identity:
+        return {}, ('Waiting for the exact Racing ZIP. Save the original archive as '
+                    f"state/releases/by-sha256/{played['bundle_sha256']}.zip.")
+    return parent, None
+
+
 def observe(state, focus, *, bootstrap=True):
     """Attribute official results before evaluating a challenger against its parent."""
     old = state.get(STATE_KEY) or {}
@@ -198,6 +220,7 @@ def observe(state, focus, *, bootstrap=True):
     prior_identity = previous.get('package') or {}
     if (old.get('champion') and prior_identity and prior_identity.get('version_id') == trace.get('version_id')
             and prior_identity.get('bundle_sha256') == trace.get('source_hash')
+            and all(prior_identity.get(key) == focus.get(key) for key in ('account_id', 'agent_id'))
             and previous.get('analysis_schema') == (focus.get('public_analysis') or {}).get('schema')
             and previous.get('trace_sha256') == trace.get('sha256')):
         return False
@@ -242,13 +265,23 @@ def _evaluate_outcomes(state, observed_sha):
         if (experiment.get('performance') or {}).get('status') == 'functional_failure':
             continue
         trials = official.get(candidate_sha, [])
+        parents = official.get(parent_sha, [])
+        if publications := experiment.get('publications'):
+            trials = [row for row in trials if any(series.matches_publication(row['package'], publication)
+                                                  for publication in publications.values())]
+        if source := experiment.get('played_parent'):
+            if source.get('account_id'):
+                if not publications:
+                    continue
+                parents = [row for row in parents if series.matches_publication(row['package'], source)]
+                trials = [row for row in trials if row['package'].get('account_id') == source['account_id']]
         if not trials:
             continue
         experiment['official_matches'] = [row['match_id'] for row in trials]
         scope = experiment['scope']
         relevant = [row for row in trials if scope['track'] in (None, row['track'])
                     and scope['weather'] in (None, row['weather'])]
-        groups = comparison(relevant, official.get(parent_sha, []), experiment['plan']['objective'].lower(),
+        groups = comparison(relevant, parents, experiment['plan']['objective'].lower(),
                             minimum=settings['minimum_comparable_races'], margin=settings['promotion_margin'])
         positive = [group for group in groups if group.get('direction') == 'improvement']
         negative = [group for group in groups if group.get('direction') == 'regression']
@@ -291,6 +324,7 @@ def _evaluate_outcomes(state, observed_sha):
         for result in trials:
             trace = result['package']
             focus = {'match_id': result['match_id'], 'seat': result.get('seat'), 'status': 'succeeded',
+                     **{key: trace[key] for key in ('account_id', 'agent_id') if trace.get(key)},
                      'training': {'status': 'verified', 'game': 'racing', 'match_id': result['match_id'],
                                   'seat': result.get('seat'), 'version_id': trace['version_id'],
                                   'source_hash': trace['bundle_sha256']}}
@@ -341,7 +375,8 @@ def ready(state):
     """Use the default evidence-driven workflow once an official record is present."""
     focus = improvement_plan.focus(state)
     public = racing_reference._public(focus)
-    return bool((state.get(STATE_KEY) or {}).get('champion') or (public.get('our_result') or {}).get('race_status'))
+    return ('racing_monitor_upload' in state or bool((state.get(STATE_KEY) or {}).get('champion')
+            or (public.get('our_result') or {}).get('race_status')))
 
 
 class RacingContextError(OmlxTransportError):
@@ -506,7 +541,7 @@ def recent_authorship_failures(research, focus, parent):
     """Exact-parent authoring errors are not evidence of poor racing performance."""
     rows = [row for row in research.get('experiments', {}).values()
             if row.get('parent_sha256') == parent['bundle_sha256']
-            and row.get('rejection_category') == 'authorship']
+            and row.get('rejection_category') in AUTHORSHIP_FAILURES]
     rows.sort(key=lambda row: (row.get('source_match_id') == focus.get('match_id'),
                                row.get('created_at') or ''), reverse=True)
     return [{'experiment_id': row['id'], 'error': str(row.get('lesson') or '')[:400],
@@ -566,6 +601,7 @@ def diagnosis_context(state, focus, parent):
         'shared_parameters': sorted(racing_strategy.PARAMETERS),
         'condition_parameters': sorted(racing_strategy.CONDITION_FIELDS),
         'retained_evidence': {'official': len(research['official']), 'experiments': len(research['experiments'])},
+        'package_budget': racing_validation.source_budget(parent),
         'recent_authorship_failures': recent_authorship_failures(research, focus, parent),
     }
     # Recovery guidance is useful, but must never make the original mandatory
@@ -616,8 +652,9 @@ def _propose_plan(cfg, state, focus, parent):
         'Optional modules name new Python modules. Use distinct fresh rsi_ names across both lists and omit unused lists. '
         'Treat authorship errors as untested hypotheses, not adverse race results. After extension or dependency '
         'failures prefer the smallest supported change to existing methods/parameters; declare extensions only if necessary. '
-        'Use measure launch only for launch-only work. Alternatively return need_evidence or '
-        'no_change with reason.', required, optional, lookup, 3000)
+        'Respect package_budget: scoped method edits add scoped_adapter_overhead_bytes plus a copy of each edited method body; '
+        'when source headroom is tight, choose compact methods or parameters. Use measure launch only for launch-only work. '
+        'Alternatively return need_evidence or no_change with reason.', required, optional, lookup, 3000)
     return _plan(parent, proposal)
 
 
@@ -643,10 +680,24 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
                     'exact_keys': {key: list(plan.get(key) or [])
                                    for key in ('methods', 'parameters', 'helpers', 'modules')},
                     'method_signatures': {name: f'{name}({ast.unparse(nodes[name].args)})' for name in methods},
+                    'example': {
+                        'name': 'Descriptive strategy name',
+                        'methods': {name: f'def {name}({ast.unparse(nodes[name].args)}):\n    pass'
+                                    for name in methods},
+                        'parameters': {name: parent['strategy'].get(name, racing_strategy.RACING_A[name])
+                                       for name in plan.get('parameters', [])},
+                        'helpers': {name: f'def {name}(self):\n    pass' for name in plan.get('helpers', [])},
+                        'modules': {name: 'def response():\n    pass' for name in plan.get('modules', [])},
+                    },
                     'format': 'name string; methods/helpers/modules map names to source strings; parameters maps names to values',
                     'exact_edits': 'methods and edits may partition the planned method names, never overlap or add names',
                     'bindings': 'existing Driver methods, self.<declared helper>, <declared module>.<function>; math and np supplied',
                     'forbidden_names': sorted(racing_strategy.FORBIDDEN_NAMES),
+                    'package_budget': racing_validation.source_budget(
+                        parent,
+                        scoped=bool(plan.get('track') or plan.get('weather') or plan.get('measure') == 'launch'),
+                        methods=plan.get('methods') or (),
+                    ),
                 },
                 'latest_repair': racing_prompt.fields(feedback[-1], *repair_fields) if feedback else None}
     optional = [('previous_context_failure', key, value)
@@ -724,38 +775,53 @@ def implementation_context(parent, plan, feedback, state=None, focus=None):
     return methods, required, optional, lookup
 
 
+class ImplementationContractError(OmlxError):
+    pass
+
+
 def normalize_method_edits(artifact, methods):
     if not isinstance(artifact, dict):
-        raise OmlxError('Implementation must return one JSON object.')
+        raise ImplementationContractError('Implementation must return one JSON object.')
+    if 'object' in artifact:
+        inner = artifact['object']
+        if not isinstance(inner, dict) or not inner.keys() & ARTIFACT_FIELDS:
+            raise ImplementationContractError('The object wrapper must contain implementation fields.')
+        outer = {key: value for key, value in artifact.items() if key != 'object'}
+        conflicts = [key for key in inner.keys() & outer.keys() if inner[key] != outer[key]]
+        if conflicts:
+            raise ImplementationContractError(f'Conflicting inner and outer fields: {sorted(conflicts)}.')
+        artifact = {**inner, **outer}
+    if unknown := artifact.keys() - ARTIFACT_FIELDS - ARTIFACT_METADATA:
+        raise ImplementationContractError(f'Unknown implementation fields: {sorted(unknown)}.')
     edits = artifact.get('edits')
     if edits is None:
-        return artifact
-    replacements = artifact.get('methods') or {}
+        return {key: value for key, value in artifact.items() if key != 'edits'}
+    replacements = artifact.get('methods', {})
     if not isinstance(edits, dict) or not isinstance(replacements, dict):
-        raise OmlxError('methods and edits must be JSON objects keyed by planned method names.')
+        raise ImplementationContractError('methods and edits must be JSON objects keyed by planned method names.')
     if overlap := set(edits) & set(replacements):
-        raise OmlxError(f'Return full method definitions or exact edits, once per selected method. Overlap: {sorted(overlap)}')
+        raise ImplementationContractError(f'Return full methods or exact edits once per method. Overlap: {sorted(overlap)}')
     changed = dict(replacements)
     for name, blocks in edits.items():
         if name not in methods or not isinstance(blocks, list) or not blocks:
-            raise OmlxError(f'Exact edits must target a selected method: {name}; allowed={sorted(methods)}.')
+            raise ImplementationContractError(f'Exact edits must target a selected method: {name}; allowed={sorted(methods)}.')
         original = methods[name].splitlines()
         replacements = []
         for block in blocks:
-            if (not isinstance(block, dict) or not isinstance(block.get('before'), str)
+            if (not isinstance(block, dict) or set(block) != {'before', 'after'} or not isinstance(block.get('before'), str)
                     or not block['before'].strip() or not isinstance(block.get('after'), str)):
-                raise OmlxError('An exact edit needs before source lines and replacement text.')
+                raise ImplementationContractError('An exact edit needs before source lines and replacement text.')
             before, after = (block[key].strip('\n').splitlines() for key in ('before', 'after'))
             matches = [index for index in range(len(original) - len(before) + 1)
                        if original[index:index + len(before)] == before]
             if len(matches) != 1 or matches[0] == 0 or before == after:
-                raise OmlxError(f'Before lines must uniquely match the supplied method body and change it. '
-                                f'Method {name}: {len(matches)} matching anchors.')
+                raise ImplementationContractError(f'Before lines must uniquely match the supplied method body and change it. '
+                                                  f'Method {name}: {len(matches)} matching anchors.')
             replacements.append((matches[0], len(before), after))
         end = len(original)
         for index, count, after in sorted(replacements, key=lambda item: item[0], reverse=True):
             if index + count > end:
-                raise OmlxError('Exact edit anchors must not overlap.')
+                raise ImplementationContractError('Exact edit anchors must not overlap.')
             original[index:index + count] = after
             end = index
         changed[name] = '\n'.join(original)
@@ -765,8 +831,9 @@ def normalize_method_edits(artifact, methods):
 def _implementation(cfg, parent, plan, feedback, state=None, focus=None):
     methods, required, optional, lookup = implementation_context(parent, plan, feedback, state, focus)
     artifact = _ask(cfg, 'racing · strategy implementation',
-        PROTECTED_CONTEXT + ' Follow artifact_contract.exact_keys exactly. Return one JSON object with name '
-        'and object mappings methods, parameters, helpers, modules (omit unused fields or use {}). '
+        PROTECTED_CONTEXT + ' Return one top-level JSON object in the shape of artifact_contract.example. '
+        'Replace example source bodies and parameter values with your implementation. Follow exact_keys. '
+        'Give a descriptive name when possible. Keep methods, parameters, helpers and modules at the top level. '
         'Each planned method must have one complete def string in methods or exact before/after blocks in edits. '
         'No extra or missing names, no nested lists for helpers/modules. Every declared helper must be a complete '
         'def with self first, referenced by the edited code; every declared module must contain only referenced plain defs. '
@@ -775,10 +842,12 @@ def _implementation(cfg, parent, plan, feedback, state=None, focus=None):
         'No files, global mutations or unauthorized methods. The harness installs scope guards and supplies math, np '
         'and declared module bindings. Preserve all planned keys on repair; correct the exact error from latest_repair. '
         'Use the canonical method source, not search previews or raw module indentation, for exact before/after anchors. '
+        'Keep edits within artifact_contract.package_budget. '
         'Inspect source parts/ranges or the rejected artifact reference. Do not guess missing source.',
         required, optional, lookup, 12000,
         lookup_limit=6 if len(methods) > 1 or plan.get('helpers') or plan.get('modules') else 4)
-    if artifact.get('decision') == 'need_evidence' and isinstance(artifact.get('reason'), str) and artifact['reason'].strip():
+    if (isinstance(artifact, dict) and artifact.get('decision') == 'need_evidence'
+            and isinstance(artifact.get('reason'), str) and artifact['reason'].strip()):
         raise RacingContextError(artifact['reason'][:500],
                                  available_references=racing_prompt.available_references(lookup))
     return normalize_method_edits(artifact, methods)
@@ -793,6 +862,7 @@ def select(state, candidate, experiment, parent, *, preserve_frozen=False):
                      source_match_id=experiment['source_match_id'],
                      validation_stage='locally_promising' if experiment['verdict'] == 'locally_promising' else 'functionally_valid',
                      match_validated=False, experiment=experiment['plan'],
+                     played_parent=experiment.get('played_parent'),
                      racing_research={'schema': SCHEMA, 'experiment_id': experiment['id'],
                                       'parent_sha256': parent['bundle_sha256']})
     candidate['id'] = loop.draft_id(candidate)
@@ -830,12 +900,12 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
             focus['training'] = trace
     if local_review is None:
         observe(state, focus)
-    parent = champion(state)
+    parent, reason = (champion(state), None) if local_review is not None else research_parent(state, focus)
     if not parent:
-        raise training.EvidenceUnavailable('Waiting for a completed, attributed Racing replay and its exact archived ZIP.')
+        raise training.EvidenceUnavailable(reason or 'Waiting for a completed, attributed Racing replay and its exact archived ZIP.')
     key = basis(cfg, state, focus, parent)
     persisted = improvement_plan.matching(state, key)
-    if holding(cfg, state, local_review=local_review is not None):
+    if holding(cfg, state, local_review=local_review is not None, parent=parent):
         raise training.EvidenceUnavailable((persisted or {}).get('reason') or 'Research budget used for this evidence.')
     if persisted and persisted.get('status') in ('waiting_result', 'planning_retry', 'planning_replan'):
         improvement_plan.archive(state)
@@ -886,7 +956,10 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
                   'plan_basis': key, 'plan_started_at': persisted['created_at'],
                   'plan_attempt_id': persisted.get('racing_attempt_id'), 'job_id': job['id'],
                   'parent_sha256': parent_sha, 'parent_source_sha256': racing_validation.sha(parent['code'].encode()),
-                  'parent_archive': parent['archive'], 'verdict': 'rejected', 'rejection_category': 'authorship'}
+                  'parent_archive': parent['archive'], 'verdict': 'rejected', 'rejection_category': 'parse'}
+    played = series.played_identity('racing', focus)
+    if played and played['bundle_sha256'] == parent_sha:
+        experiment['played_parent'] = {**played, 'match_id': focus['match_id'], 'seat': focus['seat']}
     accepted = False
     try:
         artifact = job.get('submitted_artifact')
@@ -898,23 +971,38 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
         else:
             experiment['implementation_calls'] = 1  # Resuming the recorded provider response.
         experiment['artifact'] = artifact
+        experiment['rejection_category'] = 'contract'
         candidate = racing_strategy.apply(parent, plan, artifact)
         pending = data(state)
         functional_key = racing_strategy.functional_identity(candidate)
+        experiment.update(functional_key=functional_key, source_sha256=racing_validation.sha(candidate['code'].encode()))
+        support = racing_driver.package_support(candidate['code'])
+        legacy_key = racing_strategy.functional_identity(candidate, legacy=True) if any(support) else functional_key
+        for row in pending['experiments'].values():
+            if (row.get('parent_sha256') != parent_sha or row.get('rejection_category') == 'duplicate'
+                    or not row.get('bundle_sha256')):
+                continue
+            same = row.get('functional_key') == functional_key
+            if not same and row.get('functional_key') == legacy_key:
+                try:
+                    previous = racing_strategy.apply(parent, row['plan'], row['artifact'])
+                    same = racing_strategy.functional_identity(previous) == functional_key
+                except (ValueError, KeyError, TypeError, SyntaxError):
+                    continue
+            if same:
+                experiment.update(rejection_category='duplicate', reused_experiment_id=row['id'],
+                                  bundle_sha256=row.get('bundle_sha256'))
+                raise ValueError(f"Equivalent candidate already evaluated in experiment {row['id']}.")
+        experiment['rejection_category'] = 'packaging'
         candidate_blob = build('racing', candidate['strategy'], candidate['code'])
-        experiment.update(functional_key=functional_key, source_sha256=racing_validation.sha(candidate['code'].encode()),
-                          bundle_sha256=racing_validation.sha(candidate_blob))
-        if any(row.get('functional_key') == functional_key and row.get('parent_sha256') == parent_sha
-               for row in pending['experiments'].values()):
-            experiment['rejection_category'] = 'duplicate'
-            raise ValueError('An equivalent candidate against this champion has already been tested')
+        experiment['bundle_sha256'] = racing_validation.sha(candidate_blob)
         improvement_plan.validating(state)
         started = time.monotonic()
         functional = racing_validation.functional(parent, candidate, focus, plan, artifact)
         experiment['functional_seconds'] = round(time.monotonic() - started, 3)
         experiment.update(functional=functional, changes=functional.get('changes'))
         if not functional['ok']:
-            experiment['rejection_category'] = 'functional'
+            experiment['rejection_category'] = functional.get('category', 'functional')
             raise ValueError(functional['report'])
         started = time.monotonic()
         evaluation = racing_validation.performance(parent, candidate, plan, pending.get('calibration', []), focus=focus,
@@ -925,10 +1013,9 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
             experiment['rejection_category'] = 'functional_in_simulation'
             raise ValueError(evaluation['reason'])
         cases = evaluation.get('cases') or []
-        gain = any((row['after']['clean'], row['after']['completed_laps']) >
-                   (row['before']['clean'], row['before']['completed_laps'])
-                   or (row['after']['end'] == row['before']['end'] == 'finished'
-                       and row['after']['elapsed_s'] + 1 < row['before']['elapsed_s']) for row in cases)
+        gain = any(row.get('comparison_status') == 'measured_gain'
+                   and (row['phase'] == 'qualifying' if plan['objective'].lower() in ('qualifying', 'qualifying pace')
+                        else row['phase'] == 'race') for row in cases)
         experiment['verdict'] = 'locally_promising' if gain and evaluation['status'] == 'measured' else 'functionally_valid'
         experiment['lesson'] = ('Investigate adverse simulator evidence against official observations.'
                                 if evaluation['status'] == 'investigate' else
@@ -948,6 +1035,10 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
         accepted = True
     except (OmlxTransportError, training.EvidenceUnavailable):
         raise
+    except ImplementationContractError as exc:
+        experiment.update(rejection_category='contract', lesson=str(exc)[:1000])
+    except racing_driver.PackageBudgetError as exc:
+        experiment.update(rejection_category='package_budget', lesson=str(exc)[:1000])
     except (OmlxError, ValueError, OSError, TypeError, SyntaxError, KeyError) as exc:
         experiment['verdict'] = 'rejected'
         experiment['lesson'] = str(exc)[:1000]
@@ -963,7 +1054,7 @@ def improve(cfg, state, client, request_id=None, *, local_review=None):
             trials = [row for row in data(state)['experiments'].values()
                       if row.get('plan_attempt_id') == persisted.get('racing_attempt_id')]
             plan_row['authorship_only'] = bool(trials) and all(
-                row.get('rejection_category') == 'authorship' and not row.get('functional') for row in trials)
+                row.get('rejection_category') in AUTHORSHIP_FAILURES and not row.get('functional') for row in trials)
     local_ready = local_review is not None and accepted
     state['manual_result'] = {'game': 'racing', 'action': 'improve', 'request_id': request_id,
                               'status': 'review_ready' if local_ready else
@@ -1036,11 +1127,19 @@ def publication_issue(state, draft, blob=None):
             raise ValueError('The selected challenger has a negative verdict')
         if predates_rollback(research, row):
             raise ValueError('The selected challenger predates the latest champion rollback')
-        parent = next((record for record in research.get('champions', [])
-                       if record['bundle_sha256'] == row.get('parent_sha256')), {})
-        if (not parent or parent['bundle_sha256'] != metadata.get('parent_sha256')
-                or champion(state).get('bundle_sha256') not in (parent['bundle_sha256'], files['bundle_sha256'])):
-            raise ValueError('The challenger needs revalidation against the current champion')
+        if 'racing_monitor_upload' in state and not row.get('operator_repair'):
+            parent, issue = research_parent(state)
+            if issue:
+                raise ValueError(issue)
+            if not parent or parent['bundle_sha256'] != row.get('parent_sha256'):
+                raise ValueError('The challenger needs revalidation against the monitored Racing version')
+        else:
+            parent = next((record for record in research.get('champions', [])
+                           if record['bundle_sha256'] == row.get('parent_sha256')), {})
+            if not parent or champion(state).get('bundle_sha256') not in (parent['bundle_sha256'], files['bundle_sha256']):
+                raise ValueError('The challenger needs revalidation against the current champion')
+        if parent['bundle_sha256'] != metadata.get('parent_sha256'):
+            raise ValueError('The challenger’s recorded validation parent changed')
         functional = row.get('functional') or {}
         if (functional.get('ok') is not True or functional.get('validator') != racing_validation.fingerprint()
                 or (row.get('plan') or {}).get('callback_budget_ms') != policy(state).get('callback_budget_ms')
@@ -1104,22 +1203,37 @@ def automatic_issue(state, draft, remaining):
         incumbent = next((trial for trial in (state.get(STATE_KEY) or {}).get('experiments', {}).values()
                           if trial.get('draft_id') == active.get('live_hash') and trial.get('published')), {})
         if incumbent and incumbent['verdict'] in ('functionally_valid', 'locally_promising', 'inconclusive', 'provisionally_supported'):
-            from coach import sessions
-            since = active.get('active_from') or incumbent['published']['at']
-            try:
-                threshold = sessions.timestamp(since)
-                seen = {item.get('match_id') for item in state.get('match_outcomes', []) if item.get('status') == 'succeeded'
-                        and item.get('created_at') and sessions.timestamp(item['created_at']) >= threshold}
-                if len(seen - {None}) < settings['maximum_trial_games']:
+            if incumbent.get('publications'):
+                from coach import monitor_accounts
+                activation = series.publication_identity(state.get('release_attempt') or {})
+                if (activation and activation['bundle_sha256'] == incumbent.get('bundle_sha256')
+                        and monitor_accounts.played_matches(state, activation)['played_count'] < settings['maximum_trial_games']):
                     return 'Retaining the active challenger for additional comparable official results.'
-            except (ValueError, TypeError):
-                pass
+            else:
+                # Historical receipts predate account and own-seat version tracking.
+                issue = _legacy_trial_hold(state, active, incumbent, settings['maximum_trial_games'])
+                if issue:
+                    return issue
         if any(case.get('supported_completion_risk') for case in performance.get('cases', [])):
             return 'A calibrated completion shortfall requires operator review.'
         if performance.get('status') == 'investigate' and not settings['allow_adverse_exploration']:
             return 'Racing submission policy reserves adverse trials for operator review.'
-    if remaining < required:
+    if remaining is not None and remaining < required:
         return 'Racing submission policy is reserving the remaining UTC upload quota.'
+    return None
+
+
+def _legacy_trial_hold(state, active, incumbent, minimum):
+    from coach import sessions
+    since = active.get('active_from') or incumbent['published']['at']
+    try:
+        threshold = sessions.timestamp(since)
+        seen = {item.get('match_id') for item in state.get('match_outcomes', []) if item.get('status') == 'succeeded'
+                and item.get('created_at') and sessions.timestamp(item['created_at']) >= threshold}
+        if len(seen - {None}) < minimum:
+            return 'Retaining the active challenger for additional comparable official results.'
+    except (ValueError, TypeError):
+        pass
     return None
 
 
@@ -1237,7 +1351,7 @@ def effectiveness(research):
                          'plans_exhausted': authorship['exhausted'], 'diagnosis_calls': len(attempts),
                          'implementation_calls': sum(row.get('implementation_calls', 0) for row in rows),
                          'implementation_call_records': sum('implementation_calls' in row for row in rows),
-                         'authorship_failures': rejections['authorship'],
+                         'authorship_failures': sum(rejections[category] for category in AUTHORSHIP_FAILURES),
                          'invalid_diagnoses': authorship['invalid']},
             'validation': {'functional_reports': sum(bool(row.get('functional')) for row in rows),
                            'rejections': dict(rejections), 'performance_rejections': 0,
@@ -1278,7 +1392,8 @@ def view(state):
     active = state.get('B' if state.get('phase') == 'play_B' else 'A') or {}
     last = (research.get('official') or {}).get(research.get('last_official_id')) or {}
     fields = ('id', 'verdict', 'scope', 'changes', 'lesson', 'official_matches', 'official_comparison',
-              'parent_sha256', 'bundle_sha256', 'draft_id', 'lineage_status', 'evaluator_disagreement', 'rejection_category')
+              'parent_sha256', 'played_parent', 'bundle_sha256', 'draft_id', 'lineage_status', 'evaluator_disagreement',
+              'rejection_category', 'publications', 'reused_experiment_id')
     diagnosis = (state.get('improvement_plan') or {}).get('diagnosis') or {}
     performance = records[-1].get('performance') if records else None
     functional = records[-1].get('functional') if records else None
@@ -1320,6 +1435,8 @@ def published(state, draft):
     if not applies(draft):
         return
     receipt = state.get('release_attempt') or {}
+    if identity := series.publication_identity(receipt):
+        record_publication(state, draft, identity)
     metadata = draft['racing_research']
     research = data(state)
     if receipt.get('stage') == 'published' and (version := (receipt.get('activation_response') or {}).get('version_id')):
@@ -1335,6 +1452,14 @@ def published(state, draft):
         experiment['published'] = {'at': receipt.get('confirmed_at') or now(),
                                    'version_id': (receipt.get('activation_response') or {}).get('version_id'),
                                    'bundle_sha256': receipt.get('bundle_sha256')}
+
+
+def record_publication(state, draft, identity):
+    metadata = draft.get('racing_research') or {}
+    experiment = data(state)['experiments'].get(metadata.get('experiment_id'))
+    if experiment and identity['bundle_sha256'] == experiment.get('bundle_sha256'):
+        key = f"{identity['account_id']}:{identity['version_id']}"
+        experiment.setdefault('publications', {})[key] = identity
 
 
 def backfill(state, folder):
@@ -1405,7 +1530,7 @@ def plan_limit(state, key, *, local_review=False):
     settings = policy(state)
     normal = settings['maximum_plans_per_evidence']
     if (not local_review and settings['explore_until_ready_draft']
-            and not _has_ready_draft(state, improvement_plan.focus(state), champion(state))):
+            and not _has_ready_draft(state, improvement_plan.focus(state), research_parent(state)[0])):
         normal = max(normal, settings['maximum_plans_without_draft'])
     # One explicit operator-authorized extra plan, only in the local workspace.
     return normal + int(local_review and state.get('_local_racing_replan_basis') == key)
@@ -1417,7 +1542,7 @@ def local_research_status(cfg, state, focus, parent):
     attempts = [row for row in data(state).get('plan_attempts', {}).values() if row.get('basis') == key]
     trials = [row for row in data(state).get('experiments', {}).values() if row.get('plan_basis') == key]
     limit = plan_limit(state, key, local_review=True)
-    failures = sum(row.get('rejection_category') == 'authorship' for row in trials)
+    failures = sum(row.get('rejection_category') in AUTHORSHIP_FAILURES for row in trials)
     tested = sum(bool(row.get('functional')) for row in trials)
     authoring_only = bool(attempts) and all(row.get('status') in ('invalid', 'repeated', 'exhausted')
                                           for row in attempts) and failures == len(trials) and not tested
@@ -1437,9 +1562,10 @@ def local_research_status(cfg, state, focus, parent):
             'functional_reports': tested, 'can_replan': can_replan, 'more_work': status == 'working'}
 
 
-def holding(cfg, state, *, local_review=False):
+def holding(cfg, state, *, local_review=False, parent=None):
     """Keep valid repairs runnable and bound every new diagnosis on unchanged evidence."""
-    parent = champion(state)
+    if parent is None:
+        parent = champion(state) if local_review else research_parent(state)[0]
     if not parent:
         return False
     key = basis(cfg, state, improvement_plan.focus(state), parent)

@@ -140,12 +140,13 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
         "Return one JSON object with the map_id from hosted_context.match_review in either of two allowed shapes, "
         "with each changed tactical field placed directly as a top-level JSON key mapped to its new value: "
         '(1) L1 single-field change: {"map_id":"<map_id>","<field_from_allowed_choices>":<value>,"name":"...",'
-        '"thesis":"...","observed_weakness":"...","expected_improvement":"...","falsifier":"...",'
+        '"thesis":"...","observed_weakness":"...","expected_improvement":"...",'
+        '"predicted_outcome":"opening_survival","falsifier":"...",'
         '"evidence_rounds":[1,2]}; or '
         '(2) L2 coordinated pair (only default_site with t_departure_delay_ticks, or expect_site with '
         'ct_departure_delay_ticks): {"map_id":"<map_id>","default_site":<value>,"t_departure_delay_ticks":<value>,'
         '"coordination":"why one change is insufficient","name":"...","thesis":"...","observed_weakness":"...",'
-        '"expected_improvement":"...","falsifier":"...","evidence_rounds":[1,2]} '
+        '"expected_improvement":"...","predicted_outcome":"opening_survival","falsifier":"...","evidence_rounds":[1,2]} '
         '(or the expect_site + ct_departure_delay_ticks pair). '
         'Do not wrap changes in "field"/"value", "changed_field"/"proposed_value", '
         'or "decision":"experiment", and do not add extra keys. '
@@ -153,7 +154,8 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
         "Return one JSON object with the map_id from hosted_context.match_review and one changed field "
         "from allowed_choices placed directly as a top-level JSON key mapped to its new value "
         '(for example {"map_id":"<map_id>","<field_from_allowed_choices>":<value>,"name":"...",'
-        '"thesis":"...","observed_weakness":"...","expected_improvement":"...","falsifier":"...",'
+        '"thesis":"...","observed_weakness":"...","expected_improvement":"...",'
+        '"predicted_outcome":"opening_survival","falsifier":"...",'
         '"evidence_rounds":[1,2]}). Do not wrap the change in "field"/"value", "changed_field"/"proposed_value", '
         'or "decision":"experiment", and do not add extra keys. '
     )
@@ -161,6 +163,8 @@ def fps_plan_messages(plan, choices, evidence, attempts, qualification, feedback
         shape_rule +
         "Include name (48 characters), thesis (600 characters), observed_weakness, "
         "expected_improvement, falsifier, and evidence_rounds with two or three distinct verified round numbers. "
+        "Use predicted_outcome opening_survival for less damage or better survival at first contact, "
+        "or objective_progress for arrival, setup, plant or retake claims. "
         "Cite own_live_rounds from the appropriate side. Each field needs at least two supporting rounds. "
         "A team win can contain the same actionable evidence as a loss. "
         "Site and departure changes require recorded opening exposure after movement and before fire or objective work. "

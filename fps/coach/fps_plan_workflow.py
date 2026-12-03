@@ -5,10 +5,12 @@ from datetime import datetime, timezone
 import functools
 import hashlib
 import json
+import re
+import tempfile
 import time
 from pathlib import Path
 
-from coach import (fps_contribution, fps_ct_hold_baseline, fps_match_data, fps_match_situation, fps_peek_preaim_baseline, fps_plan, fps_plan_guidance,
+from coach import (fps_contribution, fps_ct_hold_baseline, fps_match_data, fps_match_situation, monitor_accounts, fps_peek_preaim_baseline, fps_plan, fps_plan_guidance,
                    fps_top_frag, outcomes, series, source_file, training, validation_policy, fps_plan_lifecycle)
 from coach.omlx import (OmlxError, OmlxJsonConflict, OmlxMalformedJsonError, OmlxOutputBudgetError,
                         OmlxOutputExhaustedError, OmlxPromptBudgetError, OmlxTransportError,
@@ -25,6 +27,7 @@ EVIDENCE_HOLD = 'awaiting_played_evidence'
 DEFERRED = {'no_change', 'manual_review', 'need_evidence', 'duplicate', 'rejected', 'research_retained',
             'budget_exhausted', 'monitoring_only', 'inference_blocked'}
 PROMPT_BYTE_LIMIT = 60_000
+RESEARCH_ONLY_REASON = 'Local FPS trial retained. Publication requires an approved runtime for the played build.'
 
 
 def should_defer(plan, context=None):
@@ -39,7 +42,8 @@ RECOVERY_CONTRACT = (
     'Your previous reply spent the entire output allowance without a visible answer. '
     'Do not think at length. Return now exactly one compact JSON object for the single strongest '
     'supported hypothesis: name, thesis (one sentence), observed_weakness, expected_improvement, '
-    'falsifier, evidence_rounds (two or three verified round numbers) and the changed field from '
+    'predicted_outcome (opening_survival or objective_progress), falsifier, evidence_rounds '
+    '(two or three verified round numbers) and the changed field from '
     'allowed_choices, or {"decision":"no_change","reason":"..."}. No prose and no second object.')
 
 
@@ -62,8 +66,8 @@ def winning_match(state, focus=None):
         return latest
 
 
-def hosted_context(state, focus, reference):
-    """Only a verified, healthy own-seat export can identify a played plan."""
+def _verified_observation(focus):
+    """Bind replay facts to the actual own-seat export."""
     from coach import fps_live_budget
 
     trace = focus.get('training') or {}
@@ -86,6 +90,20 @@ def hosted_context(state, focus, reference):
     if any(faults.values()):
         return {'status': 'faulted_export', **identity, **faults,
                 'first_fault': verified['examples'].get('recorded_fault')}
+    return {'status': 'verified_runtime_observation', **identity,
+            'calls': verified['calls'], 'behavior': verified['behavior'],
+            'round_wins': (verified.get('outcome') or {}).get('round_wins'), **faults}
+
+
+def hosted_context(state, focus, reference):
+    """Attribute a healthy own-seat export to a known release."""
+    observation = _verified_observation(focus)
+    if observation['status'] != 'verified_runtime_observation':
+        return observation
+    return _attribute(state, observation, reference)
+
+
+def _attribute(state, observation, reference):
     provenance = reference.identity['reference']
     releases = [{'version_id': provenance['agx_version_id'],
                  'bundle_sha256': provenance['bundle_sha256'],
@@ -94,19 +112,49 @@ def hosted_context(state, focus, reference):
     # Match the retained identity sources used by series.played_bundles.
     # The exact ZIP and protected gameplay members are still checked below.
     releases += (state.get('counted_series') or {}).get('releases') or []
-    selected = next((row for row in releases if identity['version_id'] and identity['source_hash']
-                     and row.get('version_id') == identity['version_id']
-                     and row.get('bundle_sha256') == identity['source_hash']), None)
+    if latest := (state.get('fps_monitor_upload') or {}).get('latest'):
+        releases.append(latest)
+    selected = next((row for row in releases if observation['version_id'] and observation['source_hash']
+                     and row.get('version_id') == observation['version_id']
+                     and row.get('bundle_sha256') == observation['source_hash']), None)
     if selected is None:
-        return {'status': 'unattributed_export', **identity}
-    return {'status': 'verified_runtime_observation', **identity,
-            'played_name': selected.get('name'), 'played_draft_id': selected.get('draft_id'),
-            'calls': verified['calls'], 'behavior': verified['behavior'],
-            'round_wins': (verified.get('outcome') or {}).get('round_wins'), **faults}
+        return {**observation, 'status': 'unattributed_export'}
+    return {**observation, 'played_name': selected.get('name'), 'played_draft_id': selected.get('draft_id')}
 
 
 def is_plan(snapshot):
     return 'fps_plan' in snapshot or snapshot.get('validation_stage') == STAGE
+
+
+def is_played_research(snapshot):
+    return ((snapshot.get('fps_plan') or {}).get('reference') or {}).get('research_only') is True
+
+
+def is_monitored_played(snapshot):
+    return ((snapshot.get('fps_plan') or {}).get('reference') or {}).get('monitored_played') is True
+
+
+def _retain_played_trial(snapshot, archive):
+    from coach import continuous, loop
+
+    digest = snapshot['fps_plan']['bundle_sha256']
+    folder = loop.STATE / 'fps-local-research' / digest
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / 'candidate.zip'
+    if path.exists():
+        if path.read_bytes() != archive:
+            raise ValueError('Retained FPS research ZIP differs from the measured candidate')
+    else:
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as output:
+            staged = Path(output.name)
+            try:
+                output.write(archive)
+                output.close()
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+    continuous.write(folder / 'candidate.json', snapshot)
+    return {'archive': str(path), 'bundle_sha256': digest, 'draft_id': snapshot['id']}
 
 
 def shared_agent_id(state):
@@ -172,10 +220,185 @@ def archive_dependency(state, focus):
     if not focus.get('match_id'):
         return None
     try:
-        return sorted([str(path), str(meta.get('bundle_sha256'))]
-                      for path, meta in (series.played_bundles(state, 'fps', focus) or []))
+        retained = [[str(path), str(meta.get('bundle_sha256'))]
+                    for path, meta in series.played_bundles(state, 'fps', focus)]
+        for path in monitored_archives(state, focus):
+            stat = path.stat()
+            retained.append([str(path), stat.st_size, stat.st_mtime_ns])
+        return sorted(retained, key=str)
     except (OSError, ValueError, TypeError, KeyError):
         return 'unreadable_archive_dependency'
+
+
+_LOCAL_ARCHIVE_DIRS = ('experiments/fps', 'fps-audits', 'fps-policy-trials', 'fps-architecture')
+
+
+@functools.lru_cache(maxsize=512)
+def _file_sha256(path_str: str, size: int, mtime_ns: int) -> str:
+    with Path(path_str).open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
+def _find_archives_by_sha256(digest, *, state=None, focus=None):
+    """Yield local copies of a verified bundle SHA-256 across release and audit stores."""
+    from coach import release
+
+    if not digest:
+        return
+    seen = set()
+    by_hash = release.STORE / 'by-sha256' / (digest + '.zip')
+    if by_hash.is_file():
+        seen.add(by_hash.resolve())
+        yield by_hash
+        try:
+            stat = by_hash.stat()
+            if _file_sha256(str(by_hash), stat.st_size, stat.st_mtime_ns) == digest:
+                return
+        except OSError:
+            pass
+    for manifest in release.STORE.rglob('manifest.json'):
+        try:
+            info = json.loads(manifest.read_text())
+            version = info.get('local_version')
+            if (info.get('game') == 'fps' and info.get('bundle_sha256') == digest
+                    and type(version) is int and version > 0):
+                path = manifest.with_name(f'fps-v{version}.zip')
+                if path.is_file():
+                    resolved = path.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        yield path
+        except (OSError, ValueError, AttributeError):
+            continue
+    state_root = release.STORE.parent
+    for relative in _LOCAL_ARCHIVE_DIRS:
+        folder = state_root / relative
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.rglob('*.zip')):
+            try:
+                if not path.is_file():
+                    continue
+                resolved = path.resolve()
+                if resolved in seen:
+                    continue
+                stat = path.stat()
+                if _file_sha256(str(path), stat.st_size, stat.st_mtime_ns) == digest:
+                    seen.add(resolved)
+                    yield path
+            except OSError:
+                continue
+    if state is not None and focus:
+        for path, meta in series.played_bundles(state, 'fps', focus):
+            if meta.get('bundle_sha256') != digest or not path.is_file():
+                continue
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                yield path
+
+
+def monitored_archives(state, focus):
+    """Find local copies of the exact latest upload named by this own-seat replay."""
+    latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+    played = series.played_identity('fps', focus)
+    if not latest or not played or any(latest.get(k) != played[k] for k in ('version_id', 'bundle_sha256')):
+        return
+    yield from _find_archives_by_sha256(played['bundle_sha256'], state=state, focus=focus)
+
+
+def monitored_reference(state, focus, observation, *, research_only=False):
+    """Bind a verified runtime reference to the monitored account's latest own-seat replay."""
+    played = series.played_identity('fps', focus)
+    if (not played or monitor_accounts.baseline_issue(state, 'fps', played)
+            or observation['status'] != 'verified_runtime_observation'
+            or (observation['version_id'], observation['source_hash']) != (played['version_id'], played['bundle_sha256'])
+            or observation['round_wins'] != focus.get('round_wins')):
+        raise ValueError('Waiting for a healthy own-seat replay matching the monitored FPS version and result.')
+    latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+    protected = latest['protected_sha256'] if 'protected_sha256' in latest else None
+    contract_id = latest.get('contract_id')
+    error = None
+    for path in monitored_archives(state, focus):
+        try:
+            return fps_plan.played_research_reference(
+                path.read_bytes(), version_id=played['version_id'], bundle_sha256=played['bundle_sha256'],
+                match_id=focus['match_id'], research_only=research_only,
+                contract_id=contract_id, protected_sha256=protected)
+        except (OSError, ValueError, KeyError, TypeError, SyntaxError) as exc:
+            error = str(exc)
+    if error:
+        raise ValueError('The saved FPS ZIP failed local runtime checks. ' + error)
+    raise ValueError('Save the original played FPS ZIP as '
+                     f"state/releases/by-sha256/{played['bundle_sha256']}.zip.")
+
+
+def played_research_reference(state, focus, observation, *, research_only=True):
+    """Bind a local research reference to the selected account's latest replay."""
+    return monitored_reference(state, focus, observation, research_only=research_only)
+
+
+def draft_study(state, draft):
+    """Resolve and verify the monitored AGX runtime referenced by a draft, if any."""
+    if not is_monitored_played(draft):
+        return None
+    provenance = (draft.get('fps_plan') or {}).get('reference') or {}
+    version_id = provenance.get('agx_version_id')
+    bundle_sha = provenance.get('bundle_sha256')
+    match_id = provenance.get('played_match_id')
+    if not (version_id and bundle_sha and match_id):
+        raise ValueError('Monitored FPS draft lacks the verified build reference')
+    contract_id = provenance.get('agx_contract_id')
+    research_only = bool(provenance.get('research_only'))
+    expected_protected = None
+    focus = None
+    if state is not None:
+        if 'fps_monitor_upload' in state:
+            latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+            if not latest:
+                raise ValueError('Waiting for the monitored account’s latest FPS upload.')
+            if latest.get('version_id') != version_id or latest.get('bundle_sha256') != bundle_sha:
+                raise ValueError(
+                    f"The draft targets FPS version {version_id[:8]}, which differs from monitored active "
+                    f"version {str(latest.get('version_id') or '')[:8]}.")
+            if 'protected_sha256' in latest:
+                expected_protected = latest['protected_sha256']
+        slot = state.get('B' if state.get('phase') == 'play_B' else 'A') or {}
+        focus = slot.get('last') or {}
+    error = None
+    for path in _find_archives_by_sha256(bundle_sha, state=state, focus=focus):
+        try:
+            return fps_plan.played_research_reference(
+                path.read_bytes(), version_id=version_id, bundle_sha256=bundle_sha, match_id=match_id,
+                research_only=research_only, contract_id=contract_id, protected_sha256=expected_protected)
+        except (OSError, ValueError, KeyError, TypeError, SyntaxError) as exc:
+            error = str(exc)
+    if error:
+        raise ValueError('The saved monitored FPS baseline ZIP failed checks: ' + error)
+    raise ValueError(f'Missing original monitored FPS baseline ZIP state/releases/by-sha256/{bundle_sha}.zip.')
+
+
+def require_draft_runtime(state, identity, *, draft=None, study=None, agent_id=None):
+    """Verify gameplay files against the verified monitored runtime or operator pin."""
+    if study is None and draft is not None:
+        study = draft_study(state, draft)
+    target_agent = agent_id if agent_id is not None else (shared_agent_id(state) if state is not None else None)
+    if study is not None:
+        fps_plan.require_protected_runtime(
+            target_agent, identity,
+            expected=study.identity['protected_sha256'],
+            version_label=study.identity['reference'].get('agx_version_id'))
+        return study
+    if state is not None and 'fps_monitor_upload' in state:
+        latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+        if 'protected_sha256' in latest:
+            fps_plan.require_protected_runtime(
+                target_agent, identity,
+                expected=latest['protected_sha256'],
+                version_label=latest.get('version_id'))
+            return None
+    fps_plan.require_protected_runtime(target_agent, identity)
+    return None
 
 
 def planning_context(cfg, state):
@@ -211,7 +434,8 @@ def planning_context(cfg, state):
             str(trace_path) if trace_path is not None else None, releases,
             _evaluator_key(), _fixture_key(), validation_policy.view('fps'),
             state.get('fps_retry_generation'), state.get('improvement_plan_generation'),
-            bool(upload_control.local_rsi_enabled('fps')), bool(upload_control.monitoring_only())]
+            bool(upload_control.local_rsi_enabled('fps')), bool(upload_control.monitoring_only()),
+            (state.get('fps_monitor_upload') or {}).get('latest'), monitor_accounts.baseline_issue(state, 'fps')]
 
 
 def _played_plan(state, focus, reference, hosted):
@@ -219,7 +443,9 @@ def _played_plan(state, focus, reference, hosted):
         return None
     if hosted['source_hash'] == reference.identity['bundle_sha256']:
         return reference.book, reference.bundle
-    for path, _ in series.played_bundles(state, 'fps', focus):
+    paths = [path for path, _ in series.played_bundles(state, 'fps', focus)]
+    paths.extend(monitored_archives(state, focus))
+    for path in paths:
         try:
             archive = path.read_bytes()
             identity = fps_plan.verify(archive, digest=hosted['source_hash'])
@@ -459,8 +685,10 @@ def _reviewed_baseline(reference, metadata, *, study=None):
     return book, archive
 
 
-def scope(snapshot, archive=None, *, study=None):
+def scope(snapshot, archive=None, *, study=None, state=None):
     """Join the saved book, source, receipt and actual candidate ZIP."""
+    if study is None and is_monitored_played(snapshot):
+        study = draft_study(state, snapshot)
     book = snapshot['strategy']
     metadata = snapshot.get('fps_plan') or {}
     schema = metadata.get('schema')
@@ -526,39 +754,56 @@ def publication_policy_issue(receipt, assessment):
 def assess(snapshot, focus, *, archive=None, study=None, splits=None):
     from coach import fps_engine_maps, fps_live_budget, fps_obstruction_trial, fps_plan_evidence, loop
 
+    if study is None and is_monitored_played(snapshot):
+        study = draft_study(None, snapshot)
     archive, identity = scope(snapshot, archive, study=study)
     book, code = snapshot['strategy'], snapshot['code']
-    kwargs = {'archive': archive, 'preserve_peek': True, 'plan_only': True}
-    if study is not None:
-        kwargs['study'] = study
-    passed, gate_report = loop.validate_candidate('fps', code, book, **kwargs)
-    report = ['PASS fps_plan_scope: ' + json.dumps(identity, sort_keys=True), gate_report]
-    if not passed:
-        return False, '\n'.join(report), {}
+    played_research = is_played_research(snapshot)
+    report = ['PASS fps_plan_scope: ' + json.dumps(identity, sort_keys=True)]
+    if not played_research:
+        kwargs = {'archive': archive, 'preserve_peek': True, 'plan_only': True}
+        if study is not None:
+            kwargs['study'] = study
+        passed, gate_report = loop.validate_candidate('fps', code, book, **kwargs)
+        report.append(gate_report)
+        if not passed:
+            return False, '\n'.join(report), {}
     records = fps_engine_maps.maps()
     passed, runtime_report = fps_live_budget.release_check(archive, focus, records)
     report.append(runtime_report)
     if not passed:
         return False, '\n'.join(report), {}
-    preserved = fps_obstruction_trial.plan_preservation(archive, loop.STATE / 'fps-plan-preservation')
-    route_counts = {name: {'cases': len(result['cases']),
-                           'baseline_completed': result['baseline']['arrivals'],
-                           'candidate_completed': result['candidate']['arrivals']}
-                    for name, result in preserved['routes'].items()}
-    preservation_detail = {'identity': preserved['identity'], 'routes': route_counts}
-    if not preserved['ok']:
-        failure = {'routes': [name for name, result in preserved['routes'].items() if not result['ok']],
-                   'obstruction_challenges': [row['scenario'] for row in preserved['obstruction_challenges']['scenarios']
-                                              if not row['ok']]}
-        report.append('FAIL fps_plan_preservation: ' + json.dumps({**preservation_detail, 'failed': failure},
-                                                                 sort_keys=True))
-        return False, '\n'.join(report), {'preservation': preserved, 'reason': json.dumps(failure)}
-    report.append('PASS fps_plan_preservation: ' + json.dumps(preservation_detail, sort_keys=True))
+    preserved = None
+    if not played_research:
+        preserved = fps_obstruction_trial.plan_preservation(
+            archive, loop.STATE / 'fps-plan-preservation',
+            **({'study': study} if study is not None else {}))
+        route_counts = {name: {'cases': len(result['cases']),
+                               'baseline_completed': result['baseline']['arrivals'],
+                               'candidate_completed': result['candidate']['arrivals']}
+                        for name, result in preserved['routes'].items()}
+        preservation_detail = {'identity': preserved['identity'], 'routes': route_counts}
+        if not preserved['ok']:
+            failure = {'routes': [name for name, result in preserved['routes'].items() if not result['ok']],
+                       'obstruction_challenges': [row['scenario'] for row in preserved['obstruction_challenges']['scenarios']
+                                                  if not row['ok']]}
+            report.append('FAIL fps_plan_preservation: ' + json.dumps({**preservation_detail, 'failed': failure},
+                                                                     sort_keys=True))
+            return False, '\n'.join(report), {'preservation': preserved, 'reason': json.dumps(failure)}
+        report.append('PASS fps_plan_preservation: ' + json.dumps(preservation_detail, sort_keys=True))
     reference = fps_plan.plan_reference(schema=identity['schema'], study=study)
     base_book, baseline_archive = _reviewed_baseline(reference, snapshot['fps_plan'], study=study)
     report.append('NOTE fps_reference_qualification: ' + json.dumps(reference.qualification, sort_keys=True))
     metadata = snapshot['fps_plan']
     kwargs = {'fields': metadata['fields']} if 'fields' in metadata else {}
+    experiment = snapshot.get('experiment') or {}
+    prediction = experiment.get('predicted_outcome')
+    if prediction is None:
+        text = ' '.join(str(experiment.get(key) or '') for key in ('hypothesis', 'expected_improvement'))
+        if re.search(r'\b(damage|surviv\w*|first.contact|first.fire)\b', text, re.I):
+            prediction = 'opening_survival'
+    if prediction == 'opening_survival':
+        kwargs['predicted_outcome'] = prediction
     if splits is not None:
         kwargs['splits'] = tuple(splits)
     if study is not None:
@@ -718,6 +963,7 @@ def research_measured(cfg, state, focus, measured, map_id, *, selection='llm', a
                       'thesis': 'Highest-ranked verified candidate measured on the development split.',
                       'expected_improvement': 'A reproduced paired improvement with no lost completion or defuse.',
                       'falsifier': 'The independent final-split trial shows no gain or a lost completion.'}
+    experiment['predicted_outcome'] = 'objective_progress'
     full = copy.deepcopy(picked['book'])
     archive = picked['archive']
     identity = picked['identity']
@@ -741,6 +987,8 @@ def research_measured(cfg, state, focus, measured, map_id, *, selection='llm', a
                                               'rejected': len(pool['rejected'])},
                              'cost': cost},
                 'upload_requested': False, 'at': datetime.now(timezone.utc).isoformat()}
+    if (played := series.played_identity('fps', focus)) and played['bundle_sha256'] == base_identity['bundle_sha256']:
+        snapshot['played_parent'] = {**played, 'match_id': focus['match_id'], 'seat': focus['seat']}
     snapshot['id'] = loop.draft_id(snapshot)
     started = time.monotonic()
     runtime_focus = ({key: focus[key] for key in ('training', 'match_id', 'seat')} if study is None else {})
@@ -792,27 +1040,72 @@ def propose(cfg, state, client, focus, *, local_review=False):
         fault = focus.get('reason') or focus.get('error') or 'runtime cause requires review'
         return (None, 'NOTE fps_plan_tactics: Match failed. Review retained runtime evidence.',
                 {'status': 'match_failed', 'match_id': focus.get('match_id'), 'fault': fault}, 'manual_review')
+    if reason := monitor_accounts.baseline_issue(state, 'fps', series.played_identity('fps', focus) or {}):
+        return (None, 'NOTE fps_plan_tactics: ' + reason,
+                {'status': EVIDENCE_HOLD, 'match_id': focus.get('match_id'), 'reason': reason}, 'need_evidence')
+    monitored = 'fps_monitor_upload' in state
+    reference = study = played = None
     try:
         agent_id = shared_agent_id(state)
-        reference = fps_plan.active_reference(agent_id)
-        fps_plan.require_protected_runtime(agent_id, reference.identity)
-        if local_review and reference.identity['schema'] != fps_plan.TACTICAL_SCHEMA:
-            raise ValueError('Local FPS RSI requires the protected Schema 4 runtime.')
+        approved = fps_plan.research_reference(agent_id, monitored=monitored)
+        fps_plan.require_protected_runtime(agent_id, approved.identity)
+        reference = approved
     except (OSError, ValueError) as exc:
-        return (None, 'FAIL fps_plan_runtime_freeze: ' + str(exc),
-                {'status': RUNTIME_HOLD, 'match_id': focus.get('match_id')}, 'no_change')
-    schema = reference.identity['schema']
-    reference_sha = reference.identity['reference']['bundle_sha256']
-    guided = fps_plan.is_map_schema(schema)
-    if guided and outcome not in ('win', 'loss', 'draw'):
-        return (None, 'NOTE fps_plan_tactics: Waiting for a completed match on the pinned FPS runtime.',
+        if not monitored:
+            return (None, 'FAIL fps_plan_runtime_freeze: ' + str(exc),
+                    {'status': RUNTIME_HOLD, 'match_id': focus.get('match_id')}, 'no_change')
+    if (monitored or (reference and fps_plan.is_map_schema(reference.identity['schema']))) and outcome not in ('win', 'loss', 'draw'):
+        return (None, 'NOTE fps_plan_tactics: Waiting for a completed FPS match.',
                 {'status': EVIDENCE_HOLD, 'match_id': focus.get('match_id')}, 'need_evidence')
     if client is not None and focus.get('status') == 'succeeded' and focus.get('match_id'):
         focus['training'] = training.read(client, 'fps', focus, background=True) or focus.get('training')
         watched = state.get('B' if state.get('phase') == 'play_B' else 'A') or {}
         if (watched.get('last') or {}).get('match_id') == focus['match_id']:
             watched['last']['training'] = focus['training']
-    hosted = hosted_context(state, focus, reference)
+    if monitored:
+        observation = _verified_observation(focus)
+        if observation['status'] == 'faulted_export':
+            reason = 'The own-seat replay records a runtime fault or empty active actions.'
+            return None, 'NOTE fps_plan_tactics: ' + reason, {**observation, 'reason': reason}, 'manual_review'
+        observed = {**(series.played_identity('fps', focus) or {}),
+                    'version_id': observation.get('version_id'), 'bundle_sha256': observation.get('source_hash')}
+        if observation['status'] != 'verified_runtime_observation':
+            reason = 'Waiting for a healthy, verified own-seat export.'
+        elif monitor_accounts.baseline_issue(state, 'fps', observed):
+            reason = 'Waiting for a verified own-seat export of the monitored FPS version.'
+        elif observation['round_wins'] != focus.get('round_wins'):
+            reason = 'The verified replay score differs from the official result. Waiting for matching evidence.'
+        else:
+            reason = None
+        if reason:
+            return (None, 'NOTE fps_plan_tactics: ' + reason,
+                    {**observation, 'trace_status': observation['status'], 'status': EVIDENCE_HOLD, 'reason': reason},
+                    'need_evidence')
+        if reference and fps_plan.is_map_schema(reference.identity['schema']):
+            hosted = _attribute(state, observation, reference)
+            played = _played_plan(state, focus, reference, hosted)
+        if played is None:
+            try:
+                study = monitored_reference(state, focus, observation, research_only=local_review)
+            except ValueError as exc:
+                reason = str(exc)
+                return (None, 'NOTE fps_plan_tactics: ' + reason,
+                        {**observation, 'trace_status': observation['status'], 'status': EVIDENCE_HOLD, 'reason': reason},
+                        'need_evidence')
+            reference = study
+            hosted = {**observation, 'played_name': reference.book.get('name'),
+                      **({'research_only': True} if local_review else {'monitored_played': True})}
+            played = reference.book, reference.bundle
+    else:
+        hosted = hosted_context(state, focus, reference)
+    schema = reference.identity['schema']
+    reference_sha = reference.identity['reference']['bundle_sha256']
+    guided = fps_plan.is_map_schema(schema)
+    if local_review and not monitored and schema != fps_plan.TACTICAL_SCHEMA:
+        return (None, 'FAIL fps_plan_runtime_freeze: Local FPS RSI requires a Schema 4 plan.',
+                {'status': RUNTIME_HOLD, 'match_id': focus.get('match_id')}, 'no_change')
+    research_only = local_review
+    study_kwargs = {'study': study} if study is not None else {}
     if hosted['status'] == 'verified_runtime_observation':
         remember_result(state, focus)
     review = None
@@ -829,11 +1122,17 @@ def propose(cfg, state, client, focus, *, local_review=False):
             return (None, 'NOTE fps_plan_tactics: ' + reason,
                     {**hosted, 'trace_status': hosted['status'], 'status': RUNTIME_HOLD, 'reason': reason},
                     'manual_review')
-        played = _played_plan(state, focus, reference, hosted)
+        played = played or _played_plan(state, focus, reference, hosted)
         if hosted['status'] != 'verified_runtime_observation':
             reason = 'Waiting for a healthy, verified own-seat export.'
         elif played is None:
-            reason = 'The own-seat export is verified. Waiting for its exact ZIP with the pinned gameplay files.'
+            if state.get('fps_monitor_upload'):
+                digest = hosted['source_hash']
+                reason = f'The own-seat replay is verified. Save its original ZIP as state/releases/by-sha256/{digest}.zip.'
+                if next(monitored_archives(state, focus), None) is not None:
+                    reason = 'The saved FPS ZIP failed the exact archive or protected gameplay checks.'
+            else:
+                reason = 'The own-seat export is verified. Waiting for its exact ZIP with the pinned gameplay files.'
         elif hosted.get('round_wins') != focus.get('round_wins'):
             reason = 'The verified replay score differs from the official result. Waiting for matching evidence.'
         else:
@@ -863,8 +1162,8 @@ def propose(cfg, state, client, focus, *, local_review=False):
         if selected:
             scope(selected)
         base_book = fps_plan.upgrade_book(selected['strategy']) if selected else reference.book
-        base_archive = fps_plan.build(base_book, source=reference.members['agent.py'])
-    base_identity = fps_plan.verify(base_archive, book=base_book)
+        base_archive = fps_plan.build(base_book, source=reference.members['agent.py'], **study_kwargs)
+    base_identity = fps_plan.verify(base_archive, book=base_book, **study_kwargs)
     reviewed_rounds = {row['round'] for row in review['own_live_rounds']} if review else set()
     if outcome in ('win', 'loss', 'draw'):
         top_frag = fps_top_frag.planning_evidence(focus)
@@ -906,7 +1205,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
         if hosted['status'] == 'verified_runtime_observation' else {}
     attempts = state.get('fps_plan_attempts') or []
     previous = [row for row in attempts if row.get('reference_sha256') == reference_sha]
-    plan = fps_plan.validate_book(base_book)
+    plan = fps_plan.validate_book(base_book, **study_kwargs)
     choices = fps_plan.plan_choices(schema)
     epoch_rows, stale_rows, epoch = [], [], fps_plan_lifecycle.evidence_epoch(hosted)
     budget = None
@@ -964,7 +1263,9 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 stale=len(stale_rows))
             return None, ('NOTE fps_plan_tactics: This evidence epoch exhausted its bounded research budget; '
                           'it reopens when new official evidence arrives.'), hosted, 'budget_exhausted'
-        if (state.get('fps_planning') or {}).get('decision') in ('duplicate', 'rejected', 'research_retained'):
+        previous_decision = (state.get('fps_planning') or {}).get('decision')
+        if (budget['used']['hypotheses'] >= fps_plan_lifecycle.BASE_HYPOTHESIS_ALLOWANCE
+                or previous_decision in ('duplicate', 'rejected', 'research_retained')):
             allowed = fps_plan_lifecycle.alternatives(choices, epoch_rows, [row.get('fields') for row in duplicate_rows])
             choices = {field: choices[field] for field in allowed}
             if not choices:
@@ -1047,6 +1348,14 @@ def propose(cfg, state, client, focus, *, local_review=False):
                         raise ValueError('Choose only fields with verified recurring signals')
                     experiment = {key: _decision_text(raw, key) for key in
                                   ('observed_weakness', 'expected_improvement', 'falsifier')}
+                    prediction = raw.get('predicted_outcome')
+                    if prediction is None:
+                        claim = experiment['expected_improvement'] + ' ' + str(raw.get('thesis') or '')
+                        prediction = ('opening_survival' if re.search(
+                            r'\b(damage|surviv\w*|first.contact|first.fire)\b', claim, re.I) else 'objective_progress')
+                    if prediction not in ('opening_survival', 'objective_progress'):
+                        raise ValueError('Choose opening_survival or objective_progress as predicted_outcome')
+                    experiment['predicted_outcome'] = prediction
                     related = raw.get('coordination')
                     if len(raw.keys() & choices.keys()) == 2:
                         experiment['coordination'] = _decision_text(raw, 'coordination')
@@ -1054,7 +1363,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
                         raise ValueError('Coordination is reserved for an L2 pair')
                     raw = {key: value for key, value in raw.items()
                            if key not in {'evidence_rounds', *experiment}}
-                book = fps_plan.apply_proposal(base_book, raw)
+                book = fps_plan.apply_proposal(base_book, raw, **study_kwargs)
                 break
             except (ValueError, TypeError, KeyError) as exc:
                 feedback = str(exc)
@@ -1075,8 +1384,8 @@ def propose(cfg, state, client, focus, *, local_review=False):
         else:
             value = book[lever]
         code = reference.members['agent.py'].decode()
-        archive = fps_plan.build(book, source=code)
-        identity = fps_plan.verify(archive, book=book)
+        archive = fps_plan.build(book, source=code, **study_kwargs)
+        identity = fps_plan.verify(archive, book=book, **study_kwargs)
         repeated = guided and any(all(field in row['signals'] for field in fields) for row in corroboration)
         equivalent = [row for row in previous
                       if row.get('candidate_plan_sha256') == identity['plan_sha256']
@@ -1118,6 +1427,8 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 'revision': int((state.get('draft') or {}).get('revision') or 0) + 1,
                 'experiment': {**target, 'value': value, 'hypothesis': book.get('thesis'), **experiment},
                 'at': datetime.now(timezone.utc).isoformat(), 'upload_requested': False}
+    if (played := series.played_identity('fps', focus)) and played['bundle_sha256'] == base_identity['bundle_sha256']:
+        snapshot['played_parent'] = {**played, 'match_id': focus['match_id'], 'seat': focus['seat']}
     snapshot['inference'] = inference
     if inference.get('fallback'):
         snapshot['experiment'].update(selection_source='deterministic_fallback',
@@ -1136,14 +1447,14 @@ def propose(cfg, state, client, focus, *, local_review=False):
                 choices=choices, rows=epoch_rows)
             return None, 'NOTE fps_plan_tactics: ' + hosted['reason'], hosted, 'budget_exhausted'
         resources['evaluations'] = resources.get('evaluations', 0) + reservation
-    passed, report, tactical = assess(snapshot, focus_for_runtime, archive=archive)
+    passed, report, tactical = assess(snapshot, focus_for_runtime, archive=archive, **study_kwargs)
     snapshot.update(ready=passed, report=report, assessment=tactical)
     if guided:
         caution = bool(outcome in ('win', 'draw') or benchmark.get('is_top_frag') is True
                        or benchmark.get('team_leading_damage') and benchmark.get('team_leading_kills'))
         receipt_candidate = {'caution': caution, 'corroborated': repeated}
         policy_block = publication_policy_issue(receipt_candidate, tactical)
-        eligible = bool(not local_review and passed and policy_block is None)
+        eligible = bool(not research_only and passed and policy_block is None)
         admission_state = (tactical.get('admission_state') or ('qualified_improvement' if tactical.get('qualified_improvement') else 'experimental_ready' if passed else 'blocked'))
         if passed and not eligible:
             admission_state = 'research_only'
@@ -1152,14 +1463,14 @@ def propose(cfg, state, client, focus, *, local_review=False):
                                    'admission_state': admission_state,
                                    'evidence_qualified': bool(tactical.get('qualified_improvement')),
                                    'trial_only': bool(passed and not tactical.get('qualified_improvement'))}
-    if passed and not local_review:
+    if passed and not research_only and (not guided or eligible):
         snapshot['release_files'] = release.prepare('fps', state, snapshot, archive=archive)
     blockers = sorted(loop.failed_checks(report))
     row = {'draft_id': snapshot['id'], **target, 'value': value, 'accepted': passed, 'blockers': blockers,
            'reference_sha256': reference_sha, 'baseline_plan_sha256': base_identity['plan_sha256'],
            'bundle_sha256': identity['bundle_sha256'], 'candidate_plan_sha256': identity['plan_sha256'],
            'source_match_id': snapshot['source_match_id'], 'experiment': snapshot['experiment'],
-           'selection': 'release_candidate' if passed and not local_review and (not guided or eligible) else
+           'selection': 'release_candidate' if passed and not research_only and (not guided or eligible) else
                         'research_only' if passed else 'rejected',
            'admission_state': (snapshot.get('publication') or {}).get('admission_state') or tactical.get('admission_state'),
            'incumbent': base_book, 'played_version_id': hosted.get('version_id'), 'validation': {
@@ -1185,6 +1496,14 @@ def propose(cfg, state, client, focus, *, local_review=False):
         hosted['protected_runtime_blockers'] = sorted(fixed.intersection(blockers))
         summary = 'The pinned gameplay needs review. A tactic cannot repair the failing fixed-plan replay.'
         return None, report + '\nNOTE fps_plan_tactics: ' + summary, hosted, 'manual_review'
+    if passed and is_played_research(snapshot):
+        hosted['local_trial'] = _retain_played_trial(snapshot, archive)
+        hosted['reason'] = RESEARCH_ONLY_REASON
+        hosted['research_status'] = fps_plan_lifecycle.wait_state(
+            'research_retained', hosted, budget=row['research_budget'], choices=choices,
+            rows=epoch_rows + [row], stale=len(stale_rows),
+            duplicates=[item.get('fields') for item in duplicate_rows])
+        return snapshot if local_review else None, report + '\nNOTE fps_plan_tactics: ' + hosted['reason'], hosted, 'research_retained'
     if passed and local_review:
         return snapshot, report, hosted, 'local_review'
     if passed and guided and not snapshot['publication']['eligible']:
@@ -1197,20 +1516,23 @@ def propose(cfg, state, client, focus, *, local_review=False):
     return (snapshot if passed else None), report, hosted, 'implemented' if passed else 'rejected'
 
 
-def release_key(snapshot, archive, identity, focus):
+def release_key(snapshot, archive, identity, focus, *, study=None):
     from coach import fps_engine_maps, fps_mirage_seat2, fps_obstruction_trial
 
+    if study is None and is_monitored_played(snapshot):
+        study = draft_study(None, snapshot)
     files = ('fps_plan.py', 'fps_plan_workflow.py', 'fps_plan_evidence.py', 'fps_plan_metrics.py',
              'fps_plan_lifecycle.py', 'fps_mirage_seat2.py', 'gate_fps.py', 'validate.py',
              'fps_live_budget.py', 'fps_obstruction_trial.py', 'fps_full_navigation.py',
-             'fps_engine_sim.py', 'fps_training_geometry.py', 'fps_objectives.py', 'fps_tactics.py',
+             'fps_engine_sim.py', 'fps_opening_encounter.py', 'fps_training_geometry.py', 'fps_objectives.py', 'fps_tactics.py',
              'validation_policy.py')
     fingerprints = [hashlib.sha256(source_file(name).read_bytes()).hexdigest() for name in files]
     fingerprints += [(item['map']['id'], item['map_sha256']) for item in fps_engine_maps.maps()]
-    fingerprints.append(fps_obstruction_trial.plan_preservation_identity(archive))
+    fingerprints.append(fps_obstruction_trial.plan_preservation_identity(
+        archive, **({'study': study} if study is not None else {})))
     fingerprints.append(fps_mirage_seat2.replay_identity())
     if fps_plan.is_map_schema(identity['schema']):
-        fingerprints.append(fps_ct_hold_baseline.identity(identity['reference']['bundle_sha256']))
+        fingerprints.append(fps_ct_hold_baseline.identity(identity['reference']['bundle_sha256'], identity['schema']))
         fingerprints.append(fps_peek_preaim_baseline.identity())
     return hashlib.sha256(json.dumps([snapshot['id'], POLICY_VERSION, identity,
                                       snapshot['fps_plan'].get('baseline'), snapshot.get('experiment'),
@@ -1220,6 +1542,8 @@ def release_key(snapshot, archive, identity, focus):
 
 def publication_issue(state, draft, focus):
     """Apply current official evidence before consulting any saved preflight."""
+    if is_played_research(draft):
+        return RESEARCH_ONLY_REASON
     receipt = draft.get('publication')
     plan = state.get('fps_planning') or {}
     hosted = plan.get('hosted_context') or {}

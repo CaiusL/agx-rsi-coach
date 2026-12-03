@@ -3,6 +3,7 @@
 from collections import deque
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import chain
 import json
 import logging
 from pathlib import Path
@@ -193,10 +194,14 @@ def _comparison_archive(store, release, local, digest):
     if release.get('draft_id') and root.resolve() == release_preview.release.STORE.resolve():
         archives += tuple(archive for archive, _, _ in release_preview._archived_locations(
             'racing', release['draft_id'], digest))
-    for path in archives:
+    # Operator-prepared builds can be raced before their archive enters the release ledger.
+    experiments = store/'experiments'/'racing'
+    roots = (root.resolve(), experiments.resolve())
+    for path in chain(archives, experiments.rglob('*.zip')):
         try:
-            if path.resolve().is_relative_to(root.resolve()) and _saved_sha(path, _revision(path)) == digest:
-                return path
+            resolved = path.resolve()
+            if any(resolved.is_relative_to(location) for location in roots) and _saved_sha(resolved, _revision(resolved)) == digest:
+                return resolved
         except OSError:
             continue
     return None
@@ -238,9 +243,9 @@ def _refresh_comparison(store, evaluator, digest, archive, pending):
 
 
 def _live_comparison(store, match_id, refresh=False):
-    from coach import racing_coverage, racing_ghost_tasks, racing_winner_ghosts
+    from coach import monitor_accounts, racing_coverage, racing_ghost_tasks, racing_winner_ghosts
 
-    state = _optional_json(store/'racing.json') or {}
+    state = _optional_json(monitor_accounts.state_path(store, 'racing')) or {}
     official = _live_official(store, state)
     release = _comparison_release(store, state)
     evaluator = racing_coverage.fingerprint()
@@ -304,7 +309,7 @@ def _live_comparison(store, match_id, refresh=False):
         elapsed = result['elapsed_s']
         four_laps = result['completed_laps'] == winner['laps'] and result['end'] == 'finished'
         row.update(state='measured', sim={**result,
-                   'gap_s':elapsed - winner['elapsed_s'] if four_laps else None,
+                      'gap_s':elapsed - winner['elapsed_s'] if four_laps else None,
                    'held_weather_tail_s':max(0., elapsed - result['recorded_weather_through_s'])})
         if four_laps and baseline and baseline['result']['completed_laps'] == winner['laps'] and baseline['result']['end'] == 'finished':
             row['gain_s'] = baseline['result']['elapsed_s'] - elapsed

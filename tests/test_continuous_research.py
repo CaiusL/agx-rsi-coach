@@ -143,6 +143,23 @@ class ContinuousResearchTests(unittest.TestCase):
         continuous.collect(self.root);self.assertEqual(loop.load_state('fps')['session']['accepted'],1)
         continuous.promote(after);self.assertEqual(after['draft']['id'],candidate['id'])
 
+    def test_played_runtime_trial_counts_as_local_progress_without_selecting_it(self):
+        state = loop.load_state('fps')
+        state['session'].update(no_progress=3, status='stalled')
+        loop.save_state('fps', state)
+        folder = self.finish()
+        output = continuous.read(folder/'output.json')
+        output['fps_planning'] = {'decision': 'research_retained', 'hosted_context': {
+            'research_only': True, 'local_trial': {'bundle_sha256': 'a'*64}}}
+        continuous.write(folder/'output.json', output)
+        continuous.collect(self.root)
+        after = loop.load_state('fps')
+        self.assertEqual(after['draft'], state['draft'])
+        self.assertEqual(after['session']['accepted'], 0)
+        self.assertEqual(after['session']['no_progress'], 0)
+        self.assertEqual(after['session']['status'], 'research_retained')
+        self.assertEqual(after['research']['candidate_scope'], 'local_review')
+
     def test_held_racing_draft_can_be_replaced_by_result_ready_before_upload(self):
         from coach import racing_retained
         state=loop.load_state('racing')

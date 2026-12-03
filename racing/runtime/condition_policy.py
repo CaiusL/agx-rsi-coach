@@ -1,80 +1,38 @@
-"""Trusted adapter for optional Racing strategy profiles in archived dispatchers."""
-
-# This source is appended to a verified dispatcher by the Racing experiment harness.
-# The dispatcher retains circuit binding, action handling and emergency fallback.
-_rsi_base_act = act
-_rsi_base_init = init
-_rsi_weather_state = None
-
-
+_rsi_base_act,_rsi_base_init,_rsi_ws=act,init,None
 def init(context):
-    global _rsi_weather_state
-    _rsi_weather_state = None
-    _rsi_base_init(context)
-
-
-def _rsi_weather(observation):
-    global _rsi_weather_state
-    weather = observation.get('weather') or {}
-    if not isinstance(weather, dict):
-        _rsi_weather_state = None
-        return None
-    moisture = weather.get('track_wetness')
-    if type(moisture) not in (int, float) or not 0 <= moisture <= 1:
-        _rsi_weather_state = None
-        return None
-    phase = observation.get('phase')
-    stamp = observation.get('time')
-    explicit = weather.get('condition')
-    trend = explicit if explicit in ('wetting', 'drying') else None
-    if type(stamp) in (int, float):
-        anchor, since, prior = moisture, stamp, (None, stamp)
-        if _rsi_weather_state is not None and _rsi_weather_state[0] == phase:
-            _, anchor, since, prior = _rsi_weather_state
-            delta = moisture - anchor
-            if stamp < since:
-                anchor, since, prior = moisture, stamp, (None, stamp)
-            elif abs(delta) >= .001:
-                anchor, since, prior = moisture, stamp, ('wetting' if delta > 0 else 'drying', stamp)
-            elif stamp - since > 2:
-                anchor, since = moisture, stamp
-        _rsi_weather_state = phase, anchor, since, prior
-        if trend is None and 0 <= stamp - prior[1] <= 2:
-            trend = prior[0]
-    return trend or ('saturated' if moisture >= .95 else 'wet' if moisture >= .5
-                     else 'damp' if moisture > .05 else 'dry')
-
-
-def _rsi_updates(driver, track, profile):
-    defaults = getattr(driver, '_rsi_defaults', None)
-    if defaults is None:
-        defaults = driver._rsi_defaults = dict(driver.ctrl)
-    if getattr(driver, '_rsi_weather_profile', False) == profile:
-        return
-    driver._rsi_weather_profile = profile
-    driver._rsi_track = track
-    policies = STRATEGY.get('weather_profiles', {})
-    overrides = {**policies.get(profile, {}), **policies.get(f'{track}:{profile}', {})}
-    # Restore only fields controlled by this adapter. Driver state and caches
-    # outside those fields remain owned by the underlying strategy.
-    keys = {key for name, values in policies.items() if ':' not in name or name.startswith(track + ':')
-            for key in values}
-    for key in keys:
-        driver.ctrl[key] = overrides.get(key, defaults[key])
-    if 'stops' in keys:
-        driver.ctrl['wet_stops'] = list(driver.ctrl['stops'])
-
-
-def act(observation):
-    try:
-        track = _track_id if _driver is not None else select_track(observation)
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return _rsi_base_act(observation)
-    profile = _rsi_weather(observation)
-    if track in _drivers:
-        driver = _drivers[track]
-        phase_tick = observation.get('phase_tick')
-        driver._rsi_launch = (observation.get('phase') == 'race' and type(phase_tick) is int
-                              and 0 <= phase_tick < 900)
-        _rsi_updates(driver, track, profile)
-    return _rsi_base_act(observation)
+ global _rsi_ws
+ _rsi_ws=None;_rsi_base_init(context)
+def _rsi_weather(o):
+ global _rsi_ws
+ w=o.get('weather');m=w.get('track_wetness') if isinstance(w,dict) else None
+ if type(m) not in (int,float) or not 0<=m<=1:_rsi_ws=None;return
+ ph,t,tr=o.get('phase'),o.get('time'),w.get('condition')
+ tr=tr if tr in ('wetting','drying') else None
+ if type(t) in (int,float):
+  a,s,p=m,t,(None,t)
+  if _rsi_ws and _rsi_ws[0]==ph:
+   _,a,s,p=_rsi_ws;d=m-a
+   if t<s:a,s,p=m,t,(None,t)
+   elif abs(d)>=.001:a,s,p=m,t,('wetting' if d>0 else 'drying',t)
+   elif t-s>2:a,s=m,t
+  _rsi_ws=ph,a,s,p
+  if tr is None and 0<=t-p[1]<=2:tr=p[0]
+ return tr or ('saturated' if m>=.95 else 'wet' if m>=.5 else 'damp' if m>.05 else 'dry')
+def _rsi_updates(d,k,p):
+ df=getattr(d,'_rsi_defaults',None)
+ if df is None:df=d._rsi_defaults=dict(d.ctrl)
+ if getattr(d,'_rsi_weather_profile',False)==p:return
+ d._rsi_weather_profile,d._rsi_track=p,k
+ wp=STRATEGY.get('weather_profiles',{});ov={**wp.get(p,{}),**wp.get(f'{k}:{p}',{})}
+ ks={x for n,v in wp.items() if ':' not in n or n.startswith(k+':') for x in v}
+ for x in ks:d.ctrl[x]=ov.get(x,df[x])
+ if 'stops' in ks:d.ctrl['wet_stops']=list(d.ctrl['stops'])
+def act(o):
+ try:k=_track_id if _driver is not None else select_track(o)
+ except (ValueError,TypeError,KeyError,AttributeError):return _rsi_base_act(o)
+ p=_rsi_weather(o)
+ if k in _drivers:
+  d,pt=_drivers[k],o.get('phase_tick')
+  d._rsi_launch=o.get('phase')=='race' and type(pt) is int and 0<=pt<900
+  _rsi_updates(d,k,p)
+ return _rsi_base_act(o)

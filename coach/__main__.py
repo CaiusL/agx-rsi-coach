@@ -17,6 +17,7 @@
     python3 -m coach racing-pace-research [--run]
     python3 -m coach racing-traffic SCENARIO PARENT CANDIDATE
     python3 -m coach racing-multicar SUMMARY TRACE PARENT CANDIDATE OUTPUT
+    python3 -m coach register-archive ZIP_PATH
 """
 
 from __future__ import annotations
@@ -130,9 +131,11 @@ def gate() -> None:
     try:
         agent_id = fps_plan_workflow.shared_agent_id(state)
         pin = fps_plan.protected_runtime_pin(agent_id)
+        study = fps_plan_workflow.draft_study(state, draft) if fps_plan_workflow.is_plan(draft) else None
         if fps_plan_workflow.is_plan(draft) and (
-                not pin or (draft.get('fps_plan') or {}).get('protected_sha256') == pin['protected_sha256']):
-            archive, _ = fps_plan_workflow.scope(draft)
+                study is not None or not pin or (draft.get('fps_plan') or {}).get('protected_sha256') == pin['protected_sha256']):
+            scope_kwargs = {'study': study, 'state': state} if study is not None else {}
+            archive, _ = fps_plan_workflow.scope(draft, **scope_kwargs)
             code, book = draft['code'], draft['strategy']
             print('Checking the selected FPS plan ZIP.')
         else:
@@ -142,7 +145,8 @@ def gate() -> None:
             print('Checking the pinned FPS reference ZIP.')
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f'FPS package integrity check failed: {exc}') from exc
-    ok, report = check('fps', code, book, archive=archive, preserve_peek=True, plan_only=True)
+    ok, report = check('fps', code, book, archive=archive, preserve_peek=True, plan_only=True,
+                       **({'study': study} if study is not None else {}))
     print(report)
     raise SystemExit(0 if ok else 1)
 
@@ -210,6 +214,18 @@ def main(argv: list[str]) -> None:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f'Could not pin the FPS release: {exc}') from None
         print(f"FPS plan reference pinned to AGX version {pin['agx_version_id']} ({pin['bundle_sha256']}).")
+        return
+    if command == 'register-archive':
+        import json
+        from coach import release
+
+        if len(argv) != 3:
+            raise SystemExit('Usage: python -m coach register-archive ZIP_PATH')
+        try:
+            result = release.register_archive(Path(argv[2]))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f'Could not register archive: {exc}') from None
+        print(json.dumps(result, indent=2))
         return
     if command == 'stage-fps-navigation':
         import json

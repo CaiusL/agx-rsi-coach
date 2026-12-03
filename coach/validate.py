@@ -84,10 +84,22 @@ def check(game: str, code: str, strategy: dict, timeout: int = TIMEOUT, *, contr
             flags.append('--plan-only')
         if study is not None:
             provenance = study.identity['reference']
-            flags.extend(('--study-release', provenance['release_directory'],
-                          '--study-bundle', provenance['bundle_sha256'],
-                          '--study-version', provenance['agx_version_id'],
-                          '--study-submission', provenance['submission_id']))
+            if provenance.get('release_directory'):
+                flags.extend(('--study-release', provenance['release_directory'],
+                              '--study-bundle', provenance['bundle_sha256'],
+                              '--study-version', provenance['agx_version_id'],
+                              '--study-submission', provenance['submission_id']))
+            else:
+                study_path = Path(folder) / 'study_reference.zip'
+                study_path.write_bytes(study.bundle)
+                flags.extend(('--study-archive', str(study_path),
+                              '--study-bundle', provenance['bundle_sha256'],
+                              '--study-version', provenance['agx_version_id'],
+                              '--study-match', provenance['played_match_id']))
+                if provenance.get('agx_contract_id'):
+                    flags.extend(('--study-contract', provenance['agx_contract_id']))
+                if provenance.get('research_only'):
+                    flags.append('--study-research-only')
         try:
             done = subprocess.run(
                 [sys.executable, "-I", str(GATE), str(root), *flags],

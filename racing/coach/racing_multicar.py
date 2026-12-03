@@ -307,17 +307,21 @@ class NativeField(RaceTraffic):
         self._advance_while_ego_in_pit(tick)
         peers = self._positions()
         after = self._pose(state)
-        prior = {actor: self._pose(self.field.sims[actor].state) for actor in peers}
+        prior = {actor: (self._pose(self.field.sims[actor].state), station)
+                 for actor, (station, _, _) in peers.items()}
         for actor in self._step_field(tick, peers, self.ego):
             # The first exit pose is collidable. The transit itself runs in
             # the pit lane, so no on-track sweep starts at the pit entrance.
-            prior[actor] = self._pose(self.field.sims[actor].state)
+            exit_state = self.field.sims[actor].state
+            prior[actor] = (self._pose(exit_state), exit_state.s)
         self.wall = min(self.wall, rules.geometry.wall_clearance(*after, station=rules._station)[0])
-        for actor, before in prior.items():
+        for actor, (before, station) in prior.items():
             if math.hypot(previous[0]-before[0], previous[1]-before[1]) > 15.:
                 continue
-            other_after = self._pose(self.field.sims[actor].state)
-            _, gap = self.native.swept_obb_check(previous, after, before, other_after)
+            other_state = self.field.sims[actor].state
+            if self._opposite_decks(previous, state, station, other_state.s):
+                continue
+            _, gap = self.native.swept_obb_check(previous, after, before, self._pose(other_state))
             seat = int(actor)
             self.gaps[seat] = min(self.gaps.get(seat, math.inf), gap)
             if gap <= 0. and self.contact is None:

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import uuid
 import zipfile
 
-from coach import fps_evaluation, loop, match_retention, racing_driver, racing_evaluation, racing_mac, racing_reference, racing_rules, series, training
+from coach import fps_evaluation, loop, match_retention, racing_driver, racing_evaluation, racing_experiment, racing_mac, racing_reference, racing_rules, series, training
 
 
 class RacingReferenceTests(unittest.TestCase):
@@ -90,6 +90,21 @@ class RacingReferenceTests(unittest.TestCase):
         self.assertEqual(racing_reference.bundle_for(replay,baseline['strategy'],baseline['code']),self.blob)
         self.state['release_identities'] = [{'version_id':'remote-v36','draft_id':'old','bundle_sha256':'wrong'}]
         self.assertIsNone(racing_reference.played_parent(self.state,self.focus)[2])
+
+    def test_monitored_racing_research_requires_newest_upload_and_preserves_champion(self):
+        champion = {'bundle_sha256': 'a' * 64, 'id': 'historical-champion'}
+        self.state['racing_research'] = {'champion': champion}
+        self.state['racing_monitor_upload'] = {'latest': {
+            'number': 36, 'version_id': 'remote-v36', 'bundle_sha256': self.bundle_sha}}
+        parent, issue = racing_experiment.research_parent(self.state)
+        self.assertIsNone(issue)
+        self.assertEqual(parent['bundle_sha256'], self.bundle_sha)
+        self.assertEqual(racing_experiment.champion(self.state), champion)
+        self.state['racing_monitor_upload']['latest'].update(number=37, version_id='remote-v37')
+        parent, issue = racing_experiment.research_parent(self.state)
+        self.assertFalse(parent)
+        self.assertIn('v37', issue)
+        self.assertEqual(racing_experiment.champion(self.state), champion)
 
     def test_model_uses_played_source_and_waits_when_archive_is_unbound(self):
         from types import SimpleNamespace

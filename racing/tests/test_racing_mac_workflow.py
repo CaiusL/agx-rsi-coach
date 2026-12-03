@@ -48,6 +48,7 @@ class MacWorkflowTests(TestCase):
         from coach import racing_distance_runner  # Loads the shared track geometry.
 
         traffic = RaceTraffic.__new__(RaceTraffic)
+        traffic.track = SimpleNamespace(id='parkland')
         traffic.ticks = (101, 104)
         traffic.contact = {'seat': 6, 'tick': 103, 'clearance_m': -.02}
         traffic.hold, traffic.blocker = {}, None

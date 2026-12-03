@@ -107,7 +107,7 @@ class WaitStateTests(unittest.TestCase):
         rows = [attempt('default_site', epoch)]
         budget = fps_plan_lifecycle.budget_status(rows)
         self.assertFalse(budget['exhausted'])
-        self.assertEqual(budget['remaining']['hypotheses'], 2)
+        self.assertEqual(budget['remaining']['hypotheses'], 4)
         status = fps_plan_lifecycle.wait_state('rejected', {'reason': 'paired opening regressed'},
                                                budget=budget, choices={'expect_site': ['A', 'B']}, rows=rows)
         self.assertEqual(status['state'], 'hypothesis_rejected')
@@ -124,8 +124,8 @@ class WaitStateTests(unittest.TestCase):
 
     def test_research_budget_exhaustion_names_its_reason(self):
         epoch = fps_plan_lifecycle.evidence_epoch(self.hosted())
-        rows = [attempt(lever, epoch) for lever in
-                ('default_site', 'expect_site', 'ct_rotate_quiet_seconds')]
+        rows = [attempt(lever, epoch) for lever in ('default_site', 'expect_site',
+                'ct_rotate_quiet_seconds', 't_departure_delay_ticks', 'ct_departure_delay_ticks')]
         budget = fps_plan_lifecycle.budget_status(rows)
         self.assertTrue(budget['exhausted'])
         status = fps_plan_lifecycle.wait_state('budget_exhausted', {}, budget=budget, choices={}, rows=rows)
@@ -151,7 +151,7 @@ class WaitStateTests(unittest.TestCase):
         self.assertEqual([row['lever'] for row in rows], ['default_site'])
         self.assertEqual([row['lever'] for row in stale_rows], ['expect_site'])
         budget = fps_plan_lifecycle.budget_status(rows)
-        self.assertEqual(budget['remaining']['hypotheses'], 2)
+        self.assertEqual(budget['remaining']['hypotheses'], 4)
         status = fps_plan_lifecycle.wait_state('rejected', {}, budget=budget, rows=rows,
                                                stale=len(stale_rows))
         self.assertEqual(status['stale_attempts'], 1)

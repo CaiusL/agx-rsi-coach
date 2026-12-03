@@ -155,6 +155,8 @@
   function renderBoard(b) {
     renderProvider(b.model_provider);
     renderUploadControl(b.upload_control);
+    renderMonitor("fps", "FPS", b.fps_monitor);
+    renderMonitor("racing", "Racing", b.racing_monitor);
     $("statClock").querySelector("b").textContent = b.clock || clockTime(b.at);
     const srv = $("statServer");
     srv.className = "stat " + (b.omlx?.ok ? "ok" : "bad");
@@ -218,6 +220,29 @@
       : control.error || (control.paused
         ? "Uploads are paused for both games. Simulation and improvement can continue."
         : "Uploads can run when a session is ready. Pausing also blocks manual and test uploads.");
+  }
+
+  function renderMonitor(game, label, control) {
+    if (!control) return;
+    const select = $(game + "MonitorAccount"), apply = $(game + "MonitorApply");
+    const requested = control.pending?.account || control.account;
+    const selected = select.dataset.editing === "true" ? select.value : requested;
+    const options = (control.accounts || []).map(row => `<option value="${esc(row.id)}"${row.configured ? "" : " disabled"}>${esc(row.label)}</option>`).join("");
+    if (select.dataset.options !== options) {
+      select.innerHTML = options;
+      select.dataset.options = options;
+    }
+    select.value = selected || requested;
+    select.disabled = false;
+    apply.disabled = !select.value || select.value === requested;
+    const latest = control.latest ? `Latest admitted ${label} upload v${control.latest.number} · ${control.latest.played_count ?? 0} verified matches` : null;
+    const played = control.played ? `Last verified replay ${control.played.version_id.slice(0, 8)}` : null;
+    const pending = control.accounts?.find(row => row.id === control.pending?.account);
+    $(game + "MonitorMessage").textContent = pending
+      ? `Switch to ${pending.label} queued. The current coach cycle finishes first.`
+      : [latest, played, control.reason, ...(control.destination_releases || []).map(release =>
+        `${release.label} activation ${release.version_id.slice(0, 8)} · ${release.played_count} verified matches`)]
+        .filter(Boolean).join(" · ") || `Waiting for the coach to read ${label} versions.`;
   }
 
   function renderProvider(provider) {
@@ -422,8 +447,8 @@
     const quota = research.uploads_remaining;
     const remaining = game.session?.matches_until_upload;
     const when = game.submission?.upload_at;
-    if (quota != null || remaining != null || when) {
-      const timing = [quota == null ? "" : `${quota} UTC uploads remaining`,
+    if (quota !== undefined || remaining != null || when) {
+      const timing = [quota === null ? "No local daily upload cap" : quota === undefined ? "" : `${quota} local UTC uploads remaining`,
         remaining ? `${remaining} completed games to eligibility` : "",
         when ? `Scheduled upload ${localFromZ(when)}` : ""].filter(Boolean);
       if (timing.length) line(timing.join(" · "));
@@ -467,12 +492,13 @@
       impBtn.disabled = monitoring || directRound || !!session?.enabled || !!g.manual_pending || !!g.manual_running || !!g.busy;
       impBtn.title = "";
       const sessionLabels = { retrying_context: "Source context retry scheduled", blocked_context: "Source context blocked", blocked_prompt_budget: "Prompt budget blocked",
-        stalled: "Paused · no progress", uploaded: "Waiting for result", ready: "Ready for release", retrying_data: "Retrying data", missed_window: "Waiting for next round", cadence_skipped: "Waiting for result", waiting_upload_cadence: "Waiting for completed matches", waiting_evidence: "Awaiting evidence", waiting_no_change: "No change justified", manual_review_required: "Manual review required", duplicate_hypothesis: "Duplicate hypothesis", hypothesis_rejected: "Hypothesis rejected", research_budget_exhausted: "Research budget spent", monitoring_only: "Research paused", inference_blocked: "Model inference blocked", match_failed_review: "Match needs review", release_preflight: "Checking release", retrying_preflight: "Retrying release checks", confirmation_required: "Check AGX confirmation" };
+        stalled: "Paused · no progress", uploaded: "Waiting for result", ready: "Ready for release", retrying_data: "Retrying data", missed_window: "Waiting for next round", cadence_skipped: "Waiting for result", waiting_upload_cadence: "Waiting for completed matches", waiting_evidence: "Awaiting evidence", waiting_no_change: "No change justified", manual_review_required: "Manual review required", duplicate_hypothesis: "Duplicate hypothesis", hypothesis_rejected: "Hypothesis rejected", research_retained: "Local trial retained", research_budget_exhausted: "Research allowance spent", monitoring_only: "Research paused", inference_blocked: "Model inference blocked", match_failed_review: "Match needs review", release_preflight: "Checking release", retrying_preflight: "Retrying release checks", confirmation_required: "Check AGX confirmation" };
       impBtn.textContent = session?.enabled ? sessionLabels[session.status] || "Session running" : g.manual_pending ? "Queued…" : (g.manual_running || g.busy) ? "Working…" : "Run sim + improve";
       if (session?.enabled && session.continuous_work) {
         const researchLabels = { running: "Research running", scheduled: "Research retry scheduled", retrying_context: "Source context retry scheduled",
           blocked_prompt_budget: "Prompt budget blocked", blocked_context: "Source context blocked", manual_review_required: "Runtime review required",
           waiting_no_change: "No change justified", research_budget_exhausted: "Research allowance spent", inference_blocked: "Model inference blocked",
+          research_retained: "Local trial retained", duplicate_hypothesis: "Duplicate hypothesis", hypothesis_rejected: "Hypothesis rejected",
           waiting_evidence: "Awaiting evidence", waiting_result: "Awaiting result", offline: "Coach offline" };
         impBtn.textContent = queue?.state === "running" && queue.research_stage === "mac_validation"
           ? "Mac sim running" : researchLabels[queue?.state] || "Research enabled";
@@ -1099,6 +1125,25 @@
   }
 
   function wire() {
+    for (const [game, label] of [["fps", "FPS"], ["racing", "Racing"]]) {
+      const select = $(game + "MonitorAccount"), button = $(game + "MonitorApply");
+      select.addEventListener("change", () => {
+        const control = state.board?.[game + "_monitor"];
+        select.dataset.editing = "true";
+        button.disabled = select.value === (control?.pending?.account || control?.account);
+      });
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          const response = await fetch(`/api/${game}-monitor`, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({account:select.value})});
+          const result = await response.json();
+          if (!response.ok || !result.ok) throw Error(result.error || `Could not select the ${label} monitoring account.`);
+          select.dataset.editing = "false";
+          toast(result.pending ? `${label} monitoring switch queued.` : `${label} monitoring account selected.`, "ok");
+          await pollBoard();
+        } catch (error) { toast(error.message || "Could not reach the coach server.", "bad"); button.disabled = false; }
+      });
+    }
     $("uploadAccount").addEventListener("change", () => {
       $("uploadAccount").dataset.editing = "true";
       $("uploadAccountApply").disabled = $("uploadAccount").value === state.board?.upload_control?.account;

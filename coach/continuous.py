@@ -16,7 +16,7 @@ import time
 import uuid
 
 from coach.config import ROOT
-from coach import fps_plan_workflow, sessions, source_file
+from coach import fps_plan_lifecycle, fps_plan_workflow, sessions, source_file
 
 _child=None
 SCIENCE=('code_best','code_log','gate','repair_diagnosis','repair_blockers','repair_feedback','decisions',
@@ -47,6 +47,15 @@ def evidence_version(state):
     focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
     trace=focus.get('training') or {};public=focus.get('public_analysis') or {}
     result=[focus.get('match_id'),trace.get('status'),trace.get('sha256'),public.get('status'),public.get('schema')]
+    if 'fps_monitor_upload' in state:
+        from coach import monitor_accounts, fps_plan_workflow
+        result.extend([(state['fps_monitor_upload'] or {}).get('latest'), monitor_accounts.baseline_issue(state, 'fps'),
+                       fps_plan_workflow.archive_dependency(state, focus)])
+    if 'racing_monitor_upload' in state:
+        from coach import racing_experiment
+        parent, issue = racing_experiment.research_parent(state, focus)
+        result.extend([(state['racing_monitor_upload'] or {}).get('latest'), issue,
+                       parent.get('bundle_sha256')])
     if 'stops' in ((state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('strategy') or {}):
         from coach import loop,racing_evaluation,racing_execution
         result.append(racing_evaluation.version())
@@ -86,6 +95,10 @@ def result_context(state,game):
     planning={key:session.get(key) for key in ('baseline','prompt_version','ml_adviser_version','corpus_version')}
     from coach import validation_policy
     planning['validation_policy']=validation_policy.view(game)
+    if f'{game}_monitor_upload' in state:
+        from coach import monitor_accounts
+        planning['monitored_upload'] = (state.get(f'{game}_monitor_upload') or {}).get('latest')
+        planning['monitored_upload_issue'] = monitor_accounts.baseline_issue(state, game)
     if game=='fps':
         from coach.fps_workflow import navigation_base_identity
         planning['navigation_base']=navigation_base_identity(state)
@@ -187,7 +200,7 @@ def promote(state,game=None):
 
 
 def sync(store):
-    from coach import loop, upload_control
+    from coach import loop, monitor_accounts, upload_control
     if upload_control.monitoring_only():
         return
     collect(store)
@@ -206,10 +219,12 @@ def sync(store):
             from coach.racing_evaluation import reconcile,refresh_background
             from coach import racing_execution,racing_experiment,racing_exposure,racing_mac,racing_reference,racing_retained
             focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
-            changed=racing_experiment.backfill(state, Path(store)/'logs/racing') or changed
+            logs = monitor_accounts.logs(store, game)
+            changed=racing_experiment.backfill(state, logs) or changed
             changed=racing_experiment.observe(state, focus) or changed
-            changed=racing_experiment.recover_champion(state) or changed
-            changed=racing_reference.backfill(state,Path(store)/'logs/racing') or changed
+            if 'racing_monitor_upload' not in state:
+                changed=racing_experiment.recover_champion(state) or changed
+            changed=racing_reference.backfill(state, logs) or changed
             changed=racing_reference.observe(state,focus) or changed
             changed=racing_reference.observe_baseline(state,focus) or changed
             changed=racing_reference.observe_priority(state,focus) or changed
@@ -241,17 +256,21 @@ def sync(store):
             changed=racing_retained.refresh(state) or changed
             racing_execution.refresh_background(state,store)
             changed=racing_exposure.reconcile(state,focus,racing_execution.current(focus,store),
-                                              logs=Path(store)/'logs/racing') or changed
+                                              logs=logs) or changed
         if changed:loop.save_state(game,state)
 
 
 def collect(store):
     """Merge research fields only; publication and session ownership stay here."""
     global _child
-    from coach import loop, series, release
+    from coach import loop, monitor_accounts, series, release
     current=job(store)
     if _child is not None and _child.poll() is not None:_child=None
     if current.get('status') not in ('starting','running'):return
+    if current.get('monitor_id') != monitor_accounts.read(store, current['game']).get('state_id'):
+        current.update(status='merged', result_status='stale_monitor', stale=True)
+        write(Path(store)/'research/job.json', current)
+        return
     folder=Path(store)/'research'/current['id'];result_path=folder/'result.json';result=read(result_path)
     if not result:
         if active(store):return
@@ -298,9 +317,13 @@ def collect(store):
                 if key in output:state[key]=output[key]
         if result.get('status')=='completed' and output:
             candidate=output.get('draft') or {};accepted=bool(candidate.get('ready') and candidate.get('id')!=current.get('working_id'))
-            if (accepted and changed_context and game=='fps' and fps_plan_workflow.winning_match(state)
-                    and fps_plan_workflow.publication_issue(state, candidate, same_source)):
-                accepted=False
+            hosted = (output.get('fps_planning') or {}).get('hosted_context') or {}
+            local_trial = (game == 'fps' and not changed_context
+                           and hosted.get('research_only') is True and hosted.get('local_trial'))
+            if accepted and changed_context and game == 'fps':
+                if (monitor_accounts.baseline_issue(state, 'fps') or (fps_plan_workflow.winning_match(state)
+                        and fps_plan_workflow.publication_issue(state, candidate, same_source))):
+                    accepted = False
             if accepted and changed_context and game=='racing' and candidate.get('racing_mac'):
                 accepted=False
             if accepted and game=='racing' and not racing_experiment.applies(candidate) and state.get('racing_baselines_initialized'):
@@ -318,7 +341,7 @@ def collect(store):
                 try:
                     if loop.draft_id(candidate) != candidate['id']:
                         raise ValueError('FPS plan draft identity changed in the worker result')
-                    fps_plan_workflow.scope(candidate)
+                    fps_plan_workflow.scope(candidate, state=state)
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     accepted=False
                     scope='FAIL fps_plan_scope: '+str(exc)
@@ -358,6 +381,11 @@ def collect(store):
                     'book':{k:v for k,v in candidate['strategy'].items() if k not in ('name','thesis')},
                     'experiment':candidate.get('experiment'),'selection':'next round' if destination=='next_draft' else 'current round contender'}])[-100:]
                 research['candidate_scope']='next_round' if destination=='next_draft' else 'current_round'
+            elif local_trial:
+                session['no_progress'] = 0
+                if sessions.stage(session) in ('improve', 'stalled'):
+                    session['status'] = 'research_retained'
+                research['candidate_scope'] = 'local_review'
             elif not changed_context:session['no_progress']=session.get('no_progress',0)+1
             if output.get('manual_result') and (not changed_context or accepted):state['manual_result']=output['manual_result']
             # Accepted metadata reviews do not require a new artifact identity.
@@ -370,7 +398,7 @@ def collect(store):
             research.pop('context_recovery', None)
             research.pop('context_block', None)
             research.pop('waiting_evidence_version',None)
-            delay=30 if accepted else 0 if changed_context else min(600,60*2**min(session.get('no_progress',0),3))
+            delay=30 if accepted or local_trial else 0 if changed_context else min(600,60*2**min(session.get('no_progress',0),3))
             plan = state.get('improvement_plan') or {}
             if game=='racing' and not accepted and not changed_context and not racing_experiment.ready(state):
                 from coach import improvement_plan, racing_damage_probe, racing_ghost_tasks
@@ -471,7 +499,7 @@ def eligible(state,now=None,game=None,*,expedited_repair=False):
         (focus.get('training') or {}).get('status')=='verified' and (state.get('gate') or {}).get('ok') is False and
         any(str(b).startswith('navigation_') for b in (state.get('manual_result') or {}).get('blockers',[])))
     if retry and now<sessions.timestamp(retry) and not (changed_evidence or navigation_repair or expedited_repair):return False
-    return bool(working(state).get('strategy'))
+    return f'{game}_monitor_upload' in state or bool(working(state).get('strategy'))
 
 
 def prompt_budget_key(cfg, state):
@@ -600,14 +628,28 @@ def _cached_deferral(cfg,game,state):
 
 def research_hold(cfg, game, state):
     """Read-only scheduler disposition, also used by the dashboard."""
+    if game == 'racing' and 'racing_monitor_upload' in state:
+        from coach import racing_experiment
+        _, issue = racing_experiment.research_parent(state)
+        if issue:
+            return {'state': 'waiting_evidence', 'reason': issue}
     if not _cached_deferral(cfg, game, state):
         return None
     if game == 'fps':
         plan = state.get('fps_planning') or {}
-        statuses = {'manual_review': 'manual_review_required', 'no_change': 'waiting_no_change',
-                    'budget_exhausted': 'research_budget_exhausted', 'inference_blocked': 'inference_blocked'}
-        return {'state': statuses.get(plan.get('decision'), 'waiting_evidence'),
-                'reason': plan.get('report') or plan.get('reason') or 'Waiting for new verified FPS evidence.'}
+        decision = plan['decision']
+        hosted = plan.get('hosted_context') or {}
+        wait = hosted.get('research_status') or {}
+        if decision == 'budget_exhausted' or (
+                decision in ('duplicate', 'rejected', 'research_retained')
+                and (wait.get('budget') or {}).get('exhausted')):
+            return {'state': 'research_budget_exhausted', 'reason':
+                    'Research used its allowance for the verified FPS replay. It resumes when new verified match evidence arrives.'}
+        report_lines = (plan.get('report') or '').strip().splitlines()
+        reason = (wait.get('reason') or hosted.get('reason') or plan.get('reason')
+                  or (report_lines[-1] if report_lines else 'FPS research is on hold for the current replay.'))
+        return {'state': wait.get('state') or fps_plan_lifecycle.WAIT_STATES[decision]['session'],
+                'reason': reason[:500]}
     from coach import improvement_plan, racing_experiment
     research = state.get('research') or {}
     block = prompt_budget_key(cfg, state)
@@ -616,7 +658,7 @@ def research_hold(cfg, game, state):
     if research.get('context_block') == context_recovery_key(state, block):
         return {'state': 'blocked_context', 'reason': research.get('last_error') or 'Required Racing context is unavailable.'}
     if racing_experiment.ready(state):
-        parent = racing_experiment.champion(state)
+        parent, _ = racing_experiment.research_parent(state)
         key = racing_experiment.basis(cfg, state, improvement_plan.focus(state), parent)
         plan = improvement_plan.matching(state, key) or {}
         if plan.get('status') == 'waiting_evidence':
@@ -643,7 +685,7 @@ def experiment_provider(store,game,state):
 
 
 def start_next(cfg,store):
-    from coach import upload_control
+    from coach import monitor_accounts, upload_control
     if upload_control.monitoring_only():
         return
     global _child
@@ -677,7 +719,8 @@ def start_next(cfg,store):
         'started_at':datetime.now(timezone.utc).isoformat(),'session_id':session['id'],
         'source_match_id':focus.get('match_id'),'working_id':draft.get('id'),
         'plan_generation':state.get('improvement_plan_generation',0),
-        'result_context':result_context(state,game)}
+        'result_context':result_context(state,game),
+        'monitor_id': monitor_accounts.read(store, game).get('state_id')}
     if selection:request['provider_selection']=selection
     if game=='racing':
         request['target_match_id']=target.get('match_id')
@@ -703,7 +746,7 @@ def start_next(cfg,store):
 def run_worker(folder):
     """No canonical state writes, no scheduled upload and no release-time alarm."""
     from coach import loop, racing_experiment
-    from coach import upload_control
+    from coach import monitor_accounts, upload_control
     from coach.config import load, worker_provider
     from coach.agx import Agx
     from coach.omlx import OmlxPromptBudgetError
@@ -719,7 +762,9 @@ def run_worker(folder):
           upload_control.publication_cycle(read_only=True)):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         try:
-            cfg=load();client=Agx(cfg.base_url,cfg.account_key(game,'A'))
+            cfg=load()
+            key = monitor_accounts.key(cfg, store, game)
+            client=Agx(cfg.base_url,key)
             evidence_driven = game == 'racing' and racing_experiment.ready(state)
             if game=='racing' and not evidence_driven:
                 from coach import racing_evaluation, racing_mac, racing_reference

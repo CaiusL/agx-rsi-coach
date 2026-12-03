@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'racing/agx_racing_gpusim/sim/ref')]
 from coach import racing_mac_runner as cpu, racing_resources, racing_sector_screen, racing_simulator
 from coach.racing_rules import DRY_COMPOUNDS
-from coach.replay_racing import action_error
+from coach.replay_racing import action_error, actions_differ
 from model import LAUNCH_PHASE_TICKS
 from race_rules import RaceRules
 from track import Track
@@ -32,7 +32,7 @@ PROFILES = {'dry':(0.,0.), 'damp':(.25,0.), 'wet':(.75,0.), 'saturated':(1.,0.),
 
 def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=None,
              recorded_weather=None, recorded_traffic=None, capture=False, stop_after_lap=None,
-             replay=None, traffic=None, end_tick=None):
+             replay=None, traffic=None, end_tick=None, phase=None, probe=None):
     physics, tune = racing_simulator.load()
     reg = physics.REG
     fixture = json.loads((ROOT/'racing/assets/grid'/f'{track_id}.json').read_text())
@@ -45,6 +45,10 @@ def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=Non
             raise ValueError('A traffic scenario supplies its own checkpoint and weather.')
         meta, orig = traffic.metadata, traffic.checkpoint
         first_tick = orig['phase_tick']
+    if phase == 'qualifying':
+        orig = {**orig, 'phase': phase, 'laps_total': 2,
+                'self': {**orig['self'], 'status': 'racing'}}
+        is_race = False
     phase_offset = orig['phase_tick'] - first_tick if traffic is not None else orig['phase_tick']
     if replay is not None:
         if compare is not None or recorded_weather is None:
@@ -87,7 +91,7 @@ def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=Non
         st.tc = st.ts - 6.3
         st.ice, st.xpos = c['throttle'], float(c['aero_mode'] == 1)
         st.tick = first_tick
-    rules=RaceRules(track,physics_tick=physics.tick if tune is not None else None)
+    rules=RaceRules(track, phase=phase or 'race', physics_tick=physics.tick if tune is not None else None)
     rules.observe(phase_offset+first_tick,st.x,st.y,st.yaw,distance=c['distance'])
     pit_ticks=0; pit_stops=c['pit_stops'] if traffic is not None else 0; pit_target=None
     last_check = 0.
@@ -98,6 +102,9 @@ def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=Non
     sector_passages = []
     sector_started = None
     target_exposure = {}
+    method_calls = {name: {'calls': 0, 'in_scope': 0} for name in (probe or {}).get('methods', [])}
+    first_change = None
+    distance_trace = []
     samples = []
     sector_wetness = None
     sector_arrived = False
@@ -105,7 +112,8 @@ def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=Non
         key:c[key] for key in ('throttle', 'brake', 'ers_mode', 'aero_mode')}
     with tempfile.TemporaryDirectory() as tmp:
         if replay is None:
-            agent,errors=cpu._agent(bundle,Path(tmp)/'driver','solo_driver',meta)
+            options = {'watched': method_calls, 'scope': probe['scope']} if method_calls else {}
+            agent,errors=cpu._agent(bundle,Path(tmp)/'driver','solo_driver',meta,**options)
             if traffic is not None:
                 traffic.warm_driver(agent, errors)
         if compare is not None:
@@ -162,15 +170,26 @@ def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=Non
                      self=own,rivals=[],position=1,preview=preview,weather=w)
             if traffic is not None:
                 traffic.populate(obs)
-            if compare is not None:
+            active_comparison = compare is not None and (target is not None or first_change is None)
+            if active_comparison:
                 paired_act = paired.act(deepcopy(obs))
                 if paired_errors or paired._track_id != track.id or action_error(paired_act):
                     raise ValueError(f'Paired driver returned an invalid action on {track.id} at tick {t}')
             act = agent.act(obs) if replay is None else replay.action(t)[0]
             if (replay is None and (errors or agent._track_id != track.id)) or action_error(act):
                 raise ValueError(f'Driver returned an invalid action on {track.id} at tick {t}')
-            if compare is not None and racing_sector_screen.matches(obs, target):
+            if compare is not None and target is not None and racing_sector_screen.matches(obs, target):
                 racing_sector_screen.record(target_exposure, obs, act, paired_act)
+            if active_comparison and first_change is None and actions_differ(act, paired_act):
+                first_change = {'tick': obs['phase_tick'], 'distance_m': own['distance'], 'station_m': own['s'],
+                                'lap': own['lap'], 'wetness': w['track_wetness'],
+                                'controls': {key: {'parent': act.get(key), 'candidate': paired_act.get(key)}
+                                             for key in racing_sector_screen.CONTROLS
+                                             if actions_differ({key: act[key]} if key in act else {},
+                                                               {key: paired_act[key]} if key in paired_act else {})}}
+            if probe is not None and (not distance_trace or ((t - first_tick) % 30 == 0
+                                     and rules.distance > distance_trace[-1][0])):
+                distance_trace.append([rules.distance, (rules.tick - phase_offset) / 60])
             if capture and (t-first_tick) % 6 == 0:
                 samples.append([round(float(v), 4) for v in (t/60, st.x, st.y, own['speed_mps'], s,
                     rules.completed_laps+1, w['track_wetness'], act['throttle'], act['brake'], act['steer'])])
@@ -273,13 +292,20 @@ def simulate(bundle, track_id, profile, sector=None, *, compare=None, target=Non
                 end = 'sector_reached' if sector_arrived else 'sector_missed'
                 break
         else:end='window_limit' if run_limit < time_limit else 'time_limit'
+    elapsed = (rules.tick - phase_offset) / 60
+    if distance_trace and rules.distance > distance_trace[-1][0]:
+        distance_trace.append([rules.distance, elapsed])
+    qualifying = (laps[1] - laps[0] if phase == 'qualifying' and len(laps) == 2
+                  and 1 not in rules.invalid_laps else None)
     return dict(track=track_id, profile=profile, end=end, completed_laps=len(laps),
                 clean=not rules.events and min_road>=0, elapsed_s=(rules.tick-phase_offset)/60,
                 lap_crossings_s=laps,
                 distance_m=rules.distance, min_road_m=min_road, pit_stops=pit_stops,
                 compounds=sorted(compounds), wet_race=wet_race,
                 dry_compound_rule_met=wet_race or len(compounds & DRY_COMPOUNDS)>=2,
-                events=rules.events[:8], clock_s=time_limit/60,
+                events=rules.events[:8], incident_count=len(rules.events), clock_s=time_limit/60,
+                **({'phase': phase or 'race', 'qualifying_s': qualifying, 'method_calls': method_calls,
+                    'first_control_change': first_change, 'distance_trace': distance_trace} if probe is not None else {}),
                 **({'samples':samples} if capture else {}),
                 **({'recorded_weather_through_s':weather_ticks[-1]/60} if recorded_weather is not None else {}),
                 **({'sector_m':sector, 'sector_passages':sector_passages} if sector else {}),
@@ -295,6 +321,17 @@ if __name__=='__main__':
         compare = options.pop('compare', None)
         data = simulate(Path(base), track_id, profile, options.pop('sector', None),
                         recorded_weather=weather, compare=Path(compare) if compare else None, **options)
+    elif len(args) == 2 and args[0] == '--paired':
+        options = json.loads(args[1])
+        candidate = Path(options.pop('candidate'))
+        before = simulate(Path(base), track_id, profile, compare=candidate, **options)
+        try:
+            after = simulate(candidate, track_id, profile, **options)
+        except ValueError as exc:
+            if str(exc).startswith('Driver returned an invalid action'):
+                raise ValueError(f'Candidate returned an invalid action: {exc}') from exc
+            raise
+        data = {'before': before, 'after': after}
     elif args == ['--launch']:
         data = simulate(Path(base), track_id, profile, end_tick=900)
     elif len(args) == 4:

@@ -134,10 +134,15 @@ class SubmissionFileTests(unittest.TestCase):
             client.get.assert_called_once_with('/api/v1/python-submissions/bundles/bundle-test')
             for _ in range(4):
                 self.assertTrue(loop.note_upload('dummy-fixture-key', limit=cfg.max_uploads))
+            self.assertIsNone(loop.uploads_remaining(cfg, 'dummy-fixture-key'))
+            upload_test.submit(cfg, 'fps', state, draft['id'], sha, 'dummy-fixture-key', 'dummy-agent')
+            self.assertEqual(client.post_zip.call_count, 2)
+            cfg.max_uploads = 6
             with self.assertRaisesRegex(ValueError, 'daily upload cap'):
                 upload_test.submit(cfg, 'fps', state, draft['id'], sha, 'dummy-fixture-key', 'dummy-agent')
-            client.post_zip.assert_called_once()
-            self.assertTrue(loop.quota_open(cfg, 'live-fixture-key'))
+            self.assertEqual(client.post_zip.call_count, 2)
+            self.assertEqual(loop.uploads_remaining(cfg, 'dummy-fixture-key'), 0)
+            self.assertEqual(loop.uploads_remaining(cfg, 'live-fixture-key'), 6)
 
     def test_test_upload_route_keeps_api_errors_and_credentials_out_of_response(self):
         from coach.agx import AgxError

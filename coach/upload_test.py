@@ -1,7 +1,7 @@
 """Send one prepared bundle for admission on a separate AGX account."""
 import re
 
-from coach import loop, release_preview, upload_control
+from coach import monitor_accounts, loop, release_preview, upload_control
 from coach.agx import Agx, AgxError, loads, new_key
 
 
@@ -18,6 +18,7 @@ def submit(cfg, game, state, draft_id, bundle_sha256, api_key, agent_id=None):
     if not isinstance(api_key, str) or not re.fullmatch(r'[!-~]{1,512}', api_key):
         raise ValueError('Enter the dummy account API key.')
     live_keys = {cfg.account_key(game, slot) for game in loop.GAMES for slot in ('A', 'B')}
+    live_keys.update(monitor_accounts.key(cfg, loop.STATE, game) for game in loop.GAMES)
     if api_key in live_keys:
         raise ValueError('Use an API key from a separate dummy account.')
     if agent_id and not _valid_id(agent_id):

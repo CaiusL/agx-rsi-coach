@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from coach import continuous,improvement_queue as queue,sessions
+from coach import continuous, fps_plan_workflow, improvement_queue as queue, sessions
 
 
 class QueueTests(unittest.TestCase):
@@ -110,6 +110,37 @@ class QueueTests(unittest.TestCase):
                 self.assertIsNone(rows['racing']['estimated_start_window'])
                 self.assertEqual(rows['fps']['state'],'queued')
                 self.assertEqual(rows['fps']['position'],1)
+
+    def test_fps_retained_trial_shows_exhausted_allowance_until_evidence_changes(self):
+        for state in self.states.values():
+            state['session']['continuous_work'] = True
+        fps = self.states['fps']
+        fps['session']['status'] = 'uploaded'
+        fps['fps_planning'] = {
+            'decision': 'research_retained', 'context': ['previous replay'], 'report': 'PASS package validation',
+            'hosted_context': {'research_status': {
+                'state': 'research_retained', 'reason': 'Local trial retained.',
+                'budget': {'exhausted': True}, 'another_hypothesis': False}},
+        }
+        cfg = SimpleNamespace(llm_provider='omlx')
+        with patch.object(fps_plan_workflow, 'planning_context', return_value=['previous replay']) as context:
+            rows = {row['game']: row for row in queue.view(self.states, {}, {}, 42, self.now, cfg=cfg)['items']}
+            self.assertEqual(rows['fps']['state'], 'research_budget_exhausted')
+            self.assertIsNone(rows['fps']['position'])
+            self.assertIn('verified FPS replay', rows['fps']['reason'])
+            self.assertEqual(rows['fps']['release_state'], 'uploaded')
+            self.assertEqual(rows['racing']['state'], 'queued')
+
+            wait = fps['fps_planning']['hosted_context']['research_status']
+            wait['budget']['exhausted'] = False
+            self.assertEqual(continuous.research_hold(cfg, 'fps', fps),
+                             {'state': 'research_retained', 'reason': 'Local trial retained.'})
+            wait['another_hypothesis'] = True
+            self.assertIsNone(continuous.research_hold(cfg, 'fps', fps))
+
+            wait['budget']['exhausted'] = True
+            context.return_value = ['new replay']
+            self.assertIsNone(continuous.research_hold(cfg, 'fps', fps))
 
     def test_fps_runtime_review_is_explicit_and_yields_to_racing(self):
         reason='Played FPS package differs from the protected runtime; review its exact qualified archive.'

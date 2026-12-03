@@ -5,7 +5,10 @@ study reference or an exact pinned package with verified supporting match
 signals. Both remain local-only; live publication behavior is unchanged.
 """
 
-from coach import continuous
+import hashlib
+from pathlib import Path
+
+from coach import continuous, monitor_accounts
 
 MEASURED_BUDGET = 6
 
@@ -25,7 +28,12 @@ def _measured(cfg, state, focus, map_id, store=None, *, budget=MEASURED_BUDGET, 
               map_record=None, memory_path=None, frozen=None):
     from coach import fps_experiment_memory, fps_plan, fps_plan_workflow
 
-    reference = fps_plan.active_reference(fps_plan_workflow.shared_agent_id(state))
+    try:
+        reference = fps_plan.active_reference(fps_plan_workflow.shared_agent_id(state))
+    except (OSError, ValueError):
+        if 'fps_monitor_upload' in state:
+            return None  # The replay-bound planner can use its exact local ZIP.
+        raise
     provenance = reference.identity.get('reference') or {}
     if not fps_plan.is_map_schema(reference.identity['schema']):
         return None
@@ -78,13 +86,18 @@ def _measured(cfg, state, focus, map_id, store=None, *, budget=MEASURED_BUDGET, 
 def evaluate(cfg, state, focus, store, folder, check_enabled):
     from coach import fps_plan, fps_plan_workflow
 
-    previous = continuous.read(store / 'fps-local-rsi/history.json')
+    monitor_id = state.get('fps_monitor_id')
+    memory = store / 'fps-local-rsi'
+    if monitor_id:
+        memory = memory / monitor_id
+    previous = continuous.read(memory / 'history.json')
     history_keys = ('fps_plan_attempts', 'fps_plan_reviews', 'fps_plan_duplicates', 'fps_plan_resources', 'fps_planning')
     for key in history_keys:
         if key in previous:
             state[key] = previous[key]
     map_id = _map_id(state, focus)
-    result = _measured(cfg, state, focus, map_id, store) if map_id else None
+    result = (_measured(cfg, state, focus, map_id, store, memory_path=memory / 'experiments.jsonl')
+              if map_id and not monitor_accounts.baseline_issue(state, 'fps') else None)
     candidate, report, hosted, decision = result or fps_plan_workflow.propose(
         cfg, state, None, focus, local_review=True)
     (folder / 'validation.log').write_text(report + '\n')
@@ -93,7 +106,12 @@ def evaluate(cfg, state, focus, store, folder, check_enabled):
     name = None
     if candidate:
         provenance = (candidate.get('fps_plan') or {}).get('reference') or {}
-        if provenance.get('study_reference') is True:
+        if fps_plan_workflow.is_played_research(candidate):
+            archive = Path(hosted['local_trial']['archive']).read_bytes()
+            identity = candidate['fps_plan']
+            if hashlib.sha256(archive).hexdigest() != identity['bundle_sha256']:
+                raise ValueError('Retained local FPS research ZIP changed')
+        elif provenance.get('study_reference') is True:
             study = fps_plan.active_reference(fps_plan_workflow.shared_agent_id(state))
             fps_plan.require_study_reference(study, provenance['bundle_sha256'])
             if candidate.get('upload_requested') is not False or (candidate.get('publication') or {}).get('eligible') is not False:
@@ -107,10 +125,13 @@ def evaluate(cfg, state, focus, store, folder, check_enabled):
         (folder / 'candidate.zip').write_bytes(archive)
         continuous.write(folder / 'candidate.json', candidate)
         name = candidate['strategy'].get('name')
-    continuous.write(store / 'fps-local-rsi/history.json',
+    continuous.write(memory / 'history.json',
                      {k: state[k] for k in history_keys if k in state})
     verdict = {'match_id': focus.get('match_id'), 'decision': decision, 'candidate_name': name,
                'bundle_sha256': (identity or {}).get('bundle_sha256'),
-               'reason': ('Qualified Schema 4 experiment saved for local review.' if candidate else
-                          hosted.get('reason') or report.splitlines()[-1][:360])}
+               'reason': (hosted.get('reason') or ('Qualified Schema 4 experiment saved for local review.'
+                                                  if candidate else report.splitlines()[-1][:360]))}
+    if hosted.get('research_only'):
+        verdict['more_work'] = fps_plan_workflow.fps_plan_lifecycle.retryable_deferral(
+            {'decision': decision, 'hosted_context': hosted})
     return 'review_ready' if candidate else decision, verdict

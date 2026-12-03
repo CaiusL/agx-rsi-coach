@@ -20,6 +20,10 @@ AGX_SOURCE_LIMIT = 256 * 1024
 WHOLE_METHOD_PROMPT_BYTES = 7_200
 
 
+class PackageBudgetError(ValueError):
+    pass
+
+
 class UnchangedMethod(OmlxError):
     """The model returned the existing method, rather than a new experiment."""
 
@@ -62,8 +66,10 @@ def package_support(code):
     for name,source in modules.items():
         if name in reserved or not re.fullmatch(r'[a-zA-Z_]\w*\.py',name,flags=re.ASCII):
             raise ValueError(f'Invalid racing helper module name: {name}')
-        if not isinstance(source,str) or len(source.encode())>AGX_SOURCE_LIMIT:
-            raise ValueError(f'{name} exceeds the racing source limit')
+        if isinstance(source, str) and len(source.encode()) > AGX_SOURCE_LIMIT:
+            raise PackageBudgetError(f'{name} exceeds the AGX 256 KiB source limit')
+        if not isinstance(source,str):
+            raise ValueError(f'{name} must contain Python source')
         compile(source,name,'exec')
     return modules,imports
 
@@ -96,11 +102,11 @@ def packaged_sources(source, *, code=None):
                  if isinstance(node, ast.FunctionDef) and node.name == 'clip'), None)
     names = ('prepare_pace', 'open_road_speed')
     if driver is None or clip is None:
-        raise ValueError('Oversized racing driver needs a separate pace module for AGX admission')
+        raise PackageBudgetError('Oversized racing driver needs a separate pace module for AGX admission')
     pace = [node for node in driver.body if isinstance(node, ast.FunctionDef) and node.name in names]
     if (len(pace) != len(names) or {node.name for node in pace} != set(names)
             or any(node.decorator_list for node in [clip, *pace])):
-        raise ValueError('Oversized racing driver needs a separate pace module for AGX admission')
+        raise PackageBudgetError('Oversized racing driver needs a separate pace module for AGX admission')
 
     # The pace methods use self and the same math, NumPy and clip bindings as
     # the main driver. Importing the functions in the class keeps method binding.
@@ -138,7 +144,7 @@ def packaged_sources(source, *, code=None):
     files = {'formula_driver.py': ''.join(lines), 'formula_pace.py': pace_source}
     for name, text in files.items():
         if len(text.encode()) > AGX_SOURCE_LIMIT:
-            raise ValueError(f'{name} exceeds the AGX 256 KiB source limit')
+            raise PackageBudgetError(f'{name} exceeds the AGX 256 KiB source limit')
         compile(text, name, 'exec')
     return {**files, **modules}
 

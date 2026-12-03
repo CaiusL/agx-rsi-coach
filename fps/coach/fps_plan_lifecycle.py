@@ -1,18 +1,16 @@
 """Reason-aware wait states, hypothesis budgets and dependency invalidation.
 
-Development timing pilot (2026-11-29, this machine): one Schema 4 paired
-evaluation costs 0.5-1.5 s (M1/M2 probes) and dominates local work; the
-proposal model call dominates latency. The epoch budget therefore bounds
-distinct hypotheses (3) and LLM proposal rounds (6 = 2 per hypothesis), with
-two validation retries inside a round and at most six candidate evaluations
-(one proposal assessment plus up to one constituent pair per hypothesis).
+Each evidence epoch allows up to five distinct hypotheses, six model calls
+including retries, and six evaluations including paired-change constituents.
+The fourth and fifth hypotheses require untried fields supported by the replay.
 """
 
 import hashlib
 import json
 
-POLICY_VERSION = 'fps-plan-lifecycle-3'
-RESEARCH_BUDGET = {'hypotheses': 3, 'llm_attempts': 6, 'evaluations': 6, 'validation_retries': 2}
+POLICY_VERSION = 'fps-plan-lifecycle-5'
+BASE_HYPOTHESIS_ALLOWANCE = 3
+RESEARCH_BUDGET = {'hypotheses': 5, 'llm_attempts': 6, 'evaluations': 6, 'validation_retries': 2}
 MAX_PROPOSAL_ROUNDS = 2
 
 WAIT_STATES = {
@@ -33,8 +31,9 @@ def evidence_epoch(hosted):
     """Identity of the official evidence an attempt belongs to."""
     hosted = hosted or {}
     keys = ('match_id', 'sha256', 'version_id', 'source_hash', 'round_wins')
-    return hashlib.sha256(json.dumps({key: hosted.get(key) for key in keys},
-                                     sort_keys=True, default=str).encode()).hexdigest()
+    payload = {key: hosted.get(key) for key in keys}
+    payload['policy'] = POLICY_VERSION
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def hypothesis_id(row):

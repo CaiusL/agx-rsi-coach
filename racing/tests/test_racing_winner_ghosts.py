@@ -83,6 +83,21 @@ class WinnerGhostTests(unittest.TestCase):
                 training._save(root/'racing.json', state)
                 self.assertEqual(racing_sim_replay.current_comparison(root, dashboard=True)['bundle_sha256'], published)
 
+    def test_comparison_finds_exact_build_in_operator_experiment_archives(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root/'experiments/racing/review/played.zip'
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b'exact played package')
+            digest = public_match_data.sha(archive)
+            wrong = root/'releases/by-sha256'/f'{digest}.zip'
+            wrong.parent.mkdir(parents=True)
+            wrong.write_bytes(b'wrong package')
+
+            self.assertEqual(racing_sim_replay._comparison_archive(root, {}, None, digest), archive.resolve())
+            archive.write_bytes(b'changed package')
+            self.assertIsNone(racing_sim_replay._comparison_archive(root, {}, None, digest))
+
     def test_weather_tape_keeps_an_official_wet_tick_between_damp_frames(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -138,6 +153,39 @@ class WinnerGhostTests(unittest.TestCase):
             self.assertFalse(snapshot['verdict']['ok'])
             self.assertEqual(winner['record']['match_id'], match)
             self.assertEqual(scenario['weather_file'], str(weather.resolve()))
+
+    def test_missing_latest_proposal_evidence_leaves_saved_preview_playable(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            proposal = root/'training/racing-pace-trials/proposal'
+            training._save(proposal/'latest.json', {'name':'latest proposal', 'match_id':str(uuid4()),
+                                                    'scope':'parkland:dry'})
+            saved = {'proposal':{'name':'previous proposal', 'id':'saved-draft', 'verdict':{'ok':False}},
+                     'candidate':{'samples':[[0., 1., 2.], [1., 2., 3.]]}}
+            training._save(proposal/'preview.json', {'key':['saved-draft'], 'replay':saved})
+
+            result = racing_proposal_replay.prepare(root)
+
+            self.assertEqual(result, {**saved, 'saved_preview':{'requested_name':'latest proposal'}})
+            self.assertEqual(json.loads((proposal/'preview.json').read_text())['replay'], saved)
+
+    def test_proposal_can_use_verified_weather_without_a_winner_finish(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            match = str(uuid4())
+            tape = dict(track='parkland', match_id=match, profile='dry', official_finish_s=None,
+                        columns=['tick', *racing_ghost_tasks.WEATHER_COLUMNS], rows=[[0, 0., 0., 20., 30., 'dry']])
+            training._save(racing_proposal_replay._weather_path(root, match), tape)
+            folder = root/'training/racing-pace-trials/proposal'
+            training._save(folder/'latest.json', {'name':'proposal', 'match_id':match, 'scope':'parkland:dry',
+                'draft_id':'draft', 'at':'2026-11-28T00:00:00Z', 'bundle_sha256':'proposal-hash',
+                'parent':{'bundle_sha256':'baseline-hash'}})
+            with patch.object(racing_proposal_replay, '_capture', return_value={'track':'parkland'}) as capture:
+                self.assertEqual(racing_proposal_replay.prepare(root), {'track':'parkland'})
+                self.assertEqual(racing_proposal_replay.prepare(root), {'track':'parkland'})
+            capture.assert_called_once()
+            self.assertIsNone(capture.call_args.args[2])
+            self.assertEqual(capture.call_args.args[3]['profile'], 'dry')
 
     def test_sim_replay_selects_the_race_instead_of_the_latest_track(self):
         with TemporaryDirectory() as folder:

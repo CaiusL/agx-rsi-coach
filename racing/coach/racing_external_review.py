@@ -15,7 +15,7 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from coach import bundle, racing_driver, racing_validation, series
-from coach.racing_local_rsi import _DESIGN_FIELDS
+from coach.racing_reference import _DESIGN_FIELDS
 
 STANDARD_MEMBERS = frozenset({'agent.py', 'formula_driver.py', 'formula_pace.py', 'strategy.py', 'design.json'})
 RUNTIME_MEMBERS = ('agent.py', 'formula_driver.py', 'formula_pace.py')

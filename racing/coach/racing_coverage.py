@@ -42,7 +42,7 @@ def fingerprint():
     sim = ROOT/'racing/agx_racing_gpusim'
     paths = [RUNNER, Path(__file__), Path(racing_resources.__file__),
              Path(__file__).with_name('racing_mac_runner.py'), Path(__file__).with_name('replay_racing.py'),
-             Path(__file__).with_name('racing_traffic.py'),
+             Path(__file__).with_name('racing_traffic.py'), Path(__file__).with_name('racing_multicar.py'),
              sim/'sim/registry.json', *(sim/'sim/ref'/n for n in ('model.py','race_rules.py','track.py')),
              Path(racing_rules.__file__), Path(racing_simulator.__file__), *racing_simulator.source_files()]
     for track in TRACKS:
@@ -87,6 +87,36 @@ def measure(package, root=None, *, scenarios=None, short=False, deadline=None):
     if full and not short:
         training._save(folder/'report.json', report)
     return report
+
+
+def measure_pair(parent, candidate, track, profile, phase, probe, *, short=False, deadline=None):
+    """Measure both archives on one frozen grid, phase and weather scenario."""
+    root = training.STORE / 'racing-coverage'
+    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (parent, candidate)]
+    evaluator = fingerprint()
+    key = hashlib.sha256(json.dumps([digests, track, profile, phase, probe, short], sort_keys=True).encode()).hexdigest()
+    path = root / evaluator / 'pairs' / f'{key}.json'
+    if path.is_file():
+        return json.loads(path.read_text())
+    with sim_slot(root, deadline=deadline):
+        if path.is_file():
+            return json.loads(path.read_text())
+        timeout = 900 if deadline is None else min(900, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError('Simulation evaluation budget exhausted')
+        options = {'candidate': str(candidate.resolve()), 'phase': phase, 'probe': probe,
+                   **({'end_tick': 900} if short else {})}
+        proc = subprocess.run(['/usr/bin/nice', '-n', '10', sys.executable, '-I', str(RUNNER),
+                               str(parent.resolve()), track, profile, '--paired', json.dumps(options)],
+                              capture_output=True, text=True, env=racing_resources.environment(),
+                              check=True, timeout=timeout)
+        pair = json.loads(proc.stdout)
+        if any((row['track'], row['profile'], row['phase']) != (track, profile, phase)
+               for row in (pair['before'], pair['after'])):
+            raise ValueError('Paired simulation scenario changed.')
+        pair.update(evaluator=evaluator, parent_sha256=digests[0], candidate_sha256=digests[1])
+        training._save(path, pair)
+        return pair
 
 
 def case_failures(row):

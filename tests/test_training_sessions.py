@@ -190,8 +190,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(state['session']['source_match'], 'second')
         self.assertEqual(sessions.matches_until_upload(state), 0)
 
-    def test_daily_upload_limit_defaults_to_five_and_preserves_lower_caps(self):
-        for override, expected in [('', 5), ('0', 5), ('9', 5), ('3', 3)]:
+    def test_daily_upload_limit_defaults_to_unlimited_and_preserves_explicit_caps(self):
+        for override, expected in [('', 0), ('0', 0), ('9', 9), ('3', 3)]:
             self.assertEqual(config._service_settings({'AGX_MAX_UPLOADS_PER_DAY': override})['max_uploads'], expected)
 
     def test_functionally_identical_names_do_not_count_as_progress(self):

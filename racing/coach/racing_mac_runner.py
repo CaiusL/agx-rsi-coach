@@ -12,7 +12,7 @@ import zipfile
 import numpy as np
 
 
-def _agent(path, root, name, metadata):
+def _agent(path, root, name, metadata, *, watched=None, scope=None):
     root.mkdir()
     with zipfile.ZipFile(path) as archive:
         archive.extractall(root)
@@ -36,6 +36,19 @@ def _agent(path, root, name, metadata):
                 raise
 
         driver.act = checked
+        if watched:
+            def instrument(method_name, method):
+                def observed(self, *args, **kwargs):
+                    counts = watched[method_name]
+                    counts['calls'] += 1
+                    if all(required is None or getattr(self, attribute, None) == required
+                           for attribute, required in scope.items()):
+                        counts['in_scope'] += 1
+                    return method(self, *args, **kwargs)
+                return observed
+
+            for name in watched:
+                setattr(driver, name, instrument(name, getattr(driver, name)))
         participant = metadata['participants'][0]
         agent.init({'contract_id': metadata['rules_version'], 'seat': participant['seat'],
                     'role': participant.get('role', 0), 'seed': metadata.get('seed', 1), 'weights_dir': str(root)})

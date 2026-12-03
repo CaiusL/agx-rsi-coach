@@ -187,7 +187,8 @@ def _read_export(client, game, summary):
     raw, cache = paths(game, mid, seat)
     from coach.match_retention import archived
     history=archived(game,mid,cache_root=STORE)
-    if history and not raw.exists() and not (game=='racing' and summary.get('_racing_research_replay')):
+    restore = summary.get('_monitor_replay') or (game == 'racing' and summary.get('_racing_research_replay'))
+    if history and not raw.exists() and not restore:
         return {'status':'summarized','schema':SCHEMA,'match_id':mid,'history_path':str(history),
                 'note':'Raw data intentionally removed by latest-match-only retention; do not re-download.'}
     try:

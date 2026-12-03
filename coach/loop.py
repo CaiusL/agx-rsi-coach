@@ -16,7 +16,7 @@ from pathlib import Path
 from coach import source_file
 from coach.agx import Agx, AgxError, loads, new_key
 from coach.bundle import build, runtime_dir
-from coach.config import ROOT, Config, MAX_DAILY_UPLOADS
+from coach.config import ROOT, Config, load_service
 from coach.omlx import OmlxError, OmlxPromptBudgetError, OmlxTransportError, OmlxOutputBudgetError, _parse_json, chat_json, chat_text, parse_blocks
 from coach.prompts import book_messages, code_messages, plan_messages, repair_messages, repair_edit_messages, behavior_messages
 from coach import recording, manual_jobs, training, sessions, outcomes, fps_evaluation, fps_combat, fps_workflow, fps_reference, series, release
@@ -25,7 +25,7 @@ from coach import racing_rules, racing_workflow
 from coach import awareness, map_awareness, validation_policy
 from coach import improvement_queue
 from coach import continuous
-from coach import upload_control
+from coach import monitor_accounts, upload_control
 from coach.validate import check as validate_candidate
 from coach.strategies import (
     GAMES,
@@ -117,6 +117,7 @@ def run_forever(cfg: Config) -> None:
     )
     while True:
         if upload_control.monitoring_only():
+            apply_monitor_accounts(cfg)
             for game in GAMES:
                 try:
                     log(f"{game}: {tick(cfg, game)}")
@@ -135,6 +136,7 @@ def run_forever(cfg: Config) -> None:
             except Exception as exc:log('fps: navigation staging will retry: '+str(exc))
         try:continuous.sync(STATE)
         except Exception as exc:log(f'Research result will retry: {exc}')
+        apply_monitor_accounts(cfg)
         # A manual click runs its requested game before unrelated automatic polling.
         requested = [g for g in GAMES if (STATE / f"manual_improve_{g}.json").exists()]
         # Releases run before local generation in either game.
@@ -157,6 +159,15 @@ def run_forever(cfg: Config) -> None:
         delay=min(cfg.poll_seconds, 5) if active else cfg.poll_seconds
         improvement_queue.mark('idle',remaining_games=[],started_at=None,next_poll_at=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat())
         time.sleep(delay)
+
+
+def apply_monitor_accounts(cfg):
+    for game in GAMES:
+        try:
+            if account := monitor_accounts.apply_pending(cfg, STATE, game):
+                log(f'{game}: monitoring account selected ({account})')
+        except (OSError, ValueError) as exc:
+            log(f'{game}: monitoring account switch will retry: {exc}')
 
 
 def acquire_coach_lock():
@@ -187,14 +198,22 @@ def tick_all(cfg: Config) -> None:
 
 @upload_control.publication_cycle()
 def tick(cfg: Config, game: str) -> str:
-    key_a = cfg.account_key(game, "A")
+    key_a = monitor_accounts.key(cfg, STATE, game)
     key_b = cfg.account_key(game, "B")
     if not key_a:
         return "no API key. Copy .env.example to .env and set AGX_API_KEY."
     state = load_state(game)
+    monitor = monitor_accounts.read(STATE, game)
+    client = Agx(cfg.base_url, key_a)
+    if (_CONTINUOUS_RUNTIME or monitor.get('account')) and monitor_accounts.refresh(
+            state, client, game, GAMES[game]['competition_id']):
+        state['outcome_account'] = _ident(key_a)
+        if monitor_id := monitor.get('state_id'):
+            state[f'{game}_monitor_id'] = monitor_id
+        save_state(game, state)
     if upload_control.monitoring_only():
         with upload_control.publication_cycle(read_only=True):
-            return watch_paused_game(cfg, game, state, Agx(cfg.base_url, key_a), monitoring=True)
+            return watch_paused_game(cfg, game, state, client, monitoring=True)
     if game == 'fps':
         from coach import fps_navigation_release
         navigation_stage = fps_navigation_release.consume(state, STATE)
@@ -207,7 +226,7 @@ def tick(cfg: Config, game: str) -> str:
         if game == 'racing':
             from coach import racing_mac, racing_reference
             focus = (state.get('B' if state.get('phase') == 'play_B' else 'A') or {}).get('last') or {}
-            changed = racing_reference.backfill(state, STATE/'logs/racing')
+            changed = racing_reference.backfill(state, monitor_accounts.logs(STATE, game))
             changed = racing_reference.observe(state, focus) or changed
             changed = racing_reference.observe_baseline(state, focus) or changed
             changed = racing_reference.observe_priority(state, focus) or changed
@@ -218,11 +237,16 @@ def tick(cfg: Config, game: str) -> str:
             from coach import racing_cycle
             if mid := racing_cycle.priority_match(state,focus):
                 protected.add(mid)
-        state['data_retention'] = match_retention.prune(game, protected=protected) if protected else match_retention.prune(game)
+        if f'{game}_monitor_upload' in state:
+            current = (state['B' if state.get('phase') == 'play_B' else 'A'].get('last') or {})
+            state['data_retention'] = match_retention.prune(game, protected=protected, preferred=current.get('match_id'))
+        else:
+            state['data_retention'] = match_retention.prune(game, protected=protected) if protected else match_retention.prune(game)
     if getattr(cfg,'counted_start_at','') and series.configure(state,cfg.counted_start_at):save_state(game,state)
     state['outcome_account'] = _ident(key_a)
     slots = ('A',) if key_b and key_b != key_a else ('A','B')
-    if outcomes.bootstrap(state,game,STATE/'logs'/game,slots):
+    if outcomes.bootstrap(state, game, monitor_accounts.logs(STATE, game), slots,
+                          account=state['outcome_account'], include_legacy=not monitor.get('state_id')):
         save_state(game,state)
     flag = STATE / f"manual_improve_{game}.json"
     if flag.exists():
@@ -232,7 +256,6 @@ def tick(cfg: Config, game: str) -> str:
         log(f"{game}: manual request {req['request_id']} started (game={req['game']})")
         error = None
         try:
-            client = Agx(cfg.base_url, key_a)
             action = req.get("action", "improve")
             if action == "upload":
                 improvement_queue.mark('upload',game,started_at=datetime.now(timezone.utc).isoformat())
@@ -313,7 +336,6 @@ def tick(cfg: Config, game: str) -> str:
             improvement_queue.mark('checking',game,started_at=None)
             manual_jobs.finish(req, error)
     control = upload_control.read()
-    client = Agx(cfg.base_url, key_a)
     if control['paused']:
         return watch_paused_game(cfg, game, state, client)
     from coach.round_control import reservation
@@ -331,9 +353,9 @@ def tick(cfg: Config, game: str) -> str:
         save_state(game, state)
         return 'Publication resumed. Submit a newly validated draft to restart manual publication.'
     if game=='fps' and state.get('phase')=='refine' and not state.get('manual_review'):
-        return refine_step(cfg, game, state, Agx(cfg.base_url, key_a))
+        return refine_step(cfg, game, state, client)
     if game=='fps' or state.get("manual_review"):
-        return watch_manual_game(cfg, game, state, Agx(cfg.base_url, key_a))
+        return watch_manual_game(cfg, game, state, client)
     if key_b and key_b != key_a:
         return tick_dual(cfg, game, state, key_a, key_b)
     return tick_single(cfg, game, state, key_a)
@@ -368,7 +390,7 @@ def dry_run(cfg: Config) -> None:
 def status(cfg: Config) -> None:
     public = Agx(cfg.base_url)
     for game, meta in GAMES.items():
-        state = load_state(game) if (STATE / f"{game}.json").is_file() else None
+        state = load_state(game) if monitor_accounts.state_path(STATE, game).is_file() else None
         try:
             window = public_round(public, meta["competition_id"])
         except AgxError as exc:
@@ -828,6 +850,8 @@ def session_step(cfg, game, state, client):
             session['status'] = wait['state']
             save_state(game, state)
             return 'FPS research ' + fps_plan_workflow.fps_plan_lifecycle.summary(wait)
+        if session.get('status') == fps_plan_workflow.RUNTIME_HOLD:
+            session['status'] = 'improving'
     if game=='fps' and stage=='stalled' and not session.get('continuous_work'):
         # Repeated rejection should trigger a fresh, spaced diagnosis, not end
         # improvement for the entire round. Release/cutoff stages take priority.
@@ -931,7 +955,8 @@ def session_step(cfg, game, state, client):
         session.pop('error',None)
         save_state(game, state)
         from coach import fps_plan_workflow, upload_control
-        alternate = ('account' in upload_control.read() and hasattr(client, 'api_key') and
+        alternate = (('account' in upload_control.read() or
+                      monitor_accounts.read(STATE, game).get('state_id')) and hasattr(client, 'api_key') and
                      upload_control.account_key(upload_control.target()) != client.api_key)
         legacy_fps = (game == 'fps' and not fps_plan_workflow.is_plan(draft)
                       and not _operator_fps_revision(draft))
@@ -1167,7 +1192,7 @@ def watch_paused_game(cfg, game, state, client, *, monitoring=False):
 
 def refresh_match_evidence(game, state, client, focus, session, *, monitoring=False):
     if focus.get('match_id'):
-        focus['training']=training.read(client,game,focus,background=True)
+        focus['training']=training.read(client,game,current_replay_focus(game,state,focus),background=True)
         record_played_package(game, state, focus)
         trace=focus.get('training') or {}
         if trace.get('status')=='verified' and trace.get('match_id')==focus['match_id']:
@@ -1185,7 +1210,7 @@ def refresh_match_evidence(game, state, client, focus, session, *, monitoring=Fa
         if analysis.get('status')=='verified':
             if game=='racing':
                 from coach import racing_cycle,racing_rules
-                racing_rules.reconcile(focus,STATE/'logs/racing')
+                racing_rules.reconcile(focus, monitor_accounts.logs(STATE, game))
                 if not monitoring:
                     from coach import racing_experiment
                     racing_experiment.observe(state, focus)
@@ -1198,6 +1223,12 @@ def refresh_match_evidence(game, state, client, focus, session, *, monitoring=Fa
             if session.get('public_analysis_version')!=version:
                 session.update(public_analysis_version=version,no_progress=0)
                 session.pop('retry_at',None)
+
+
+def current_replay_focus(game, state, focus):
+    if f'{game}_monitor_upload' in state:
+        return {**focus, '_monitor_replay': True}
+    return focus
 
 
 def record_played_package(game, state, focus):
@@ -1219,7 +1250,7 @@ def refresh_played_backlog(game, state, client, *, exclude):
         return
     pending.remove(target)
     row = next((item for item in state.get('match_outcomes', []) if item['match_id'] == target), None)
-    if row and not row.get('played_package'):
+    if row and not (row.get('played_package') or {}).get('account_id'):
         pending.append(target)
         record_played_package(game, state, {**row, 'training': training.read(client, game, row, background=True)})
 
@@ -1236,13 +1267,18 @@ def watch_manual_game(cfg, game, state, client) -> str:
     if isinstance(assigned, dict):
         state['round_observation']['match_id'] = assigned.get('job_id') or assigned.get('id')
     if not match:
+        if (game == 'racing' and 'racing_monitor_upload' in state and not upload_control.monitoring_only()
+                and not upload_control.read()['paused'] and not (state.get('session') or {}).get('enabled')):
+            focus = state[slot].get('last') or {}
+            refresh_match_evidence(game, state, client, focus, state.setdefault('evidence_poll', {}))
         if (game == 'fps' and not upload_control.read()['paused']
                 and not (state.get('session') or {}).get('enabled')):
-            from coach import fps_match_data
+            from coach import fps_live_budget, fps_match_data
 
             focus=state[slot].get('last') or {}
-            if focus.get('match_id') and (focus.get('training') or {}).get('status')!='verified':
-                focus['training']=training.read(client,game,focus,background=True)
+            if focus.get('match_id') and ((focus.get('training') or {}).get('status')!='verified'
+                    or ('fps_monitor_upload' in state and fps_live_budget._verified_release_trace(focus) is None)):
+                focus['training']=training.read(client,game,current_replay_focus(game,state,focus),background=True)
             record_played_package(game, state, focus)
             if focus.get('match_id'):
                 public = fps_match_data.read(client, focus, background=True)
@@ -1327,7 +1363,7 @@ def racing_completion_review_needed(state):
     draft=state.get('draft') or {}
     if (not draft.get('ready') or not draft.get('id') or draft.get('id')==draft.get('uploaded_id')
             or draft.get('author','omlx')!='omlx'):return False
-    ledger=racing_workflow.coverage(state,STATE/'logs'/'racing')
+    ledger=racing_workflow.coverage(state,monitor_accounts.logs(STATE, 'racing'))
     return bool(racing_workflow.completion_problem(draft.get('experiment') or {},ledger))
 
 
@@ -1338,7 +1374,7 @@ def review_selected_racing_completion(cfg,state):
     require_model_allowed(state)
     selected=state['draft'];identity=draft_id(selected)
     if identity!=selected['id']:raise ValueError('Selected draft changed before its completion review')
-    ledger=racing_workflow.coverage(state,STATE/'logs'/'racing')
+    ledger=racing_workflow.coverage(state,monitor_accounts.logs(STATE, 'racing'))
     focus=awareness.latest(state)
     awareness.begin('racing',focus,cfg.omlx_model,store=STATE/'awareness')
     from coach import racing_evaluation
@@ -1823,7 +1859,7 @@ def recover_published_draft(state, selected_id, *, draft=None):
         from coach import fps_plan_workflow
         if fps_plan_workflow.is_plan(draft):
             try:
-                _, identity = fps_plan_workflow.scope(draft)
+                _, identity = fps_plan_workflow.scope(draft, state=state)
             except (OSError, ValueError, KeyError, TypeError):
                 return False
             if (attempt.get('bundle_sha256') != identity['bundle_sha256'] or
@@ -1979,7 +2015,7 @@ def validate_release(game,state,selected_id,*,draft=None):
             if issue:
                 return issue, report+'\nFAIL racing_mac: '+issue
     if game=='racing':
-        ledger=racing_workflow.coverage(state,STATE/'logs'/'racing')
+        ledger=racing_workflow.coverage(state,monitor_accounts.logs(STATE, 'racing'))
         issue=racing_workflow.completion_problem(draft.get('experiment') or {},ledger)
         if issue:
             return 'Racing completion review required before upload: '+issue,report+'\nFAIL completion_review: '+issue
@@ -2094,21 +2130,30 @@ def validate_release(game,state,selected_id,*,draft=None):
 def validate_fps_plan_release(state, draft):
     from coach import fps_plan_workflow
 
+    if fps_plan_workflow.is_played_research(draft):
+        issue = fps_plan_workflow.RESEARCH_ONLY_REASON
+        return issue, 'FAIL fps_plan_publication_evidence: ' + issue
     if draft.get('ready') is not True:
         return 'No validated FPS plan is ready.', 'FAIL fps_plan_scope: Select a validated candidate.'
     try:
-        archive, identity = fps_plan_workflow.scope(draft)
+        study = fps_plan_workflow.draft_study(state, draft)
+        study_kwargs = {'study': study} if study is not None else {}
+        scope_kwargs = {**study_kwargs, **({'state': state} if study is not None else {})}
+        archive, identity = fps_plan_workflow.scope(draft, **scope_kwargs)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return 'FPS plan package failed preflight.', 'FAIL fps_plan_scope: '+str(exc)
     try:
-        fps_plan_workflow.fps_plan.require_protected_runtime(fps_plan_workflow.shared_agent_id(state), identity)
+        fps_plan_workflow.require_draft_runtime(state, identity, draft=draft, study=study)
     except (OSError, ValueError) as exc:
         return 'FPS plan would change the protected gameplay runtime.', 'FAIL fps_plan_runtime_freeze: '+str(exc)
     watched = state['B' if state.get('phase') == 'play_B' else 'A']
     focus = watched.get('last') or {}
+    if reason := monitor_accounts.baseline_issue(state, 'fps'):
+        raise fps_evaluation.EvidenceUnavailable(reason)
     if issue := fps_plan_workflow.publication_issue(state, draft, focus):
         return issue, 'FAIL fps_plan_publication_evidence: ' + issue
-    hosted = fps_plan_workflow.hosted_context(state, focus, fps_plan_workflow.fps_plan.plan_reference(identity['schema']))
+    hosted = fps_plan_workflow.hosted_context(
+        state, focus, fps_plan_workflow.fps_plan.plan_reference(identity['schema'], **study_kwargs))
     if hosted['status'] == 'faulted_export':
         issue = 'The latest verified FPS replay contains a runtime fault.'
         return issue, 'FAIL fps_plan_publication_evidence: ' + issue
@@ -2120,14 +2165,14 @@ def validate_fps_plan_release(state, draft):
             raise fps_evaluation.EvidenceUnavailable('Waiting for the exact current FPS publication replay.')
     runtime_focus = ({k: focus[k] for k in ('training', 'match_id', 'seat')}
                      if hosted['status'] == 'verified_runtime_observation' else {})
-    key = fps_plan_workflow.release_key(draft, archive, identity, runtime_focus)
+    key = fps_plan_workflow.release_key(draft, archive, identity, runtime_focus, **study_kwargs)
     generation = upload_control.generation()
     prior = state.get('release_preflight') or {}
     if (prior.get('passed') is True and prior.get('key') == key and
             prior.get('publication_generation', upload_control.INITIAL_GENERATION) == generation and
             prior.get('runtime_bundle_sha256') == identity['bundle_sha256']):
         return None, prior['report']
-    passed, report, assessment = fps_plan_workflow.assess(draft, runtime_focus, archive=archive)
+    passed, report, assessment = fps_plan_workflow.assess(draft, runtime_focus, archive=archive, **study_kwargs)
     if not passed:
         return 'FPS plan failed current preflight: '+', '.join(sorted(failed_checks(report))), report
     if (receipt := draft.get('publication')) and (
@@ -2194,7 +2239,10 @@ def upload_draft(cfg, game, state, client, selected_id, request_id=None, *, targ
     from coach import upload_control
     upload_control.require_allowed()
     target_account = upload_control.read().get('account')
-    alternate = bool(target_account and upload_control.account_key(target_account) != cfg.account_key(game, 'A'))
+    if not target_account and monitor_accounts.read(STATE, game).get('state_id'):
+        target_account = upload_control.target()
+    alternate = bool(target_account and upload_control.account_key(target_account) != (
+        monitor_accounts.key(cfg, STATE, game)))
     if alternate and target_round_at:
         raise ValueError('Targeted replacement is available only on the observed account.')
     draft = state.get("next_draft" if target_round_at else "draft") or {}
@@ -2459,7 +2507,7 @@ def write_plan(cfg, game, state, client, mode: str, focus: dict, counter=None, p
     book_sampling = sampling_for(cfg, state, book_mode, "book")
     trace["sampling"] = book_sampling
     proposal, code = None, None
-    racing_ledger=racing_workflow.coverage(state,STATE/'logs'/'racing') if game=='racing' else None
+    racing_ledger=racing_workflow.coverage(state,monitor_accounts.logs(STATE, 'racing')) if game=='racing' else None
     if proposal is None:
         code = before_code or runtime_code(game)
         trace["source"] = "book experiment"
@@ -2642,7 +2690,7 @@ def diagnose(cfg, game: str, messages: list, sampling=None, fixture=False, devel
         if game=='racing':
             # Legacy synchronous mode still protects its publication boundary.
             try:
-                scheduled=json.loads((STATE/'racing.json').read_text()).get('session') or {}
+                scheduled=load_state('racing').get('session') or {}
                 if scheduled.get('enabled') and not scheduled.get('continuous_work') and scheduled.get('model_stop_at'):
                     remaining=(datetime.fromisoformat(scheduled['model_stop_at'])-datetime.now(timezone.utc)).total_seconds()
                     diagnosis_timeout=max(1,min(600,int(remaining)-5))
@@ -2825,7 +2873,7 @@ def admitted_names(game: str) -> set[str]:
     path = STATE / "coach.log"
     if path.is_file():
         names.update(re.findall(r"\b" + re.escape(game) + r" [AB]: live '([^']+)'", path.read_text()))
-    for path in (STATE / "logs" / game).glob("*.json"):
+    for path in monitor_accounts.logs(STATE, game).glob("*.json"):
         try:
             name = (json.loads(path.read_text()).get("played_strategy") or {}).get("name")
             if name:
@@ -3579,6 +3627,7 @@ def _safe_board(client, game: str):
     return {
         "field_size": data.get("total") or len(items),
         "ours": _board_row(mine) if mine else None,
+        "own_rank_observation": "observed" if mine else "missing_from_returned_page",
         "rows": [_board_row(item) for item in items],
     }
 
@@ -3591,6 +3640,7 @@ def log_game(cfg, game, state, slot, match, client, *, played, decision, mode, e
         "logged_at": datetime.now(timezone.utc).isoformat(),
         "game": game,
         "slot": slot,
+        "outcome_account": state.get('outcome_account'),
         "generation": state.get("generation"),
         "phase": state.get("phase"),
         "decision": decision,
@@ -3612,7 +3662,7 @@ def log_game(cfg, game, state, slot, match, client, *, played, decision, mode, e
         "code_log": _copy(state.get("code_log")),
         "decisions": _copy(state.get("decisions")),
     }
-    folder = STATE / "logs" / game
+    folder = monitor_accounts.logs(STATE, game)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{match_id}.json"
     text = json.dumps(record, indent=2, ensure_ascii=False)
@@ -3737,10 +3787,11 @@ def ensure_live(cfg, game, state, client, slot: str, shared: bool, regenerate_on
     if record.get("live_hash") == current:
         if game!='fps' or release_id is None:
             if game == 'fps':
-                from coach import fps_plan, fps_plan_workflow
+                from coach import fps_plan_workflow
                 target_agent = fps_plan_workflow.shared_agent_id(state) if shared else record.get('agent_id')
                 try:
-                    fps_plan.require_protected_runtime(target_agent, record.get('fps_plan') or {})
+                    fps_plan_workflow.require_draft_runtime(
+                        state, record.get('fps_plan') or {}, draft=record, agent_id=target_agent)
                 except (OSError, ValueError) as exc:
                     log(f'fps {slot}: local activation record predates the protected runtime: {exc}')
                     return False
@@ -3759,6 +3810,7 @@ def ensure_live(cfg, game, state, client, slot: str, shared: bool, regenerate_on
         return False
     runtime_sha=None
     archive=None
+    study=None
     if game == 'racing':
         from coach import racing_experiment
         if release_id is not None and racing_experiment.applies(check):
@@ -3771,9 +3823,11 @@ def ensure_live(cfg, game, state, client, slot: str, shared: bool, regenerate_on
         from coach import fps_plan_workflow
         if fps_plan_workflow.is_plan(record):
             try:
-                archive, identity = fps_plan_workflow.scope(record)
+                study = fps_plan_workflow.draft_study(state, record)
+                archive, identity = fps_plan_workflow.scope(record, study=study, state=state)
                 target_agent = fps_plan_workflow.shared_agent_id(state) if shared else record.get('agent_id')
-                fps_plan_workflow.fps_plan.require_protected_runtime(target_agent, identity)
+                fps_plan_workflow.require_draft_runtime(
+                    state, identity, draft=record, study=study, agent_id=target_agent)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 log(f'fps {slot}: selected plan package failed verification: {exc}')
                 return False
@@ -3821,7 +3875,8 @@ def ensure_live(cfg, game, state, client, slot: str, shared: bool, regenerate_on
                 fresh=round_payload(client,GAMES[game]['competition_id'])
                 require_target_round(target_round_at,(fresh.get('next_round') or {}).get('start_at'))
             if update.get('stage')=='uploading_bundle':
-                state['release_attempt']={'release_id':release_id,'game':game,'active_from':active_from}
+                state['release_attempt']={'release_id':release_id,'game':game,'active_from':active_from,
+                                          'account_id':monitor_accounts.account_id(client.api_key)}
                 if game == 'racing':
                     prior = traffic_release_state.get('release_attempt') or {}
                     state['release_attempt']['traffic_parent_sha256'] = (prior.get('traffic_parent_sha256') if prior.get('stage') in ('uploading_bundle', 'admission', 'publishing') and prior.get('outcome') != 'complete' else prior.get('bundle_sha256'))
@@ -3834,8 +3889,9 @@ def ensure_live(cfg, game, state, client, slot: str, shared: bool, regenerate_on
             raise ValueError('Runtime-tested bundle differs from the reviewed release files')
         submission_id, fault = upload(client, game, agent_id, record["strategy"], record.get("code"),
                 on_progress=progress,expected_sha=runtime_sha or expected,resume=resume,
-                quota_limit=getattr(cfg, 'max_uploads', MAX_DAILY_UPLOADS),
-                **({'archive':archive} if archive is not None else {}))
+                quota_limit=getattr(cfg, 'max_uploads', None),
+                **({'archive':archive} if archive is not None else {}),
+                **({'study':study} if game=='fps' and study is not None else {}))
     except AgxError as exc:
         if (state.get('release_attempt') or {}).get('stage')=='publishing':
             state['release_attempt'].update(error=str(exc),http_status=exc.status)
@@ -3929,15 +3985,17 @@ def _fps_activation_matches(response, submission_id, agent_id, version_id):
 
 
 @upload_control.publication_cycle()
-def upload(client: Agx, game: str, agent_id: str, strategy: dict, code: str | None = None, *, on_progress=None, expected_sha=None, resume=None, archive=None, quota_limit=MAX_DAILY_UPLOADS) -> tuple[str | None, str]:
+def upload(client: Agx, game: str, agent_id: str, strategy: dict, code: str | None = None, *, on_progress=None, expected_sha=None, resume=None, archive=None, quota_limit=None, study=None) -> tuple[str | None, str]:
+    expected_protected = study.identity['protected_sha256'] if study is not None else None
+    version_label = study.identity['reference'].get('agx_version_id') if study is not None else None
     if archive is not None and game == 'fps':
         from coach import fps_plan
         if not expected_sha or not isinstance(code, str):
             raise ValueError('FPS upload requires the verified source and reviewed bundle SHA-256')
-        identity = fps_plan.verify(archive, book=strategy, digest=expected_sha)
+        identity = fps_plan.verify(archive, book=strategy, digest=expected_sha, study=study)
         if hashlib.sha256(code.encode()).hexdigest() != identity['source_sha256']:
             raise ValueError('FPS upload source differs from the verified plan ZIP')
-        fps_plan.require_protected_runtime(agent_id, identity)
+        fps_plan.require_protected_runtime(agent_id, identity, expected=expected_protected, version_label=version_label)
     if archive is not None and game == 'racing' and not expected_sha:
         raise ValueError('Racing upload requires the reviewed bundle SHA-256')
     blob = archive if archive is not None else build(game, strategy, code)
@@ -3950,8 +4008,10 @@ def upload(client: Agx, game: str, agent_id: str, strategy: dict, code: str | No
     idem = resume.get('idempotency_key') or new_key()
     publish_key=resume.get('publish_idempotency_key') or new_key()
     submission_id=resume.get('submission_id')
-    if not resume and note_upload(client.api_key, limit=min(quota_limit, MAX_DAILY_UPLOADS)) is False:
-        return None, 'Daily upload quota exhausted before the bundle request'
+    if not resume:
+        limit = load_service().max_uploads if quota_limit is None else quota_limit
+        if note_upload(client.api_key, limit=limit) is False:
+            return None, 'Daily upload quota exhausted before the bundle request'
     if on_progress:on_progress({'stage':'uploading_bundle','agent_id':agent_id,'idempotency_key':idem,
         'publish_idempotency_key':publish_key,'submission_id':submission_id,
         'bundle_sha256':bundle_hash,'started_at':resume.get('started_at') or datetime.now(timezone.utc).isoformat()})
@@ -3985,7 +4045,7 @@ def upload(client: Agx, game: str, agent_id: str, strategy: dict, code: str | No
                 not admitted.get('version_id') or admission_of(admitted)[0] != 'passed'):
             return None, 'AGX admission does not identify the reviewed FPS bundle and contract'
         admitted_identity = {'admitted_version_id': admitted['version_id'], 'remote_bundle_sha256': bundle_hash}
-        fps_plan.require_protected_runtime(agent_id, identity)
+        fps_plan.require_protected_runtime(agent_id, identity, expected=expected_protected, version_label=version_label)
     elif archive is not None and game == 'racing':
         _, _, body = client.get(f"/api/v1/python-submissions/bundles/{submission_id}")
         admitted = loads(body)
@@ -3998,7 +4058,7 @@ def upload(client: Agx, game: str, agent_id: str, strategy: dict, code: str | No
                                'admission_passed':True, **admitted_identity})
     if archive is not None and game == 'fps':
         # The progress callback can wait on current round authority.
-        fps_plan.require_protected_runtime(agent_id, identity)
+        fps_plan.require_protected_runtime(agent_id, identity, expected=expected_protected, version_label=version_label)
     result=client.post_json(
         f"/api/v1/python-submissions/competitions/{GAMES[game]['competition_id']}/versions",
         {"submission_id": submission_id, "auto_match": True},
@@ -4036,7 +4096,15 @@ def fresh_match(client: Agx, game: str, record: dict, state=None, *, include_bef
     # Secondary accounts retain independent results; the board reports the primary account.
     if state is not None and state.get('outcome_account') in (None, _ident(client.api_key)):
         summaries = [summarize(game,row) for row in rows if outcomes.eligible(row)]
-        known = {row['match_id'] for row in state.get('match_outcomes', [])}
+        by_match = {row['match_id']: row for row in summaries}
+        for slot in ('A', 'B'):
+            focus = (state.get(slot) or {}).get('last') or {}
+            observed = by_match.get(focus.get('match_id')) or {}
+            if type(focus.get('seat')) is int and focus['seat'] == observed.get('seat'):
+                focus.update({key: observed[key] for key in ('account_id', 'agent_id') if observed.get(key)})
+        known = {row['match_id'] for row in state.get('match_outcomes', [])
+                 if (row.get('played_package') or {}).get('account_id')}
+        known.update(state.get('played_evidence_pending') or [])
         pending = [row['match_id'] for row in summaries
                    if row.get('match_id') and row['match_id'] not in known and type(row.get('seat')) is int]
         if pending:
@@ -4091,6 +4159,8 @@ def my_matches(client: Agx, competition_id: str, game_id: str):
         rows.append(current)
     owned = []
     seen = set()
+    key = getattr(client, 'api_key', None)
+    account = monitor_accounts.account_id(key) if isinstance(key, str) and key else None
     for row in rows:
         identity = str(row.get("id") or "")
         if identity and identity in seen:
@@ -4104,12 +4174,15 @@ def my_matches(client: Agx, competition_id: str, game_id: str):
             continue
         seen.add(identity)
         copied = dict(row)
-        if participants:
+        copied['_account_id'] = account
+        if len(participants) == 1:
             copied["_seat"] = participants[0].get("seat")
             copied["_team"] = participants[0].get("team")
-        else:
+            copied['_agent_id'] = participants[0].get('agent_id')
+        elif not participants or caller:
             copied["_seat"] = row.get("seat")
             copied["_team"] = row.get("team")
+            copied['_agent_id'] = row.get('agent_id')
         owned.append(copied)
     return owned, rnd
 
@@ -4194,6 +4267,7 @@ def summarize(game: str, match: dict) -> dict:
         "behind": behind,
         "error": match.get("error"),
         "game": game,
+        **{field: match['_' + field] for field in ('account_id', 'agent_id') if match.get('_' + field)},
     }
 
 
@@ -4235,6 +4309,7 @@ def field_snapshot(client: Agx, game: str) -> dict:
         "at": datetime.now(timezone.utc).isoformat(),
         "field_size": data.get("total") or len(items),
         "ours": _board_row(mine) if mine else None,
+        "own_rank_observation": "observed" if mine else "missing_from_returned_page",
         "top": [_board_row(item) for item in items[:5]],
         "immediately_ahead": [_board_row(item) for item in ahead],
         "latest_public_result": latest_public_result(client, game),
@@ -4327,7 +4402,7 @@ def fps_records(state: dict) -> list:
 def tried_stops(state: dict) -> dict:
     """Only actual dry stop executions can measure a stop experiment."""
     found = {}
-    for path in (STATE / "logs" / "racing").glob("*.json"):
+    for path in monitor_accounts.logs(STATE, "racing").glob("*.json"):
         try:
             row = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -4352,7 +4427,7 @@ def played_for_result(state: dict, focus: dict | None) -> dict:
         verified=series.played_book(state,game,focus)
         if verified:return verified
     for game in ("racing", "fps"):
-        path = STATE / "logs" / game / f"{mid}.json"
+        path = monitor_accounts.logs(STATE, game) / f"{mid}.json"
         if path.is_file():
             try:
                 played=json.loads(path.read_text()).get("played_strategy")
@@ -4433,7 +4508,7 @@ def situation_text(game: str, focus: dict, played: dict | None) -> str:
 
 def match_series(game: str, focus=None, played=None) -> str:
     """Every finished match on one line, oldest first. This is the reflection input."""
-    folder = STATE / "logs" / game
+    folder = monitor_accounts.logs(STATE, game)
     if not folder.exists():
         return ""
     rows = []
@@ -5049,7 +5124,10 @@ def activation_time(rnd: dict) -> str:
     return start.isoformat()
 
 
-def uploads_remaining(cfg: Config, api_key: str) -> int:
+def uploads_remaining(cfg: Config, api_key: str) -> int | None:
+    """Return the remaining allowance for an explicit local cap, or None for unlimited."""
+    if cfg.max_uploads == 0:
+        return None
     ledger = _ledger()
     day = datetime.now(timezone.utc).date().isoformat()
     return max(0, cfg.max_uploads - int(ledger.get(day, {}).get(_ident(api_key), 0)))
@@ -5057,7 +5135,8 @@ def uploads_remaining(cfg: Config, api_key: str) -> int:
 
 def quota_open(cfg: Config, api_key: str) -> bool:
     """Share the daily upload allowance across games using the same API key."""
-    return uploads_remaining(cfg, api_key) > 0
+    remaining = uploads_remaining(cfg, api_key)
+    return remaining is None or remaining > 0
 
 
 def note_upload(api_key: str, *, limit: int | None = None) -> bool:
@@ -5070,7 +5149,7 @@ def note_upload(api_key: str, *, limit: int | None = None) -> bool:
         bucket = ledger.setdefault(day, {})
         ident = _ident(api_key)
         used = int(bucket.get(ident, 0))
-        if limit is not None and used >= limit:
+        if limit and used >= limit:
             return False
         bucket[ident] = used + 1
         yesterday = (today - timedelta(days=1)).isoformat()
@@ -5138,7 +5217,7 @@ def _retry_header(headers) -> int:
 
 
 def load_state(game: str) -> dict:
-    path = STATE / f"{game}.json"
+    path = monitor_accounts.state_path(STATE, game)
     if path.is_file():
         state = json.loads(path.read_text())
         state.setdefault("phase", "play_A")
@@ -5170,8 +5249,8 @@ def save_state(game: str, state: dict) -> None:
             raise ValueError('Invalid isolated research state path')
         continuous.write(path,state)
         return
-    name = f"draft_work_{game}.json" if state.get("_draft_workspace") else f"{game}.json"
-    target = STATE / name
+    target = STATE / f"draft_work_{game}.json" if state.get("_draft_workspace") else monitor_accounts.state_path(STATE, game)
+    target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, indent=2, ensure_ascii=False))
     temporary.replace(target)

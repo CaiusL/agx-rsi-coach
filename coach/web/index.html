@@ -52,9 +52,17 @@
       <div class="panel-head"><h2 id="uploadControlsHeading">Uploads</h2><span class="tag" id="uploadControlBadge">Checking</span></div>
       <label class="upload-account-label" for="uploadAccount">Submission account</label>
       <div class="upload-account-row"><select id="uploadAccount" disabled></select><button class="view-btn" id="uploadAccountApply" type="button" disabled>Use account</button></div>
-      <p class="queue-note">Research continues to use the coach’s observed account.</p>
       <p id="uploadControlMessage" class="queue-note">Checking upload controls…</p>
       <button class="view-btn upload-pause" id="uploadPauseBtn" type="button" disabled>Pause all uploads</button>
+    </section>
+    <section class="panel upload-controls" aria-labelledby="monitorHeading">
+      <div class="panel-head"><h2 id="monitorHeading">Monitoring accounts</h2></div>
+      <label class="upload-account-label" for="fpsMonitorAccount">FPS</label>
+      <div class="upload-account-row"><select id="fpsMonitorAccount" disabled></select><button class="view-btn" id="fpsMonitorApply" type="button" disabled>Use account</button></div>
+      <p id="fpsMonitorMessage" class="queue-note" aria-live="polite">Checking the FPS research baseline…</p>
+      <label class="upload-account-label" for="racingMonitorAccount">Racing</label>
+      <div class="upload-account-row"><select id="racingMonitorAccount" disabled></select><button class="view-btn" id="racingMonitorApply" type="button" disabled>Use account</button></div>
+      <p id="racingMonitorMessage" class="queue-note" aria-live="polite">Checking the Racing research baseline…</p>
     </section>
     <div class="rail-toggles">
       <button class="view-btn" id="providerBtn" type="button" aria-expanded="false" aria-controls="providerPanel">Show model</button>
@@ -324,9 +332,9 @@
   </form>
 </dialog>
 <div class="toasts" id="toasts" aria-live="assertive"></div>
-<script src="queue-results.js?v=upload-cadence"></script>
+<script src="queue-results.js?v=fps-research-status"></script>
 <script src="awareness-results.js?v=whole-map-7"></script>
 <script src="submission-files.js?v=upload-cadence"></script>
-<script src="app.js?v=local-rsi-loop-1"></script>
+<script src="app.js?v=game-monitor-accounts"></script>
 </body>
 </html>

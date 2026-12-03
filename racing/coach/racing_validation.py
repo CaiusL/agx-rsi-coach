@@ -1,6 +1,7 @@
 """Mandatory Racing compatibility and confidence-aware performance evidence."""
 
 from datetime import datetime, timezone
+from bisect import bisect_left
 import hashlib
 import io
 import json
@@ -11,7 +12,7 @@ import tempfile
 import time
 from zipfile import BadZipFile, ZipFile
 
-from coach import racing_coverage, racing_driver, racing_strategy, training
+from coach import racing_coverage, racing_driver, racing_pace, racing_strategy, training
 from coach.bundle import build
 from coach.config import ROOT
 from coach.validate import _payload
@@ -48,12 +49,13 @@ def package_integrity(blob):
     import numpy as np
     mib = 1024 ** 2
     if len(blob) > 64 * mib:
-        raise ValueError('Racing ZIP exceeds the kit limit')
+        raise racing_driver.PackageBudgetError('Racing ZIP exceeds the kit limit')
     with ZipFile(io.BytesIO(blob)) as bundle:
         entries = bundle.infolist()
         names = {entry.filename for entry in entries}
-        if (len(names) != len(entries) or len(names) > 64
-                or not {'agent.py', 'strategy.py', 'formula_driver.py', 'design.json'} <= names):
+        if len(entries) > 64:
+            raise racing_driver.PackageBudgetError('Racing ZIP exceeds the kit file count limit')
+        if len(names) != len(entries) or not {'agent.py', 'strategy.py', 'formula_driver.py', 'design.json'} <= names:
             raise ValueError('Racing ZIP has missing or duplicate required entries')
         sizes = {'source': 0, 'weights': 0, 'tensors': 0}
         for entry in entries:
@@ -62,7 +64,7 @@ def package_integrity(blob):
                 raise ValueError(f'Invalid Racing ZIP path {entry.filename}')
             if len(path.parts) == 1 and (path.suffix == '.py' or path.name == 'design.json'):
                 if entry.file_size > 256 * 1024:
-                    raise ValueError(f'{entry.filename} exceeds the source size limit')
+                    raise racing_driver.PackageBudgetError(f'{entry.filename} exceeds the source size limit')
                 sizes['source'] += entry.file_size
                 if path.suffix == '.py':
                     compile(bundle.read(entry), entry.filename, 'exec')
@@ -71,11 +73,11 @@ def package_integrity(blob):
             elif path.suffix == '.npz' and (path.parts[0] == 'weights' or path.name in ('plan.npz', 'mechanics.npz') and len(path.parts) == 1):
                 sizes['weights'] += entry.file_size
                 if sizes['weights'] > 64 * mib:
-                    raise ValueError('Racing numeric assets exceed the kit weight limit')
+                    raise racing_driver.PackageBudgetError('Racing numeric assets exceed the kit weight limit')
                 raw = bundle.read(entry)
                 with ZipFile(io.BytesIO(raw)) as tensors:
                     if len(tensors.namelist()) > 64 or sum(item.file_size for item in tensors.infolist()) > 64 * mib:
-                        raise ValueError('Racing numeric tensors exceed kit limits')
+                        raise racing_driver.PackageBudgetError('Racing numeric tensors exceed kit limits')
                 with np.load(io.BytesIO(raw), allow_pickle=False) as arrays:
                     for key in arrays.files:
                         array = arrays[key]
@@ -84,8 +86,67 @@ def package_integrity(blob):
                         sizes['tensors'] += array.nbytes
             else:
                 raise ValueError(f'Unsupported Racing ZIP member {entry.filename}')
-        if sizes['source'] > mib or sizes['weights'] > 64 * mib or sizes['tensors'] > 64 * mib:
-            raise ValueError('Racing ZIP exceeds the kit source or tensor budget')
+        if sizes['source'] > mib:
+            raise racing_driver.PackageBudgetError(
+                f"Racing ZIP source size ({sizes['source']} B) exceeds the kit source budget ({mib} B, over by {sizes['source'] - mib} B)"
+            )
+        if sizes['weights'] > 64 * mib or sizes['tensors'] > 64 * mib:
+            raise racing_driver.PackageBudgetError(
+                f"Racing ZIP exceeds the kit tensor budget (weights={sizes['weights']} B, tensors={sizes['tensors']} B)"
+            )
+
+
+def source_budget(parent, *, scoped=False, methods=()):
+    """Report exact AGX 1 MiB total-source and 256 KiB driver headroom for a parent."""
+    import ast
+    from coach.strategies import design_document, render
+
+    mib = 1024 ** 2
+    wrapper, driver = racing_driver.unpack(parent['code'])
+    modules, _ = racing_driver.package_support(parent['code'])
+    strategy_bytes = len(render(parent['strategy']).encode()) if parent.get('strategy') else 0
+    wrapper_bytes = len(wrapper.encode())
+    driver_bytes = len(driver.encode())
+    modules_bytes = sum(len(body.encode()) for body in modules.values())
+    design_bytes, extra_source_bytes = 0, 0
+    blob = None
+    if parent.get('archive') and parent.get('bundle_sha256') and Path(parent['archive']).is_file():
+        try:
+            blob = archive(parent)
+        except (OSError, ValueError):
+            blob = None
+    if blob is not None:
+        with ZipFile(io.BytesIO(blob)) as package:
+            for entry in package.infolist():
+                path = PurePosixPath(entry.filename)
+                if len(path.parts) == 1 and (path.suffix == '.py' or path.name == 'design.json'):
+                    if entry.filename == 'design.json':
+                        design_bytes = entry.file_size
+                    elif entry.filename not in ('agent.py', 'strategy.py', 'formula_driver.py', *modules):
+                        extra_source_bytes += entry.file_size
+    else:
+        from coach.bundle import ensure_racing_template
+        base_design = json.loads((ensure_racing_template() / 'design.json').read_text())
+        design_bytes = len(json.dumps(design_document(base_design, parent.get('strategy') or {}), indent=2).encode())
+    total_source = wrapper_bytes + driver_bytes + modules_bytes + strategy_bytes + design_bytes + extra_source_bytes
+    try:
+        adapter_overhead = len(racing_strategy.dispatcher(wrapper).encode()) - wrapper_bytes
+    except ValueError:
+        adapter_overhead = 0
+    nodes = racing_driver.methods(driver)
+    scoped_dup = sum(len(ast.unparse(nodes[name]).encode()) for name in methods if name in nodes) if scoped else 0
+    headroom = mib - total_source
+    available = headroom - (adapter_overhead + scoped_dup if scoped else 0)
+    return {
+        'source_bytes': total_source,
+        'source_limit_bytes': mib,
+        'source_headroom_bytes': headroom,
+        'driver_bytes': driver_bytes,
+        'driver_limit_bytes': racing_driver.AGX_SOURCE_LIMIT,
+        'driver_headroom_bytes': racing_driver.AGX_SOURCE_LIMIT - driver_bytes,
+        'scoped_adapter_overhead_bytes': adapter_overhead,
+        'available_edit_bytes': available,
+    }
 
 
 def functional(parent, candidate, focus, plan, artifact, *, candidate_blob=None, operator_repair=False):
@@ -121,6 +182,8 @@ def functional(parent, candidate, focus, plan, artifact, *, candidate_blob=None,
                 'checks': result['checks'], 'changes': changes, 'bundle_sha256': sha(built),
                 'source_sha256': sha(candidate['code'].encode()), 'validator': fingerprint(),
                 'replay_sha256': (focus.get('training') or {}).get('sha256')}
+    except racing_driver.PackageBudgetError as exc:
+        return {'ok': False, 'category': 'package_budget', 'report': f'FAIL racing_functional: {exc}'}
     except (OSError, ValueError, SyntaxError, KeyError, TypeError, BadZipFile, subprocess.SubprocessError) as exc:
         return {'ok': False, 'report': f'FAIL racing_functional: {exc}'}
 
@@ -143,8 +206,8 @@ def confidence(rows, *, evaluator, track, weather, configuration=None, window='f
     for metric in ('completion', 'incident', 'damage', 'lap_time', 'sector_time'):
         pairs = [(row.get('official_' + metric), row.get('simulated_' + metric)) for row in unique.values()]
         if metric in ('lap_time', 'sector_time'):
-            from coach.racing_pace import number
-            errors = [abs(official - simulated) for official, simulated in pairs if number(official) and number(simulated)]
+            errors = [abs(official - simulated) for official, simulated in pairs
+                      if racing_pace.number(official) and racing_pace.number(simulated)]
             if errors:
                 result[metric] = {'comparisons': len(errors), 'mean_absolute_error_s': sum(errors) / len(errors)}
         else:
@@ -179,18 +242,107 @@ def interpret(before, after, record, *, short=False):
             'authority': 'conditional_performance'}
 
 
+def _at_distance(samples, distance):
+    index = bisect_left(samples, distance, key=lambda point: point[0])
+    right, end = samples[index]
+    if right == distance or index == 0:
+        return end
+    left, start = samples[index - 1]
+    return start + (end - start) * (distance - left) / (right - left)
+
+
+def _grid_projection(before, after, official, profile, parent_sha):
+    field = [row['qualifying_s'] for row in (official or {}).get('field', [])
+             if row['seat'] != official.get('seat') and racing_pace.number(row.get('qualifying_s'))]
+    parent = (official or {}).get('package') or {}
+    if not (field and parent.get('bundle_sha256') == parent_sha):
+        return None
+    from coach.racing_experiment import weather_profile
+    if weather_profile(official.get('qual_weather') or {}) != profile:
+        return None
+    original, new = before.get('qualifying_s'), after.get('qualifying_s')
+    def grid(seconds):
+        return 1 + sum(value < seconds for value in field) if seconds is not None and seconds not in field else None
+
+    own_time = official.get('qualifying_s')
+    calibrated = own_time + (new - original) if None not in (original, new) and racing_pace.number(own_time) else None
+    return {'before': grid(own_time), 'after': grid(calibrated), 'rival_times_s': sorted(field),
+            'estimated_time_s': round(calibrated, 3) if calibrated is not None else None,
+            'uncalibrated_grid': {'before': grid(original), 'after': grid(new)},
+            'match_id': official.get('match_id'), 'official_grid': official.get('starting_position'),
+            'parent_time_error_s': round(original - own_time, 3)
+            if original is not None and racing_pace.number(own_time) else None,
+            'field_assumption': 'Fixed official rival times. Applies the paired local time delta to the official parent lap.',
+            'authority': 'advisory'}
+
+
+def paired_result(pair, confidence_record, *, short=False, official=None):
+    """Interpret controls and outcomes against the same scenario and distance."""
+    before, after = ({key: value for key, value in pair[arm].items() if key != 'distance_trace'}
+                     for arm in ('before', 'after'))
+    phase = after['phase']
+    first = before.get('first_control_change')
+    calls = after.get('method_calls') or {}
+    samples = [pair[arm].get('distance_trace', []) for arm in ('before', 'after')]
+    segment = None
+    if all(samples):
+        shared = min(track[-1][0] for track in samples)
+        start = max(track[0][0] for track in samples)
+        if shared > start:
+            gap = _at_distance(samples[1], shared) - _at_distance(samples[0], shared)
+            segment = {'common_distance_m': round(shared, 3), 'gap_s': round(gap, 3)}
+        if first and segment:
+            start = max(first['distance_m'], start)
+            end = min(start + 300, shared)
+            if end > start:
+                times = [_at_distance(track, end) - _at_distance(track, start) for track in samples]
+                segment['after_first_change'] = {'from_m': round(start, 3), 'to_m': round(end, 3),
+                                                'gap_s': round(times[1] - times[0], 3)}
+    if phase == 'qualifying':
+        a, b = (row.get('qualifying_s') for row in (before, after))
+        delta = round(b - a, 3) if None not in (a, b) else None
+        gain = b is not None and (a is None or delta < -.05)
+        regression = a is not None and (b is None or delta > .05)
+        record = {'track': after['track'], 'weather': after['profile'], 'before': before, 'after': after,
+                  'qualifying_time_delta_s': delta, 'simulated_regression': regression, 'investigate': regression,
+                  'warnings': ['Qualifying time regressed or the timed lap became invalid.'] if regression else [],
+                  'estimated_grid': _grid_projection(before, after, official, after['profile'], pair['parent_sha256'])}
+    else:
+        record = interpret(before, after, confidence_record, short=short)
+        improved_completion = (after['clean'], after['completed_laps']) > (before['clean'], before['completed_laps'])
+        pace_gain = (segment is not None and segment['gap_s'] < -.05 and after['clean'] and before['clean']
+                     and after['completed_laps'] >= before['completed_laps'] and not record['investigate'])
+        gain = improved_completion or pace_gain
+    exposure = ('controls_changed' if first else 'scope_not_exercised' if calls and not any(
+        row['in_scope'] for row in calls.values()) else 'controls_unchanged')
+    changed_setup = pair.get('configuration_changed') is True
+    status = ('measured_gain' if gain and (first or changed_setup) else 'changed_controls_no_gain' if first
+              else 'absent_exposure' if exposure == 'scope_not_exercised' else 'unchanged_controls')
+    return {**record, 'phase': phase, 'comparison_status': status, 'control_exposure': exposure,
+            'first_control_change': first, 'method_calls': calls, 'configuration_changed': changed_setup,
+            'equal_distance': segment, 'traffic': 'solo', 'grid': 'public fixture'}
+
+
 def performance(parent, candidate, plan, calibration=(), focus=None, *, budget_s=None):
-    """Use the same case cache as the broad release matrix."""
+    """Measure paired exact-package commands and outcomes before interpreting a gain."""
     scope = racing_strategy.scope(plan.get('track'), plan.get('weather'))
     scenarios = racing_strategy.scope_cases(scope)
     deadline = time.monotonic() + budget_s if budget_s is not None else None
+    official = None
     if focus:
         from coach import racing_experiment, racing_reference
+        from coach.series import played_identity
         reference = racing_reference._public(focus)
         current = (reference.get('track') or {}).get('id'), racing_experiment.weather_profile(
             (reference.get('weather_by_phase') or {}).get('race') or {})
         scenarios.sort(key=lambda case: case != current)
+        official = racing_experiment.official_record(focus, identity=played_identity('racing', focus))
     short = plan.get('measure') == 'launch'
+    phases = ('qualifying', 'race') if plan.get('objective', '').lower() in ('qualifying', 'qualifying pace') else ('race',)
+    cases = [(track, weather, phase) for track, weather in scenarios for phase in phases]
+    probe = {'methods': plan.get('methods') or [],
+             'scope': {'_rsi_track': scope['track'], '_rsi_weather_profile': scope['weather'],
+                       '_rsi_launch': True if short else None}}
     evaluated = []
     failures = []
     evaluator = racing_coverage.fingerprint()
@@ -201,31 +353,37 @@ def performance(parent, candidate, plan, calibration=(), focus=None, *, budget_s
             blob = build('racing', candidate['strategy'], candidate['code'])
             package.write_bytes(blob)
             configuration_key = configuration(archive(parent))
-            if configuration(blob) != configuration_key:
+            changed_setup = configuration(blob) != configuration_key
+            if changed_setup:
                 configuration_key = None
-            for track, weather in scenarios:
+            for track, weather, phase in cases:
                 if deadline is not None and time.monotonic() >= deadline:
-                    failures.append({'track': track, 'weather': weather, 'reason': 'Simulation evaluation budget exhausted'})
+                    failures.append({'track': track, 'weather': weather, 'phase': phase, 'category': 'budget_exhausted',
+                                     'reason': 'Simulation evaluation budget exhausted'})
                     break
-                running_candidate = False
                 try:
-                    args = {'scenarios': [(track, weather)], 'short': short}
-                    if deadline is not None:
-                        args['deadline'] = deadline
-                    before = racing_coverage.measure(Path(parent['archive']), **args)
-                    running_candidate = True
-                    after = racing_coverage.measure(package, **args)
-                    record = confidence(calibration, evaluator=after['evaluator'], track=track, weather=weather,
+                    pair = racing_coverage.measure_pair(Path(parent['archive']), package, track, weather, phase,
+                                                        probe, short=short, deadline=deadline)
+                    if pair['parent_sha256'] != parent['bundle_sha256'] or pair['candidate_sha256'] != sha(blob):
+                        raise ValueError('Simulation package identity changed during evaluation.')
+                    pair['configuration_changed'] = changed_setup
+                    record = confidence(calibration, evaluator=pair['evaluator'], track=track, weather=weather,
                                         configuration=configuration_key, window='launch' if short else 'full_distance')
-                    evaluated.append(interpret(before['cases'][0], after['cases'][0], record, short=short))
+                    evaluated.append(paired_result(pair, record, short=short,
+                                                   official=official if (official or {}).get('track') == track else None))
                 except subprocess.CalledProcessError as exc:
                     detail = exc.stderr or str(exc)
-                    candidate_fault |= running_candidate and 'Driver returned an invalid action' in detail
-                    failures.append({'track': track, 'weather': weather, 'reason': detail[-600:]})
+                    candidate_fault |= ('Candidate returned an invalid action' in detail
+                                        or 'Paired driver returned an invalid action' in detail)
+                    failures.append({'track': track, 'weather': weather, 'phase': phase, 'reason': detail[-600:]})
                     if candidate_fault:
                         break
+                except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                    failures.append({'track': track, 'weather': weather, 'phase': phase,
+                                     'category': 'budget_exhausted' if deadline is not None else 'timeout',
+                                     'reason': str(exc)[-600:]})
                 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
-                    failures.append({'track': track, 'weather': weather, 'reason': str(exc)[-600:]})
+                    failures.append({'track': track, 'weather': weather, 'phase': phase, 'reason': str(exc)[-600:]})
             field = None
             if not candidate_fault:
                 if deadline is None:
@@ -235,7 +393,8 @@ def performance(parent, candidate, plan, calibration=(), focus=None, *, budget_s
         status = ('functional_failure' if candidate_fault else 'investigate' if any(row['investigate'] for row in evaluated)
                   else 'incomplete' if evaluated and failures else 'unavailable' if failures else 'measured')
         return {'status': status, 'cases': evaluated, 'failures': failures, 'evaluator': evaluator,
-                'window': 'launch' if short else 'full_distance', 'planned_cases': len(scenarios), 'evaluated_at': datetime.now(timezone.utc).isoformat(),
+                'budget_exhausted': any(row.get('category') == 'budget_exhausted' for row in failures),
+                'window': 'launch' if short else 'full_distance', 'planned_cases': len(cases), 'evaluated_at': datetime.now(timezone.utc).isoformat(),
                 'historical_discrepancy': PARKLAND_P9, 'traffic': field,
                 **({'reason': failures[-1]['reason']} if failures else {})}
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

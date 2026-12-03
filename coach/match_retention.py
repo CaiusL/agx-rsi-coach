@@ -42,7 +42,7 @@ def _created(game,mid):
     return (log.get('result') or {}).get('created_at') or log.get('created_at') or ''
 
 
-def prune(game, *, protected=()):
+def prune(game, *, protected=(), preferred=None):
     if game not in ('fps','racing'):raise ValueError('Invalid game')
     if not latest_only():return {'status':'off'}
     candidates=[]
@@ -59,7 +59,7 @@ def prune(game, *, protected=()):
             candidates.append((_created(game,mid),stat.st_mtime,mid,path,raw,summary))
     if not candidates:return {'status':'waiting_for_verified_latest'}
     # Known match chronology takes precedence over download time.
-    newest=max(candidates,key=lambda row:(bool(row[0]),row[0],row[1]))
+    newest=max(candidates,key=lambda row:(row[2] == preferred, bool(row[0]), row[0], row[1]))
     keep=newest[2]; removed_bytes=0;removed=[];pending_capture=0
     older_ids={row[2] for row in candidates if row[2]!=keep}
     # Also compact public caches left after an earlier raw-training cleanup.

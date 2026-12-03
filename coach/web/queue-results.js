@@ -7,6 +7,7 @@
   const labels = {running:"Running",queued:"Queued",scheduled:"Retry scheduled",waiting_result:"Waiting for result",
     retrying_context:"Source context retry scheduled",blocked_context:"Source context blocked",blocked_prompt_budget:"Prompt budget blocked",
     manual_review_required:"Runtime review required",waiting_no_change:"No change justified",research_budget_exhausted:"Research allowance spent",inference_blocked:"Model inference blocked",
+    research_retained:"Local trial retained",duplicate_hypothesis:"Duplicate hypothesis",hypothesis_rejected:"Hypothesis rejected",
     waiting_evidence:"Waiting for evidence",waiting_retry:"Retry pending",release:"Release queued",uploading:"Uploading",
     cutoff:"Release cutoff",ready:"Ready for release",pinned:"Protected draft",stopped:"Stopped",offline:"Coach offline",waiting_fps:"Yielding to FPS"};
 

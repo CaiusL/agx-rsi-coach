@@ -14,6 +14,22 @@ from coach import racing_incident
 
 CHECKPOINT_TOLERANCE_M = 5
 NEARBY_M = 60
+# The shared three-disc footprint extends 1.80 + 0.95 m from the car centre.
+DECK_BODY_EXTENT_M = 2.75
+
+
+def _other_crossover_level(track, own_station, peer_start, peer_end):
+    if track.id != 'crossover':
+        return None
+    levels = {part['kind']: (part['s_start'] + DECK_BODY_EXTENT_M, part['s_end'] - DECK_BODY_EXTENT_M)
+              for part in track.raw.get('structures', ()) if part['kind'] in ('bridge', 'tunnel')}
+    for own_kind, peer_kind in (('bridge', 'tunnel'), ('tunnel', 'bridge')):
+        own = levels.get(own_kind)
+        peer = levels.get(peer_kind)
+        if (own is not None and peer is not None and own[0] <= own_station <= own[1]
+                and peer[0] <= min(peer_start, peer_end) <= max(peer_start, peer_end) <= peer[1]):
+            return own
+    return None
 
 
 def _checkpoint(trace, seat, lap, station):
@@ -71,7 +87,7 @@ class RaceTraffic:
             for car in frame['cars']:
                 seat = car['seat']
                 if seat == self.seat and car['status'] == 'racing' and not car['in_pit']:
-                    self.own_poses[tick] = (car['x'], car['y'], car['yaw'])
+                    self.own_poses[tick] = (car['x'], car['y'], car['yaw'], car['s'] % track.L)
                 if seat in excluded or car['status'] != 'racing' or car['in_pit']:
                     continue
                 x, y, yaw = (car[key] for key in ('x', 'y', 'yaw'))
@@ -161,6 +177,14 @@ class RaceTraffic:
             self.near_calls += 1
             self.slow_calls += car['speed_mps'] < 2
 
+    def _opposite_decks(self, previous, state, peer_start, peer_end):
+        """Keep the planar sweep unless both footprints stay within separate levels."""
+        level = _other_crossover_level(self.track, state.s, peer_start, peer_end)
+        if level is None:
+            return False
+        before, _, _ = self.track.project(previous[0], previous[1], state.i_trk)
+        return level[0] <= before <= level[1]
+
     def check_step(self, rules, tick, previous, state):
         start, end = self._peers(tick), self._peers(tick+1)
         after = (state.x, state.y, state.yaw)
@@ -170,6 +194,8 @@ class RaceTraffic:
             if math.hypot(previous[0]-before[0], previous[1]-before[1]) > NEARBY_M:
                 continue
             finish = end.get(seat, before)
+            if self._opposite_decks(previous, state, before[3] % self.track.L, finish[3] % self.track.L):
+                continue
             gap = racing_incident.swept_gap(previous, after, before[:3], finish[:3])
             self.gaps[seat] = min(self.gaps.get(seat, math.inf), gap)
             if gap <= 0 and self.contact is None:
@@ -189,8 +215,18 @@ class RaceTraffic:
         peer = self.peer_rows.get(self.contact['seat'], {})
         if any(tick not in poses for tick in (before, after) for poses in (self.own_poses, peer)):
             return None
-        return racing_incident.swept_gap(self.own_poses[before], self.own_poses[after],
-                                         peer[before][:3], peer[after][:3])
+        own_start, own_end = self.own_poses[before], self.own_poses[after]
+        peer_start, peer_end = peer[before], peer[after]
+        if self.track.id == 'crossover':
+            peer_stations = [pose[3] % self.track.L for pose in (peer_start, peer_end)]
+            own_stations = [own_start[3], own_end[3]]
+            level = _other_crossover_level(self.track, own_stations[1], *peer_stations)
+            if level is not None and level[0] <= own_stations[0] <= level[1]:
+                # Both official footprints stayed on different road levels.
+                own_z = np.interp(own_stations, self.track.s, self.track.z)
+                peer_z = np.interp(peer_stations, self.track.s, self.track.z)
+                return float(np.min(np.abs(own_z-peer_z)))
+        return racing_incident.swept_gap(own_start[:3], own_end[:3], peer_start[:3], peer_end[:3])
 
     def evidence(self):
         return dict(min_peer_clearance_m=self.gaps,

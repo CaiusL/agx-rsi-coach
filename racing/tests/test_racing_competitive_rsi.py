@@ -160,6 +160,63 @@ class CompetitiveRSITests(unittest.TestCase):
             racing_experiment.observe(self.state, focus)
         self.state['A']['last'] = focus
 
+    def test_authoring_forms_share_an_effective_driver_and_retry_reuses_evaluation(self):
+        plan = self.plan('braking', 'crossover', 'dry', ['brake_capacity'])
+        self.seed_parent(self.base, 'contract', plan)
+        methods = {'brake_capacity': 'def brake_capacity(self):\n    return 6.0'}
+        parent = racing_experiment.champion(self.state)
+        _, packet, _, _ = racing_experiment.implementation_context(parent, plan, [])
+        example = json.loads(json.dumps(packet['artifact_contract']['example']))
+        self.assertEqual(set(example['methods']), set(methods))
+        source = {'methods': methods}
+        wrapped = {'object': source, 'name': parent['strategy']['name'], 'notes': 'fixture metadata',
+                   'references': ['source:Driver.brake_capacity']}
+        cfg = SimpleNamespace(omlx_model='fixture', omlx_url='http://fixture.invalid', omlx_key='')
+        with patch.object(racing_experiment, 'chat_json', side_effect=[plan, wrapped, source]), \
+             patch.object(racing_validation, 'performance', return_value={
+                 'status': 'functional_failure', 'reason': 'fixture invalid control'}) as simulate:
+            self.assertFalse(loop.manual_improve(cfg, 'racing', self.state, None))
+            self.assertFalse(loop.manual_improve(cfg, 'racing', self.state, None))
+        first, retry = racing_experiment.data(self.state)['experiments'].values()
+        self.assertEqual(first['rejection_category'], 'functional_in_simulation')
+        self.assertEqual(first['artifact']['notes'], 'fixture metadata')
+        self.assertEqual(first['artifact']['references'], wrapped['references'])
+        self.assertEqual(retry['reused_experiment_id'], first['id'])
+        self.assertEqual(retry['bundle_sha256'], first['bundle_sha256'])
+        simulate.assert_called_once()
+        canonical = racing_strategy.apply(parent, plan, {**source, 'name': 'Canonical strategy'})
+        blank = racing_strategy.apply(parent, plan, {**source, 'name': ' '})
+        missing = racing_strategy.apply(parent, plan, source)
+        self.assertEqual(canonical['strategy']['name'], 'Canonical strategy')
+        self.assertEqual(canonical['code'], missing['code'])
+        self.assertEqual(blank, missing)
+        self.assertNotEqual(missing['strategy']['name'], parent['strategy']['name'])
+
+    def test_worker_distinguishes_parse_contract_and_budget_failures(self):
+        plan = self.plan('braking', 'crossover', 'dry', ['brake_capacity'])
+        self.seed_parent(self.base, 'invalid-contract', plan)
+        methods = {'brake_capacity': 'def brake_capacity(self):\n    return 6.0'}
+        oversized = {'brake_capacity': 'def brake_capacity(self):\n    extra = '
+                     + repr('x' * (256 * 1024)) + '\n    return 6.0'}
+        cfg = SimpleNamespace(omlx_model='fixture', omlx_url='http://fixture.invalid', omlx_key='')
+        cases = [
+            (omlx.OmlxMalformedJsonError('invalid JSON'), 'parse', 'invalid JSON'),
+            ({'object': {'methods': methods}, 'methods': {}}, 'contract', 'Conflicting'),
+            ({'methods': {**methods, 'lane': 'def lane(self):\n    pass'}}, 'contract', 'unexpected'),
+            ({'methods': methods, 'integration_steps': []}, 'contract', 'Unknown implementation'),
+            ({'methods': oversized}, 'package_budget', 'Oversized racing driver'),
+        ]
+        for response, category, detail in cases:
+            with self.subTest(category=category, detail=detail), \
+                 patch.object(racing_experiment, 'chat_json', side_effect=[plan, response]), \
+                 patch.object(racing_validation, 'performance') as simulate:
+                state = copy.deepcopy(self.state)
+                self.assertFalse(loop.manual_improve(cfg, 'racing', state, None))
+                row, = racing_experiment.data(state)['experiments'].values()
+                self.assertEqual(row['rejection_category'], category, row['lesson'])
+                self.assertIn(detail, row['lesson'])
+                simulate.assert_not_called()
+
     def observe_trial(self, draft, tag, plan, elapsed, *, laps=4):
         for trial in range(2):
             focus = self.official(draft, f'{tag}-trial-{trial}', elapsed + trial, laps=laps,
@@ -237,6 +294,8 @@ class CompetitiveRSITests(unittest.TestCase):
             'methods': {'brake_capacity': 'def brake_capacity(self):\n    return 6.'}},
             evaluation={'status': 'investigate', 'cases': [after]})
         self.assertIsNone(racing_experiment.automatic_issue(self.state, draft, 5))
+        self.assertIsNone(racing_experiment.automatic_issue(self.state, draft, None))
+        self.assertIn('remaining UTC upload quota', racing_experiment.automatic_issue(self.state, draft, 0))
         self.observe_trial(draft, 'official-improvement', plan, 510)
         self.assertEqual(row['verdict'], 'confirmed_improvement')
         self.assertIn('conflicts', row['evaluator_disagreement'])
@@ -352,7 +411,8 @@ class CompetitiveRSITests(unittest.TestCase):
         self.seed_parent(self.base, 'official-regression', plan)
         draft, row = self.select_trial(plan, {'name': 'misleading model gain',
             'methods': {'tracking_error': 'def tracking_error(self):\n    return .1'}},
-            evaluation={'status': 'measured', 'cases': [{'before': {'clean': True, 'completed_laps': 4,
+            evaluation={'status': 'measured', 'cases': [{'phase': 'race', 'comparison_status': 'measured_gain',
+                'before': {'clean': True, 'completed_laps': 4,
                 'elapsed_s': 550, 'end': 'finished'}, 'after': {'clean': True, 'completed_laps': 4,
                 'elapsed_s': 522, 'end': 'finished'}}]})
         self.assertEqual(row['verdict'], 'locally_promising')
@@ -444,7 +504,7 @@ class CompetitiveRSITests(unittest.TestCase):
                 self.assertTrue(loop.note_upload(client.api_key, limit=5))
             package = Path(self.base['release_files']['archive']).read_bytes()
             accepted, reason = loop.upload(client, 'racing', 'fixture', self.base['strategy'], self.base['code'],
-                archive=package, expected_sha=self.base['release_files']['bundle_sha256'])
+                archive=package, expected_sha=self.base['release_files']['bundle_sha256'], quota_limit=5)
         self.assertIsNone(accepted)
         self.assertIn('quota', reason)
         client.post_zip.assert_not_called()

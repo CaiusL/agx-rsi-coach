@@ -11,7 +11,29 @@ def played_identity(game, focus):
             and trace.get('match_id') == focus.get('match_id') and trace.get('seat') == focus.get('seat')
             and type(focus.get('seat')) is int and isinstance(version, str) and version
             and isinstance(source, str) and re.fullmatch(r'[a-f0-9]{64}', source)):
-        return {'version_id': version, 'bundle_sha256': source, 'source': 'verified_own_seat'}
+        return {'version_id': version, 'bundle_sha256': source, 'source': 'verified_own_seat',
+                **{field: focus[field] for field in ('account_id', 'agent_id') if focus.get(field)}}
+    return None
+
+
+def matches_publication(played, publication):
+    """Match an authenticated own-seat export to an admitted version on its destination."""
+    fields = ('account_id', 'version_id', 'bundle_sha256')
+    return (all(publication.get(field) and played.get(field) == publication[field] for field in fields)
+            and (not played.get('agent_id') or not publication.get('agent_id')
+                 or played['agent_id'] == publication['agent_id']))
+
+
+def publication_identity(attempt):
+    activation = attempt.get('activation_response') or {}
+    version = attempt.get('admitted_version_id')
+    digest = attempt.get('bundle_sha256')
+    if (attempt.get('stage') == 'published' and version and digest
+            and digest == attempt.get('remote_bundle_sha256') and version == activation.get('version_id')
+            and attempt.get('agent_id') and attempt.get('account_id')):
+        return {'version_id': version, 'bundle_sha256': digest, 'agent_id': attempt['agent_id'],
+                'account_id': attempt['account_id'], 'activated_at': attempt.get('confirmed_at'),
+                'submission_id': attempt.get('submission_id')}
     return None
 
 

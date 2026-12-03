@@ -317,13 +317,13 @@ def challenge_report(package, output, *, fixture_book=None):
     return report
 
 
-def plan_preservation_identity(archive):
+def plan_preservation_identity(archive, *, study=None):
     """Identify the candidate ZIP and deterministic preservation replay inputs."""
     from coach import fps_ct_hold_baseline, fps_plan
 
-    candidate_identity = fps_plan.verify(archive)
+    candidate_identity = fps_plan.verify(archive, study=study)
     candidate = Package(archive)
-    reference = fps_plan.plan_reference(schema=candidate_identity['schema'])
+    reference = fps_plan.plan_reference(schema=candidate_identity['schema'], study=study)
     fixture_book = fps_preservation_plan.BOOK
     mesh_hashes = {}
     for record in fps_engine_maps.maps():
@@ -358,12 +358,12 @@ def plan_preservation_identity(archive):
             'fixture_inputs': common}
 
 
-def plan_preservation(archive, output):
+def plan_preservation(archive, output, *, study=None):
     """Compare each fixed route and challenge for an exact plan-only package."""
     from coach import fps_ct_hold_baseline, fps_plan
 
-    identity = plan_preservation_identity(archive)
-    baseline = Package(fps_plan.plan_reference(schema=identity['candidate']['schema']).bundle)
+    identity = plan_preservation_identity(archive, study=study)
+    baseline = Package(fps_plan.plan_reference(schema=identity['candidate']['schema'], study=study).bundle)
     # Both executions use the same fixture strategy and verified runtime bytes.
     # Memoize the measurements by those inputs, independently of the submitted plans.
     common = identity['fixture_inputs']

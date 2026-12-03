@@ -42,7 +42,8 @@ def sync(state, game, summaries):
         mid = summary.get('match_id')
         if not mid or summary.get('status') != 'succeeded': continue
         row = dict(ledger.get(mid) or {})
-        for key in ('match_id','status','created_at','finished_at','seat','team','rank','seat_score','round_wins'):
+        for key in ('match_id','status','created_at','finished_at','seat','team','rank','seat_score','round_wins',
+                    'account_id','agent_id'):
             if summary.get(key) is not None: row[key] = summary[key]
         if summary.get('played_package'):
             row['played_package'] = summary['played_package']
@@ -73,7 +74,7 @@ def eligible(match):
             and match.get('rated') is not False and match.get('mode') in (None,'ranked'))
 
 
-def bootstrap(state, game, folder, slots=('A','B')):
+def bootstrap(state, game, folder, slots=('A','B'), *, account=None, include_legacy=True):
     if (state.get('loss_streak_info') or {}).get('schema') == SCHEMA: return False
     summaries = []
     for history in state.get('history') or []:
@@ -83,6 +84,9 @@ def bootstrap(state, game, folder, slots=('A','B')):
         try: record = json.loads(path.read_text())
         except (OSError,ValueError): continue
         if record.get('slot') not in (None,*slots): continue
+        owner = record.get('outcome_account')
+        if account is not None and owner != account and (owner or not include_legacy):
+            continue
         match, result = record.get('match') or {}, record.get('result') or {}
         if match and not eligible(match): continue
         summaries.append(result)

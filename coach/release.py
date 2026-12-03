@@ -12,6 +12,35 @@ from coach import series
 STORE=ROOT/'state/releases'
 
 
+def register_archive(source, *, store=None):
+    """Copy a verified manual ZIP into state/releases/by-sha256/<sha256>.zip."""
+    path = Path(source).expanduser()
+    if not path.is_file():
+        raise ValueError(f'Archive not found: {path}')
+    blob = path.read_bytes()
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob)) as bundle:
+            if not bundle.namelist():
+                raise ValueError('Archive contains no entries')
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f'Not a valid ZIP archive: {path}') from exc
+    digest = hashlib.sha256(blob).hexdigest()
+    root = STORE if store is None else Path(store)
+    target = root / 'by-sha256' / f'{digest}.zip'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    created = True
+    if target.exists():
+        if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+            created = False
+        else:
+            raise ValueError(f'Existing archive at {target} does not match its SHA-256 filename')
+    if created:
+        temp = target.with_suffix('.zip.tmp')
+        temp.write_bytes(blob)
+        temp.replace(target)
+    return {'bundle_sha256': digest, 'bytes': len(blob), 'archive': str(target), 'created': created}
+
+
 def register_published_racing(state, draft, bundle_sha256):
     """Register the exact confirmed racing bundle for later played-version lookup."""
     reviewed = {**draft, 'ready': True}
@@ -36,7 +65,7 @@ def prepare(game,state,draft,*,archive=None):
     if game=='fps':
         from coach import fps_plan_workflow
     if game=='fps' and fps_plan_workflow.is_plan(draft):
-        blob,_=fps_plan_workflow.scope(draft,archive)
+        blob,_=fps_plan_workflow.scope(draft,archive,state=state)
     elif game == 'racing' and archive is not None:
         blob = archive
     else:
