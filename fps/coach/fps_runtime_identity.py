@@ -3,7 +3,7 @@
 from functools import lru_cache
 import json
 
-from coach import fps_foundation, fps_plan, fps_plan_workflow, outcomes, series
+from coach import fps_foundation, fps_live_budget, fps_plan, fps_plan_workflow, monitor_accounts, outcomes, series
 
 
 @lru_cache(maxsize=8)
@@ -59,25 +59,26 @@ def latest_activation(state, store, agent):
     return current
 
 
-def _monitored_runtime(state, package):
-    latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
-    if not (latest.get('version_id') and latest.get('bundle_sha256') and package):
+def _monitored_runtime(state, focus):
+    package = series.played_identity('fps', focus)
+    faults = (focus.get('training') or {}).get('counts') or {}
+    if (not package or focus.get('status') != 'succeeded'
+            or any(faults.get(key) for key in ('fault_calls', 'empty_active_actions'))
+            or monitor_accounts.baseline_issue(state, 'fps', package)
+            or fps_live_budget._verified_release_trace(focus) is None):
         return None
-    if not (series.matches_publication(package, latest)
-            and package.get('version_id') == latest['version_id']):
-        return None
-    schema = None
-    for path in fps_plan_workflow._find_archives_by_sha256(latest['bundle_sha256'], state=state):
+    baseline = monitor_accounts.baseline(state, 'fps')
+    for path in fps_plan_workflow.monitored_archives(state, focus):
         try:
-            blob = path.read_bytes()
-            if fps_plan._sha(blob) == latest['bundle_sha256']:
-                members = fps_plan._members(blob, None)
-                schema = fps_plan._schema(fps_plan._literal_book(members['strategy.py']))
-                break
+            reference = fps_plan.played_research_reference(
+                path.read_bytes(), version_id=package['version_id'], bundle_sha256=package['bundle_sha256'],
+                match_id=focus['match_id'], contract_id=baseline.get('contract_id'),
+                protected_sha256=baseline.get('protected_sha256'))
         except (OSError, ValueError, KeyError, TypeError, SyntaxError):
             continue
-    return {'version_id': latest['version_id'], 'bundle_sha256': latest['bundle_sha256'],
-            'schema': schema, 'source': 'monitored_played'}
+        return {'version_id': package['version_id'], 'bundle_sha256': package['bundle_sha256'],
+                'schema': reference.identity['schema'], 'source': 'monitored_played'}
+    return None
 
 
 def view(state, latest, store):
@@ -94,7 +95,7 @@ def view(state, latest, store):
         historical = next((row for row in state.get('match_outcomes', [])
                            if row.get('match_id') == latest['match_id'] and row.get('seat') == latest.get('seat')), {})
         package = historical.get('played_package')
-    protected = _monitored_runtime(state, package) if 'fps_monitor_upload' in state else None
+    protected = _monitored_runtime(state, latest) if 'fps_monitor_upload' in state else None
     if protected is None and pin:
         protected = {'version_id': pin['agx_version_id'], 'bundle_sha256': pin['bundle_sha256'],
                      'schema': pin.get('plan_schema'), 'target_round_at': pin.get('target_round_at')}

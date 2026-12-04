@@ -37,6 +37,8 @@ ADAPTER = ROOT / 'racing/runtime/condition_policy.py'
 ADAPTER_MARKER = '\n# COMP trusted condition policy\n'
 LEGACY_ADAPTER_SHA256 = frozenset({
     '84dded6ef837bf3eaa253da4a1913908c65cbf73c457b6b35bc69e42e7647b3e',
+    '48fd7747d5741554cb106694d2251b9ffceac559ec78efd7972a38074547f40f',
+    'be856ba990d158e8935971d028c85d4b252286ac9476417aff084bc303c4af03',
 })
 MATRIX = tuple((track, weather) for track in racing_coverage.TRACKS for weather in racing_coverage.PROFILES)
 
@@ -62,16 +64,37 @@ def available_methods(code):
 def dispatcher(wrapper):
     base, marker, archived = wrapper.partition(ADAPTER_MARKER)
     source = ADAPTER.read_text()
-    if marker:
-        if archived == source:
+    if not marker:
+        # Older compacted packages lost the marker comment. Find the existing
+        # adapter by its top-level binding before considering an append.
+        roots = ast.parse(wrapper).body
+        bindings = [node for node in roots if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == '_rsi_base_act'
+            for targets in node.targets for target in ast.walk(targets))]
+        if len(bindings) > 1:
+            raise ValueError('Archived dispatcher contains multiple condition adapters')
+        if bindings:
+            lines = wrapper.splitlines(keepends=True)
+            start = bindings[0].lineno - 1
+            base, archived = ''.join(lines[:start]), ''.join(lines[start:])
+    if marker or archived:
+        compact = racing_driver.compact_source(archived)
+        if archived == source or compact == racing_driver.compact_source(source):
             return wrapper
-        if hashlib.sha256(archived.encode()).hexdigest() in LEGACY_ADAPTER_SHA256:
+        if any(hashlib.sha256(text.encode()).hexdigest() in LEGACY_ADAPTER_SHA256 for text in (archived, compact)):
             return base.rstrip() + ADAPTER_MARKER + source
         raise ValueError('Archived weather adapter differs from the current trusted adapter')
     names = {node.name for node in ast.parse(base).body if isinstance(node, ast.FunctionDef)}
     if not {'_apply', 'init', 'act', 'select_track'} <= names:
         raise ValueError('This archived dispatcher requires an operator-reviewed weather adapter')
     return base.rstrip() + ADAPTER_MARKER + source
+
+
+def compact_dispatcher(wrapper):
+    base, marker, adapter = wrapper.partition(ADAPTER_MARKER)
+    if not marker:
+        return racing_driver.compact_source(wrapper)
+    return racing_driver.compact_source(base).rstrip() + marker + racing_driver.compact_source(adapter)
 
 
 def _written_attribute(node):
@@ -292,14 +315,15 @@ def _apply_extensions(parent, source, plan, artifact):
     if supplied['helpers']:
         tree = ast.parse(source)
         driver = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Driver')
+        lines = source.splitlines(keepends=True)
+        indent = racing_driver.indentation(lines[driver.body[0].lineno - 1])
         helpers = []
         for name, text in supplied['helpers'].items():
             parts = ast.parse(textwrap.dedent(text)).body
             if len(parts) != 1 or getattr(parts[0], 'name', None) != name or name not in refs:
                 raise ValueError(f'Expected one referenced Driver helper named {name}')
             _extension_function(parts[0], method=True)
-            helpers.append(textwrap.indent(ast.unparse(parts[0]), '    '))
-        lines = source.splitlines(keepends=True)
+            helpers.append(textwrap.indent(ast.unparse(parts[0]), indent))
         lines[driver.end_lineno:driver.end_lineno] = ['\n' + '\n\n'.join(helpers) + '\n']
         source = ''.join(lines)
     imports = ''.join(f'import {name}\n' for name in declared['modules'])
@@ -361,16 +385,24 @@ def apply(parent, plan, artifact):
     if book == parent['strategy'] and source == racing_driver.unpack(parent['code'])[1]:
         raise ValueError('The proposed strategies have the same effective source and parameters')
     code = racing_driver.snapshot(wrapper, source, racing_profiles.profiles(parent['code']),
-                                  modules=modules, pace_imports=pace_imports)
+                                  modules=modules, pace_imports=pace_imports,
+                                  extra_weights=racing_driver.package_extra_weights(parent['code']))
     candidate = {'strategy': book, 'code': code}
-    name = artifact.get('name')
-    name = name[:48] if isinstance(name, str) else ''
+    raw_name = artifact.get('name')
+    base = raw_name.strip()[:48] if isinstance(raw_name, str) else ''
     parent_name = (parent['strategy'].get('name') or '').strip().casefold()
-    if not name.strip() or name.strip().casefold() == parent_name:
+    if not base:
         digest = functional_identity(candidate)
         name = f'Racing {digest[:16]}'
         if name.casefold() == parent_name:
             name = f'Racing {digest[:24]}'
+    elif base.casefold() == parent_name:
+        digest = functional_identity(candidate)
+        name = f'{base[:39]}-{digest[:8]}'
+        if name.casefold() == parent_name:
+            name = f'Racing {digest[:16]}'
+    else:
+        name = base
     book.update(name=name, thesis=plan['hypothesis'][:600])
     return candidate
 
@@ -385,7 +417,9 @@ def package_changes(parent_blob, candidate_blob, parent, candidate, plan, artifa
         files = before.namelist(), after.namelist()
         if len(set(files[0])) != len(files[0]) or len(set(files[1])) != len(files[1]):
             raise ValueError('Duplicate package entries')
-        allowed = {'agent.py', 'formula_driver.py', 'formula_pace.py', 'strategy.py', 'design.json'}
+        allowed = {'agent.py', 'formula_driver.py', 'strategy.py', 'design.json'}
+        if 'formula_pace.py' not in racing_driver.package_support(parent['code'])[0]:
+            allowed.add('formula_pace.py')
         new_modules = {f'{name}.py' for row in (steps or [{'plan': plan}]) for name in row['plan'].get('modules', [])}
         expected_modules = racing_driver.package_support(expected['code'])[0]
         for name in new_modules:
@@ -456,5 +490,8 @@ def functional_identity(candidate, *, legacy=False):
         modules, pace_imports = racing_driver.package_support(candidate['code'])
         if modules or pace_imports:
             parts.append([{name: source_key(body) for name, body in modules.items()}, pace_imports])
+        extra_weights = racing_driver.package_extra_weights(candidate['code'])
+        if extra_weights:
+            parts.append({name: hashlib.sha256(data).hexdigest() for name, data in sorted(extra_weights.items())})
     key = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()

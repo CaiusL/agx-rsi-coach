@@ -145,7 +145,8 @@ def view(states,activity,pending,coach_pid,now=None,research=None,cfg=None):
         elif continuous and session.get('enabled') and not pinned:
             hold=_research_hold(cfg,game,state) if cfg is not None else None
             if hold:
-                row.update(state=hold['state'],reason=hold['reason'])
+                row.update(state=hold['state'],reason=hold['reason'],
+                           **({'not_before_at': hold['not_before_at']} if hold.get('not_before_at') else {}))
             elif cfg is None and row['plan'] and row['plan']['status'] in ('waiting_evidence','waiting_result'):
                 row.update(state=row['plan']['status'],reason=row['plan']['reason'] or 'Planned work is complete; waiting for new evidence.')
             else:

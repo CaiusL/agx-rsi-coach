@@ -135,8 +135,31 @@ def replay(folder, raw):
     }
 
 
+def _played_archive(state, focus, store):
+    from coach import series
+    bundles = list(series.played_bundles(state, 'racing', focus, store / 'releases'))
+    if bundles:
+        if len({m['bundle_sha256'] for _, m in bundles}) != 1:
+            raise ValueError('No unique immutable archive matches the verified played version.')
+        return bundles[0]
+    source_hash = (focus.get('training') or {}).get('source_hash')
+    if isinstance(source_hash, str) and len(source_hash) == 64:
+        candidates = (store / 'releases/by-sha256' / f'{source_hash}.zip',
+                      *sorted((store / 'experiments/racing').rglob('*.zip')))
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                with path.open('rb') as handle:
+                    if hashlib.file_digest(handle, 'sha256').hexdigest() == source_hash:
+                        return path.resolve(), {'bundle_sha256': source_hash}
+            except OSError:
+                continue
+    raise ValueError('No unique immutable archive matches the verified played version.')
+
+
 def _measure(state, focus, store):
-    from coach import series, training
+    from coach import training
     from coach.fps_context import book_key
     import ast
 
@@ -144,10 +167,7 @@ def _measure(state, focus, store):
     binding = {'schema': SCHEMA, 'match_id': focus['match_id'], 'seat': focus['seat'],
                'trace_sha256': trace['sha256']}
     try:
-        bundles = list(series.played_bundles(state, 'racing', focus, store/'releases'))
-        if not bundles or len({m['bundle_sha256'] for _, m in bundles}) != 1:
-            raise ValueError('No unique immutable archive matches the verified played version.')
-        archive, meta = bundles[0]
+        archive, meta = _played_archive(state, focus, store)
         blob = archive.read_bytes()
         if hashlib.sha256(blob).hexdigest() != meta['bundle_sha256']:
             raise ValueError('The matched archive changed before replay.')
@@ -162,16 +182,19 @@ def _measure(state, focus, store):
             with zipfile.ZipFile(io.BytesIO(blob)) as bundle:
                 driver = bundle.read('formula_driver.py')
                 if 'formula_pace.py' in bundle.namelist():
-                    from coach import racing_driver
                     source = meta.get('racing_source')
-                    _, unified = racing_driver.unpack(source)
-                    files = racing_driver.packaged_sources(unified, code=source)
-                    packaged = {name for name in bundle.namelist()
-                                if name.endswith('.py') and name not in ('agent.py', 'strategy.py')}
-                    if set(files) != packaged or any(
-                            bundle.read(name) != source.encode() for name, source in files.items()):
-                        raise ValueError('The packaged driver modules differ from the editable source.')
-                    driver = unified.encode()
+                    if source:
+                        from coach import racing_driver
+                        _, unified = racing_driver.unpack(source)
+                        files = racing_driver.packaged_sources(unified, code=source)
+                        packaged = {name for name in bundle.namelist()
+                                    if name.endswith('.py') and name not in ('agent.py', 'strategy.py')}
+                        if set(files) != packaged or any(
+                                bundle.read(name) != source.encode() for name, source in files.items()):
+                            raise ValueError('The packaged driver modules differ from the editable source.')
+                        driver = unified.encode()
+                    else:
+                        driver = driver + bundle.read('formula_pace.py')
                 tree = ast.parse(bundle.read('strategy.py').decode())
                 book = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
                             and any(isinstance(t, ast.Name) and t.id == 'STRATEGY' for t in node.targets))

@@ -44,17 +44,19 @@ def job(store):return read(Path(store)/'research/job.json')
 
 
 def evidence_version(state):
+    from coach import monitor_accounts
+
     focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
     trace=focus.get('training') or {};public=focus.get('public_analysis') or {}
     result=[focus.get('match_id'),trace.get('status'),trace.get('sha256'),public.get('status'),public.get('schema')]
     if 'fps_monitor_upload' in state:
-        from coach import monitor_accounts, fps_plan_workflow
-        result.extend([(state['fps_monitor_upload'] or {}).get('latest'), monitor_accounts.baseline_issue(state, 'fps'),
+        from coach import fps_plan_workflow
+        result.extend([monitor_accounts.baseline(state, 'fps'), monitor_accounts.baseline_issue(state, 'fps'),
                        fps_plan_workflow.archive_dependency(state, focus)])
     if 'racing_monitor_upload' in state:
         from coach import racing_experiment
         parent, issue = racing_experiment.research_parent(state, focus)
-        result.extend([(state['racing_monitor_upload'] or {}).get('latest'), issue,
+        result.extend([monitor_accounts.baseline(state, 'racing'), issue,
                        parent.get('bundle_sha256')])
     if 'stops' in ((state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('strategy') or {}):
         from coach import loop,racing_evaluation,racing_execution
@@ -97,7 +99,7 @@ def result_context(state,game):
     planning['validation_policy']=validation_policy.view(game)
     if f'{game}_monitor_upload' in state:
         from coach import monitor_accounts
-        planning['monitored_upload'] = (state.get(f'{game}_monitor_upload') or {}).get('latest')
+        planning['monitored_upload'] = monitor_accounts.baseline(state, game)
         planning['monitored_upload_issue'] = monitor_accounts.baseline_issue(state, game)
     if game=='fps':
         from coach.fps_workflow import navigation_base_identity
@@ -208,6 +210,7 @@ def sync(store):
     for game in ('fps','racing'):
         state=loop.load_state(game)
         changed=enable(state,game=game)
+        changed=monitor_accounts.recover_retryable_wait(state, game) or changed
         research = state.get('research') or {}
         if research.get('status') == 'running' and (
                 registry.get('id') != research.get('job_id')
@@ -309,6 +312,7 @@ def collect(store):
             if 'improvement_plan' in checkpoint:
                 state['improvement_plan'] = checkpoint['improvement_plan']
     if not stale:
+        retry_at_override = None
         elapsed=result.get('seconds',0);session['model_work_seconds']=round(session.get('model_work_seconds',0)+elapsed,2)
         session['cycle_durations_seconds']=(session.get('cycle_durations_seconds',[])+[elapsed])[-12:]
         session['last_cycle_finished_at']=research['last_finished_at']
@@ -386,7 +390,10 @@ def collect(store):
                 if sessions.stage(session) in ('improve', 'stalled'):
                     session['status'] = 'research_retained'
                 research['candidate_scope'] = 'local_review'
-            elif not changed_context:session['no_progress']=session.get('no_progress',0)+1
+            monitor_retry = (game == 'fps' and not accepted and not local_trial
+                             and fps_plan_workflow.is_monitor_retry_plan(output.get('fps_planning')))
+            if not accepted and not local_trial and not monitor_retry and not changed_context:
+                session['no_progress']=session.get('no_progress',0)+1
             if output.get('manual_result') and (not changed_context or accepted):state['manual_result']=output['manual_result']
             # Accepted metadata reviews do not require a new artifact identity.
             if not changed_context and candidate.get('id')==current.get('working_id'):
@@ -399,6 +406,17 @@ def collect(store):
             research.pop('context_block', None)
             research.pop('waiting_evidence_version',None)
             delay=30 if accepted or local_trial else 0 if changed_context else min(600,60*2**min(session.get('no_progress',0),3))
+            if monitor_retry:
+                active_monitor = None if changed_context else monitor_accounts.retryable_issue(state, game)
+                if active_monitor is None:
+                    delay = 0
+                    research.pop('monitor_retry_wait', None)
+                else:
+                    retry_at_override = active_monitor.get('retry_at')
+                    delay = 60
+                    research['monitor_retry_wait'] = True
+            else:
+                research.pop('monitor_retry_wait', None)
             plan = state.get('improvement_plan') or {}
             if game=='racing' and not accepted and not changed_context and not racing_experiment.ready(state):
                 from coach import improvement_plan, racing_damage_probe, racing_ghost_tasks
@@ -424,10 +442,12 @@ def collect(store):
                 if improvement_plan.current(state.get('improvement_plan')):
                     delay=0
         elif result.get('status')=='yielded':
+            research.pop('monitor_retry_wait', None)
             research['last_error']=None
             research['yield_reason']=result.get('reason')
             delay=30
         elif result.get('status') == 'prompt_budget':
+            research.pop('monitor_retry_wait', None)
             if changed_context:
                 research.pop('prompt_budget_block', None)
                 research.update(last_status='context_changed', last_error=None)
@@ -436,6 +456,7 @@ def collect(store):
                 research['prompt_budget_block'] = result['block']
             delay = 0
         elif result.get('status') == 'context_retrieval':
+            research.pop('monitor_retry_wait', None)
             if changed_context:
                 research.pop('context_recovery', None)
                 research.pop('context_block', None)
@@ -444,30 +465,43 @@ def collect(store):
             else:
                 delay = recover_racing_context(state, result)
         elif result.get('status')=='waiting_evidence':
+            active_monitor = None if changed_context else monitor_accounts.retryable_issue(state, game)
             if changed_context:
                 # Latest-only retention may remove an old job's trace while
                 # the current match has complete evidence. Its wait is obsolete.
                 research.update(last_status='context_changed',last_error=None)
                 research.pop('waiting_evidence_version',None)
+                research.pop('monitor_retry_wait', None)
                 delay=0
+            elif active_monitor is not None:
+                research['last_error']=active_monitor['reason'][:1000]
+                research['waiting_evidence_version']=evidence_version(read(folder/'input.json'))
+                research['monitor_retry_wait']=True
+                retry_at_override=active_monitor.get('retry_at')
+                delay=60
             else:
                 research['last_error']=str(result.get('error') or 'Waiting for verified evidence')[:1000]
                 research['waiting_evidence_version']=evidence_version(read(folder/'input.json'))
+                research.pop('monitor_retry_wait', None)
                 delay=30
         else:
+            research.pop('monitor_retry_wait', None)
             research['last_error']=str(result.get('error') or 'Research result unavailable')[:1000]
             research['infrastructure_errors']=research.get('infrastructure_errors',0)+1
             delay=min(300,30*2**min(research['infrastructure_errors']-1,4))
-        research['retry_at']=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat() if delay is not None else None
+        research['retry_at']=(retry_at_override if retry_at_override is not None else
+                              (datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat() if delay is not None else None)
         if result.get('status') == 'prompt_budget':
             research['status'] = 'blocked_prompt_budget' if not changed_context else 'queued'
         elif result.get('status') == 'context_retrieval':
             research.pop('prompt_budget_block', None)
         else:
             research.pop('prompt_budget_block', None)
-            research['status']=('queued' if result.get('status') in ('completed','yielded') or
-                            (changed_context and result.get('status')=='waiting_evidence') else
-                            'waiting_evidence' if result.get('status')=='waiting_evidence' else 'retrying')
+            research['status']=('queued' if (result.get('status') in ('completed','yielded')
+                                             and not research.get('monitor_retry_wait'))
+                            or (changed_context and result.get('status')=='waiting_evidence') else
+                            'waiting_evidence' if result.get('status')=='waiting_evidence'
+                            or research.get('monitor_retry_wait') else 'retrying')
     loop.save_state(game,state)
     current.update(status='merged',result_status=result.get('status'),stale=stale,
                    changed_context=changed_context,finished_at=research['last_finished_at'])
@@ -480,9 +514,12 @@ def collect(store):
 
 
 def eligible(state,now=None,game=None,*,expedited_repair=False):
+    from coach import monitor_accounts
     from coach.round_control import reservation
     session=state.get('session') or {};now=now or datetime.now(timezone.utc)
     if not session.get('enabled') or not session.get('continuous_work') or reservation(state,now):return False
+    if game and monitor_accounts.retryable_issue(state, game):
+        return False
     if game == 'fps' and session.get('evidence_poll_error'):
         return False
     focus=(state.get('B' if state.get('phase')=='play_B' else 'A') or {}).get('last') or {}
@@ -628,6 +665,10 @@ def _cached_deferral(cfg,game,state):
 
 def research_hold(cfg, game, state):
     """Read-only scheduler disposition, also used by the dashboard."""
+    from coach import monitor_accounts
+    if monitor_issue := monitor_accounts.retryable_issue(state, game):
+        return {'state': 'waiting_evidence', 'reason': monitor_issue['reason'],
+                'not_before_at': monitor_issue.get('retry_at')}
     if game == 'racing' and 'racing_monitor_upload' in state:
         from coach import racing_experiment
         _, issue = racing_experiment.research_parent(state)

@@ -720,10 +720,10 @@ def evaluate(reference_archive: bytes, candidate_archive: bytes, *, lever: str, 
     score["rotation_guard_failures"] = guard_failures
     objective_losses = score.get("lost_completions", []) + score.get("lost_defuses_after_setup", [])
     local_gain = fps_plan_metrics.gain(score)
+    score['opponent_free_objective_gain'] = local_gain
     if encounter_rows is not None:
         encounter = fps_opening_encounter.summarize(encounter_rows)
         result['opening_survival'] = encounter
-        score['opponent_free_objective_gain'] = local_gain
         score['opening_survival'] = {key: encounter[key] for key in ('status', 'cohorts', 'gain')}
         score['evidence_levels']['L4_contextual'] = ('paired synthetic first-contact probes' if encounter['status'] == 'measured'
                                                      else 'unmeasured opening-survival claim')

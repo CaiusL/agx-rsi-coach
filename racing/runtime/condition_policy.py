@@ -28,9 +28,11 @@ def _rsi_updates(d,k,p):
  for x in ks:d.ctrl[x]=ov.get(x,df[x])
  if 'stops' in ks:d.ctrl['wet_stops']=list(d.ctrl['stops'])
 def act(o):
+ global _driver,_track_id
  try:k=_track_id if _driver is not None else select_track(o)
  except (ValueError,TypeError,KeyError,AttributeError):return _rsi_base_act(o)
  p=_rsi_weather(o)
+ if k and k not in _drivers and '_load_main' in globals():_driver,_track_id=_load_main(k),k
  if k in _drivers:
   d,pt=_drivers[k],o.get('phase_tick')
   d._rsi_launch=o.get('phase')=='race' and type(pt) is int and 0<=pt<900

@@ -205,11 +205,12 @@ def tick(cfg: Config, game: str) -> str:
     state = load_state(game)
     monitor = monitor_accounts.read(STATE, game)
     client = Agx(cfg.base_url, key_a)
-    if (_CONTINUOUS_RUNTIME or monitor.get('account')) and monitor_accounts.refresh(
+    if (_CONTINUOUS_RUNTIME or monitor.get('account') or f'{game}_monitor_upload' in state) and monitor_accounts.refresh(
             state, client, game, GAMES[game]['competition_id']):
         state['outcome_account'] = _ident(key_a)
         if monitor_id := monitor.get('state_id'):
             state[f'{game}_monitor_id'] = monitor_id
+        monitor_accounts.recover_retryable_wait(state, game)
         save_state(game, state)
     if upload_control.monitoring_only():
         with upload_control.publication_cycle(read_only=True):
@@ -818,6 +819,9 @@ def session_step(cfg, game, state, client):
         return f'Automatic upload waiting for {matches_remaining} more completed match(es).'
     if cadence_poll and stage in ('settling', 'upload') and session.get('continuous_work'):
         continuous.freeze(state, now, game=game)
+    if stage in ('improve', 'stalled') and monitor_accounts.recover_retryable_wait(state, game, now=now):
+        stage = sessions.stage(session, now)
+        save_state(game, state)
     if game == 'racing' and stage in ('improve', 'stalled'):
         planning = state.get('racing_planning') or {}
         if planning.get('decision') in ('need_evidence', 'no_change'):
@@ -832,6 +836,10 @@ def session_step(cfg, game, state, client):
         from coach import fps_plan_workflow
         if poll_error is not None:
             return _session_infrastructure_retry(game, state, poll_error, evidence_poll=True)
+        if stage == 'improve' and (monitor_issue := monitor_accounts.retryable_issue(state, 'fps')):
+            session['status'] = 'waiting_evidence'
+            save_state(game, state)
+            return 'FPS research waiting_evidence: ' + monitor_issue['reason']
         if session.get('status') == fps_plan_workflow.WIN_HOLD:
             session['status'] = 'improving'
         plan=state.get('fps_planning') or {}
@@ -969,6 +977,13 @@ def session_step(cfg, game, state, client):
             save_state(game, state)
             return ('Session ended; no new validated FPS plan draft to upload.'
                     if legacy_fps else 'Session ended; no new validated draft to upload.')
+        if (superseded := (_draft_superseded_by_monitored(state, game, draft)
+                           if not (game == 'fps' and _operator_fps_revision(draft)) else None)):
+            session.update(status='no_candidate', error=superseded)
+            if game == 'racing' and session.get('continuous_work'):
+                racing_experiment.record_opportunity(state, session.get('round_at'), selected_id, 'superseded', superseded)
+            save_state(game, state)
+            return superseded
         try:
             deadline = sessions.timestamp(session['round_at'])-timedelta(minutes=10)
             with sessions.until(deadline.isoformat()):
@@ -1137,6 +1152,12 @@ def session_step(cfg, game, state, client):
         session['functional_keys'] = sorted(seen | {functional_key})
         archive = STATE/'sessions'/session['id']; archive.mkdir(parents=True,exist_ok=True)
         (archive/f"{session['attempts']:04d}.json").write_text(json.dumps(state['draft'],ensure_ascii=False))
+    elif game == 'fps' and fps_plan_workflow.is_monitor_retry_plan(state.get('fps_planning')):
+        retry_at = ((state.get('fps_planning') or {}).get('hosted_context') or {}).get('retry_at')
+        session['status'] = 'waiting_evidence'
+        session['monitor_retry_wait'] = True
+        if retry_at:
+            session['retry_at'] = retry_at
     elif not interrupted: session['no_progress'] += 1
     save_state(game, state)
     return f"Session cycle {session['attempts']}: {session['accepted']} validated revisions; release {session['upload_at']}."
@@ -1974,6 +1995,36 @@ def _fps_runtime_inputs(code, strategy):
               'evaluator_sha256':hashlib.sha256(Path(fps_live_budget.__file__).read_bytes()).hexdigest(),
               'maps':[(r['map']['id'],r['map_sha256']) for r in records]}
     return archive,records,identity
+
+
+def _draft_superseded_by_monitored(state, game, draft):
+    """Return a clear message when monitored account moved past the draft's parent build."""
+    if not isinstance(draft, dict) or not draft:
+        return None
+    latest = monitor_accounts.baseline(state, game) or {}
+    active_vid = latest.get('version_id')
+    active_sha = latest.get('bundle_sha256')
+    if not active_vid and not active_sha:
+        return None
+    if game == 'fps':
+        from coach import fps_plan_workflow
+        if not fps_plan_workflow.is_monitored_played(draft):
+            return None
+        ref = (draft.get('fps_plan') or {}).get('reference') or {}
+        draft_vid = ref.get('agx_version_id')
+        draft_sha = ref.get('bundle_sha256')
+    elif game == 'racing':
+        played = draft.get('played_parent') or {}
+        draft_vid = played.get('version_id')
+        draft_sha = played.get('bundle_sha256')
+    else:
+        return None
+    if (active_vid and draft_vid and draft_vid != active_vid) or (
+            active_sha and draft_sha and draft_sha != active_sha):
+        label = 'FPS' if game == 'fps' else 'Racing'
+        return (f'Draft targeted {label} version {str(draft_vid or draft_sha or "")[:8]}, '
+                f'superseded by active monitored version {str(active_vid or active_sha or "")[:8]}.')
+    return None
 
 
 def validate_release(game,state,selected_id,*,draft=None):

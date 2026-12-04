@@ -173,7 +173,7 @@ def protected_matches(state):
 
 
 def _setup(state, focus):
-    from coach import loop
+    from coach import bundle as packager, loop, training
     trace = focus.get('training') or {}
     if not trace.get('version_id') or not trace.get('source_hash'):
         return None
@@ -189,20 +189,24 @@ def _setup(state, focus):
                 packaged = {name: bundle.read(name).decode() for name in bundle.namelist()
                             if name.endswith('.py') and name not in ('agent.py', 'strategy.py')}
             for code in (wrapper, racing_driver.snapshot(wrapper, driver), manifest.get('racing_source')):
-                if code is not None and loop.digest(book, code) == manifest['draft_id']:
-                    # Older releases referenced the then-current default
-                    # driver by wrapper alone. Recover that driver from ZIP.
-                    source_wrapper, source_driver = racing_driver.unpack(code)
-                    if source_wrapper != wrapper or (racing_driver.is_snapshot(code) and
-                            racing_driver.packaged_sources(source_driver, code=code) != packaged):
-                        continue
-                    if source_driver != driver and not racing_driver.is_snapshot(code):
+                if code is None or loop.digest(book, code) != manifest['draft_id']:
+                    continue
+                source_wrapper, source_driver = racing_driver.unpack(code)
+                snapshot = racing_driver.is_snapshot(code)
+                direct_match = source_wrapper == wrapper and (
+                    not snapshot or racing_driver.packaged_sources(source_driver, code=code) == packaged)
+                if direct_match or packager.build('racing', book, code) == archive.read_bytes():
+                    # Older releases referenced the then-current default driver by wrapper alone.
+                    if not snapshot and source_driver != driver:
                         code = racing_driver.snapshot(wrapper, driver)
-                    return {'strategy': book, 'code': code, 'id': manifest['draft_id'], 'ready': True,
-                            'source_id': loop.digest(book, code),
-                            'series_version': manifest['local_version'], 'archive': str(archive),
-                            'bundle_sha256': manifest['bundle_sha256']}
-        except (OSError, ValueError, KeyError, SyntaxError, TypeError, zipfile.BadZipFile):
+                    parent = {'strategy': book, 'code': code, 'source_id': loop.digest(book, code),
+                              'archive': str(archive), 'bundle_sha256': manifest['bundle_sha256']}
+                else:
+                    # A historical packager may have compacted these sources differently.
+                    stat = archive.stat()
+                    parent = _restored_parent(archive, manifest['bundle_sha256'], stat.st_size, stat.st_mtime_ns)
+                return {**parent, 'id': manifest['draft_id'], 'ready': True, 'series_version': manifest['local_version']}
+        except (OSError, ValueError, KeyError, SyntaxError, TypeError, zipfile.BadZipFile, training.EvidenceUnavailable):
             continue
     return None
 
@@ -241,15 +245,20 @@ def restore_parent(store, digest):
 
 @lru_cache(maxsize=4)
 def _restored_parent(path, digest, size, mtime_ns):
-    from coach import bundle, loop, racing_validation, training
+    from coach import bundle, loop, racing_assets, racing_validation, training
     blob = racing_validation.archive({'archive': path, 'bundle_sha256': digest})
     racing_validation.package_integrity(blob)
     with zipfile.ZipFile(io.BytesIO(blob)) as played:
         book = series.archive_book(played)
         modules = {name: played.read(name).decode() for name in played.namelist()
                    if name.endswith('.py') and name not in ('agent.py', 'formula_driver.py', 'strategy.py')}
+        standard_weights = set(racing_assets.bundled_files())
+        extra_weights = {
+            name: played.read(name) for name in sorted(played.namelist())
+            if name.startswith('weights/') and name.endswith('.npz') and name not in standard_weights
+        }
         code = racing_driver.snapshot(played.read('agent.py').decode(), played.read('formula_driver.py').decode(),
-                                      modules=modules)
+                                      modules=modules, extra_weights=extra_weights)
         design = json.loads(played.read('design.json'))
         with zipfile.ZipFile(io.BytesIO(bundle.build('racing', book, code))) as rebuilt:
             reconstructed = json.loads(rebuilt.read('design.json'))['design']
@@ -343,7 +352,7 @@ def played_parent(state, focus):
         played = series.played_identity('racing', focus)
         if played and not monitor_accounts.baseline_issue(state, 'racing', played):
             try:
-                newest = state['racing_monitor_upload']['latest']
+                newest = monitor_accounts.baseline(state, 'racing')
                 baseline = {**restore_parent(training.STORE.parent, played['bundle_sha256']),
                             'series_version': newest['number'], 'ready': True}
                 replay = {**focus, 'racing_archive': {key: baseline[key] for key in

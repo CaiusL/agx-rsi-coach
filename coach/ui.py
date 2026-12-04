@@ -387,7 +387,7 @@ def draft_view(state: dict) -> dict | None:
     draft = state.get("draft") or {}
     if not draft.get("strategy"):
         return None
-    from coach.loop import draft_id
+    from coach.loop import _draft_superseded_by_monitored, draft_id
     identity = draft_id(draft)
     report = draft.get("report") or (state.get("code_best") or {}).get("report") or ""
     game = "racing" if draft["strategy"].get("stops") else "fps"
@@ -417,8 +417,11 @@ def draft_view(state: dict) -> dict | None:
             "series_version":draft.get('series_version'),"release_files":draft.get('release_files'),
             "fields": {key: draft["strategy"].get(key) for key in fields if key in draft["strategy"]},
             "experiment": draft.get("experiment"),
-            "release_blocker": fps_draft_release_blocker(state, draft)
-            if game == 'fps' and draft.get('uploaded_id') != identity else None,
+            "superseded": _draft_superseded_by_monitored(state, game, draft)
+            if draft.get('uploaded_id') != identity else None,
+            "release_blocker": (fps_draft_release_blocker(state, draft) if game == 'fps'
+                                else _draft_superseded_by_monitored(state, game, draft))
+            if draft.get('uploaded_id') != identity else None,
             "completion":completion,
             "speed_target_probe": (draft.get("assessment") or {}).get("speed_target_probe"),
             "revision": draft.get("revision") or 1, "ready": draft.get("ready", True),
@@ -440,7 +443,7 @@ def manual_result_view(state,game):
         focus = slot.get('last') or {}
         trace = focus.get('training') or {}
         if focus.get('match_id') and hosted.get('match_id'):
-            latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+            latest = monitor_accounts.baseline(state, 'fps') or {}
             if state.get('fps_monitor_upload') and latest.get('version_id') and latest.get('bundle_sha256'):
                 pin = {'agx_version_id': latest['version_id'], 'bundle_sha256': latest['bundle_sha256']}
             else:
@@ -480,7 +483,7 @@ def manual_result_view(state,game):
                  set(result.get('blockers') or []) == {'duplicate_functional'})
     if duplicate or result.get('status') in ('no_candidate', 'duplicate_skipped', 'waiting_evidence',
                                               'waiting_runtime', 'evidence_ready'):
-        from coach.loop import draft_id
+        from coach.loop import _draft_superseded_by_monitored, draft_id
         draft = state.get('draft') or {}
         result = {key:value for key,value in result.items() if key != 'retained_draft'}
         identity = draft.get('id')
@@ -501,6 +504,10 @@ def manual_result_view(state,game):
                 'platform_number':platform_number, 'ready':True, 'uploaded':published}}
             if game == 'fps' and not published:
                 result['retained_draft']['release_blocker'] = fps_draft_release_blocker(state, draft)
+            if not published and (superseded := _draft_superseded_by_monitored(state, game, draft)):
+                result['retained_draft']['superseded'] = superseded
+                if game == 'racing':
+                    result['retained_draft']['release_blocker'] = superseded
             if duplicate:
                 result = {**result, 'status':'duplicate_skipped',
                           'reason':'This setup has already been evaluated in the current session.'}

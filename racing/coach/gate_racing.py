@@ -24,8 +24,11 @@ def run(folder):
     record('driver_api',all(callable(getattr(driver,k,None)) for k in ('Driver','load_plan','load_mechanics')),
            'Candidate exports the dispatcher/asset loading contract')
     agent.init({'contract_id':'rsi-racing-4.4','seat':0,'role':0,'seed':1,'weights_dir':str(folder)})
+    loader=getattr(agent,'_load_main',None)
     for track in ('parkland','highland','crossover'):
         bound=agent._drivers.get(track)
+        if bound is None and callable(loader):
+            bound=loader(track)
         record('driver_bind_'+track,bound is not None and bound.length>0,
                'Candidate constructed using this track\'s validated numeric assets')
     action=agent.act({'phase':'qualifying'})
@@ -113,6 +116,9 @@ def experiment_checks(folder, baseline, grid, scope, budget_ms=None):
                 if phase == 'race' and profile in ('dry', 'damp'):
                     before_driver, after_driver = before._drivers[track], after._drivers[track]
                     def mandatory_pit(driver):
+                        active = getattr(driver, '_opening_race_driver', None)
+                        if active is not None and not hasattr(driver, 'c') and hasattr(active, 'c'):
+                            driver = active
                         compound = driver.c['compound']
                         driver.s = driver.p['pit_entry_s'] - 50
                         driver.c.update(pit_state=0, lap=observation['laps_total'] - 2)

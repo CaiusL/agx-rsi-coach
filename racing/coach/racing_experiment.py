@@ -13,7 +13,8 @@ from coach.omlx import OmlxError, OmlxPromptBudgetError, OmlxTransportError, cha
 
 SCHEMA = 1
 STATE_KEY = 'racing_research'
-AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v4'
+AUTHORSHIP_CONTRACT = 'racing-exact-authoring-v5'
+DIAGNOSIS_LOOKUP_LIMIT = 4
 AUTHORSHIP_FAILURES = ('authorship', 'parse', 'contract')
 ARTIFACT_FIELDS = frozenset(('methods', 'edits', 'parameters', 'helpers', 'modules'))
 ARTIFACT_METADATA = frozenset(('name', 'decision', 'reason', 'thesis', 'evidence', 'notes',
@@ -521,10 +522,13 @@ def memory(state, focus):
 
 
 def basis(cfg, state, focus, parent):
+    from coach import racing_execution
+    audit_status = racing_execution.current(focus or {}, release.STORE.parent).get('status')
     return racing_validation.sha(json.dumps([SCHEMA, parent['bundle_sha256'], focus.get('match_id'),
         (focus.get('public_analysis') or {}).get('schema'), (focus.get('training') or {}).get('sha256'),
         state.get('improvement_plan_generation', 0), getattr(cfg, 'omlx_model', None),
         AUTHORSHIP_CONTRACT, racing_validation.fingerprint(), policy(state)['callback_budget_ms'],
+        'verified_replay' if audit_status == 'verified_replay' else None,
         [(row['match_id'], (row.get('package') or {}).get('bundle_sha256'), row.get('analysis_schema'))
          for row in list((state.get(STATE_KEY) or {}).get('official', {}).values())[-16:]],
         (state.get(STATE_KEY) or {}).get('calibration', [])], sort_keys=True).encode())
@@ -566,7 +570,7 @@ def previous_context_failure(state):
 
 
 def diagnosis_context(state, focus, parent):
-    from coach import racing_winner_ghosts
+    from coach import racing_execution, racing_winner_ghosts
     research = data(state)
     result = research['official'].get(focus.get('match_id')) or official_record(focus) or {}
     track, weather = result.get('track'), result.get('weather')
@@ -580,18 +584,23 @@ def diagnosis_context(state, focus, parent):
     modules, _ = racing_driver.package_support(parent['code'])
     # Read access is broader than edit access. Protected methods and dispatcher
     # bindings may be inspected without becoming authorized implementation keys.
-    _, sources = racing_prompt.source_records({
+    indexes, sources = racing_prompt.source_records({
         **{name: ast.unparse(node) for name, node in nodes.items()},
         **{'module.' + filename.removesuffix('.py'): body for filename, body in modules.items()},
         'module.agent': wrapper,
     })
     lookup.update(sources)
     lookup['champion:strategy'] = parent['strategy']
+    current_ref = racing_prompt.register_race(lookup, result) if result else None
+    if current_ref:
+        lookup['current_race_reference'] = lookup[current_ref]
+        if f'{current_ref}:fields' in lookup:
+            lookup['current_race_reference:fields'] = lookup[f'{current_ref}:fields']
     previous = state.get('improvement_plan') or {}
     required = {
         'champion': racing_prompt.champion_summary(parent),
         'current_race': racing_prompt.official_summary(result, current=True) if result else None,
-        'current_race_reference': racing_prompt.register_race(lookup, result) if result else None,
+        'current_race_reference': current_ref,
         'current_objective': previous.get('objective') if previous.get('source_match_id') == focus.get('match_id') else None,
         'historical_discrepancy': racing_validation.PARKLAND_P9,
         'adverse_official': racing_prompt.adverse_official(research, track, weather, parent['bundle_sha256'], result.get('match_id')),
@@ -608,6 +617,12 @@ def diagnosis_context(state, focus, parent):
     # contract exceed its budget. Keep each complete diagnostic field optional.
     leading = [('previous_context_failure', key, value)
                for key, value in (previous_context_failure(state) or {}).items()]
+    audit = racing_execution.current(focus or {}, release.STORE.parent)
+    if audit.get('status') == 'verified_replay':
+        compact_audit = racing_execution.compact(audit, focus or {})
+        lookup['current_race:execution_audit'] = compact_audit
+        leading.append(('current_race_detail', 'execution_audit', racing_prompt.fields(
+            compact_audit, 'status', 'calls', 'first_wet_race_elapsed_s', 'phases', 'sectors')))
     legacy = sorted(enumerate(state.get('racing_sim_attempts') or []),
                     key=lambda item: (item[1].get('baseline_sha256') == parent['bundle_sha256'],
                                       str(item[1].get('scope') or '').startswith(f'{track}:'), item[0]), reverse=True)
@@ -628,6 +643,8 @@ def diagnosis_context(state, focus, parent):
             row, 'seat', 'position', 'same_lap_crossings', 'largest_section_deficits', 'matched_section_passages')))
     if result.get('own_incident_events'):
         leading.insert(0, ('current_race_detail', 'incidents', result['own_incident_events'][:2]))
+    if 'index:source:1' in sources:
+        leading.append(('source_catalog', 'index:source:1', sources['index:source:1']))
     ghost = racing_winner_ghosts.catalog(release.STORE.parent)
     for row in [item for item in ghost.get('known_best', []) if item.get('track') == track][:3]:
         leading.append(('winner_reference', str(row.get('match_id') or len(leading)),
@@ -654,7 +671,8 @@ def _propose_plan(cfg, state, focus, parent):
         'failures prefer the smallest supported change to existing methods/parameters; declare extensions only if necessary. '
         'Respect package_budget: scoped method edits add scoped_adapter_overhead_bytes plus a copy of each edited method body; '
         'when source headroom is tight, choose compact methods or parameters. Use measure launch only for launch-only work. '
-        'Alternatively return need_evidence or no_change with reason.', required, optional, lookup, 3000)
+        'Alternatively return need_evidence or no_change with reason.', required, optional, lookup, 3000,
+        lookup_limit=DIAGNOSIS_LOOKUP_LIMIT)
     return _plan(parent, proposal)
 
 

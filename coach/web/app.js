@@ -236,11 +236,13 @@
     select.disabled = false;
     apply.disabled = !select.value || select.value === requested;
     const latest = control.latest ? `Latest admitted ${label} upload v${control.latest.number} · ${control.latest.played_count ?? 0} verified matches` : null;
+    const baseline = control.baseline && control.baseline.version_id !== control.latest?.version_id
+      ? `Monitored ${label} baseline v${control.baseline.number}` : null;
     const played = control.played ? `Last verified replay ${control.played.version_id.slice(0, 8)}` : null;
     const pending = control.accounts?.find(row => row.id === control.pending?.account);
     $(game + "MonitorMessage").textContent = pending
       ? `Switch to ${pending.label} queued. The current coach cycle finishes first.`
-      : [latest, played, control.reason, ...(control.destination_releases || []).map(release =>
+      : [latest, baseline, played, control.reason, ...(control.destination_releases || []).map(release =>
         `${release.label} activation ${release.version_id.slice(0, 8)} · ${release.played_count} verified matches`)]
         .filter(Boolean).join(" · ") || `Waiting for the coach to read ${label} versions.`;
   }

@@ -316,6 +316,24 @@ def test_monitored_played_runtime_adopts_publishable_candidate_without_manual_pi
     assert loop.validate_fps_plan_release(case.state, candidate)[0] == 'FPS plan package failed preflight.'
 
 
+@pytest.mark.parametrize('fault', ['missing_zip', 'wrong_zip', 'faulted_replay'])
+def test_dashboard_requires_exact_healthy_monitored_runtime(monitored_runtime, monkeypatch, fault):
+    from coach import release
+
+    case = monitored_runtime
+    monkeypatch.setattr(fps_plan, 'protected_runtime_pin', lambda _: None)
+    assert fps_runtime_identity.view(case.state, case.focus, release.STORE.parent)['protected_runtime']
+    if fault == 'missing_zip':
+        case.original.unlink()
+    elif fault == 'wrong_zip':
+        case.original.write_bytes(case.archive)
+    else:
+        case.focus['training']['counts'] = {'fault_calls': 1}
+    report = fps_runtime_identity.view(case.state, case.focus, release.STORE.parent)
+    assert report['latest_played']['version_id'] == case.release['version_id']
+    assert report['protected_runtime'] is None
+
+
 def test_monitored_played_runtime_keeps_local_review_and_uncorroborated_win_non_publishable(monitored_runtime, monkeypatch):
     from coach import loop, release, ui
 

@@ -172,24 +172,50 @@ def build(game: str, strategy: dict, code: str | None = None) -> bytes:
         profile_files=bundled_overrides(code)
         code,driver=unpack(code)
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        agent = code.encode() if code is not None else (runtime_dir(game) / "agent.py").read_bytes()
-        _write(bundle,"agent.py",agent)
-        _write(bundle,"strategy.py",render(strategy).encode())
-        if game=='fps':
-            for name,data in fps_assets(agent.decode(),allow_legacy=False).items():_write(bundle,name,data)
         if game == "racing":
-            from coach.racing_driver import packaged_sources
-            template = ensure_racing_template()
-            for name, source in packaged_sources(driver if driver is not None else (template/'agent.py').read_bytes().decode(), code=source_snapshot).items():
-                _write(bundle, name, source.encode())
-            _write(bundle,"plan.npz",(template/'plan.npz').read_bytes())
-            _write(bundle,"mechanics.npz",(template/'mechanics.npz').read_bytes())
             from coach.racing_assets import bundled_files
-            for name,path in sorted(bundled_files().items()):
-                _write(bundle,name,profile_files.get(name,path.read_bytes()))
+            from coach.racing_driver import compact_source, package_extra_weights, package_support, packaged_sources
+            from coach.racing_strategy import compact_dispatcher
+            template = ensure_racing_template()
+            agent_text = code if code is not None else (runtime_dir(game) / "agent.py").read_bytes().decode()
+            strategy_bytes = render(strategy).encode()
+            driver_text = driver if driver is not None else (template / 'agent.py').read_bytes().decode()
+            packaged = packaged_sources(driver_text, code=source_snapshot)
             base = json.loads((template / "design.json").read_text())
             document = design_document(base, strategy)
-            _write(bundle,"design.json",json.dumps(document,indent=2,sort_keys=True).encode())
+            design_bytes = json.dumps(document, indent=2, sort_keys=True).encode()
+            extra_weights = package_extra_weights(source_snapshot) if source_snapshot is not None else {}
+            total_source = (len(agent_text.encode()) + len(strategy_bytes)
+                            + sum(len(source.encode()) for source in packaged.values()) + len(design_bytes))
+            if (total_source > 1024 ** 2 or len(agent_text.encode()) > 256 * 1024
+                    or any(len(packaged[k].encode()) > 256 * 1024 for k in ('formula_driver.py', 'formula_pace.py') if k in packaged)):
+                agent_text = compact_dispatcher(agent_text)
+                packaged['formula_driver.py'] = compact_source(packaged['formula_driver.py'])
+                if 'formula_pace.py' in packaged and 'formula_pace.py' not in package_support(source_snapshot)[0]:
+                    packaged['formula_pace.py'] = compact_source(packaged['formula_pace.py'])
+                compact_design = json.dumps(document, separators=(',', ':'), sort_keys=True).encode()
+                if len(compact_design) < len(design_bytes):
+                    design_bytes = compact_design
+            _write(bundle, "agent.py", agent_text.encode())
+            _write(bundle, "strategy.py", strategy_bytes)
+            for name, source in packaged.items():
+                _write(bundle, name, source.encode())
+            _write(bundle, "plan.npz", (template / 'plan.npz').read_bytes())
+            _write(bundle, "mechanics.npz", (template / 'mechanics.npz').read_bytes())
+            bundled = bundled_files()
+            for name, path in sorted(bundled.items()):
+                _write(bundle, name, profile_files.get(name, path.read_bytes()))
+            for name, data in sorted(extra_weights.items()):
+                if name not in bundled:
+                    _write(bundle, name, data)
+            _write(bundle, "design.json", design_bytes)
+        else:
+            agent = code.encode() if code is not None else (runtime_dir(game) / "agent.py").read_bytes()
+            _write(bundle, "agent.py", agent)
+            _write(bundle, "strategy.py", render(strategy).encode())
+            if game == 'fps':
+                for name, data in fps_assets(agent.decode(), allow_legacy=False).items():
+                    _write(bundle, name, data)
     return buffer.getvalue()
 
 

@@ -77,10 +77,10 @@ def test_large_histories_keep_current_attributed_result_and_retrieve_exact_adver
     assert len(first.get('experiment_history', {})) < 200
     assert 'same_race_benchmark' not in first
     assert second['requested_detail']['index:official:1']['entries']['race:relevant']['weather'] == 'wet'
-    assert second['context_lookups_remaining'] == 1
+    assert second['context_lookups_remaining'] == racing_experiment.DIAGNOSIS_LOOKUP_LIMIT - 1
     assert third['requested_detail']['race:relevant'] == relevant
     assert third['requested_detail']['simulation:adverse:1'] == adverse
-    assert third['context_lookups_remaining'] == 0
+    assert third['context_lookups_remaining'] == racing_experiment.DIAGNOSIS_LOOKUP_LIMIT - 2
     for call in provider.call_args_list:
         assert racing_prompt.prompt_usage(cfg, call.args[2], 3000)['wire_bytes'] <= 21_600
     assert len(retained['official']) == 242
@@ -521,7 +521,15 @@ def test_compact_racing_adapter_budget_reporting_and_legacy_upgrade(tmp_path, mo
         'brake_capacity': 'def brake_capacity(self):\n    return 6.0'}})
     racing_validation.package_integrity(build('racing', compact_cand['strategy'], compact_cand['code']))
 
+    medium_artifact = {'name': 'compacted-brake', 'methods': {
+        'brake_capacity': 'def brake_capacity(self):\n    x = ' + repr('z' * 4000) + '\n    return 6.0'}}
+    compacted_cand = racing_strategy.apply(parent, plan, medium_artifact)
+    compacted_blob = build('racing', compacted_cand['strategy'], compacted_cand['code'])
+    racing_validation.package_integrity(compacted_blob)
+    assert racing_strategy.package_changes(tight_blob, compacted_blob, parent, compacted_cand, plan, medium_artifact)
+
+    oversized_n = max(4000, budget['available_edit_bytes'] + 4000)
     bloated_cand = racing_strategy.apply(parent, plan, {'name': 'bloated-brake', 'methods': {
-        'brake_capacity': 'def brake_capacity(self):\n    x = ' + repr('z' * 4000) + '\n    return 6.0'}})
+        'brake_capacity': 'def brake_capacity(self):\n    x = ' + repr('z' * oversized_n) + '\n    return 6.0'}})
     with pytest.raises(racing_driver.PackageBudgetError, match='exceeds the kit source budget'):
         racing_validation.package_integrity(build('racing', bloated_cand['strategy'], bloated_cand['code']))

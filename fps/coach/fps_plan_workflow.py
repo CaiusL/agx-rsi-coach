@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import functools
 import hashlib
 import json
+import math
 import re
 import tempfile
 import time
@@ -34,6 +35,15 @@ def should_defer(plan, context=None):
     return (plan.get('decision') in DEFERRED
             and (context is None or plan.get('context') == context)
             and not fps_plan_lifecycle.retryable_deferral(plan))
+
+
+def is_monitor_retry_plan(plan):
+    """Identify cached FPS deferrals caused only by transient monitor unavailability."""
+    if not isinstance(plan, dict) or plan.get('decision') != 'need_evidence':
+        return False
+    hosted = plan.get('hosted_context') or {}
+    return bool(hosted.get('monitor_retryable') is True
+                or hosted.get('monitor_status') == monitor_accounts.RETRYABLE_STATUS)
 
 PROPOSAL_MAX_TOKENS = None
 RECOVERY_MAX_TOKENS = 3000
@@ -112,7 +122,7 @@ def _attribute(state, observation, reference):
     # Match the retained identity sources used by series.played_bundles.
     # The exact ZIP and protected gameplay members are still checked below.
     releases += (state.get('counted_series') or {}).get('releases') or []
-    if latest := (state.get('fps_monitor_upload') or {}).get('latest'):
+    if latest := monitor_accounts.baseline(state, 'fps'):
         releases.append(latest)
     selected = next((row for row in releases if observation['version_id'] and observation['source_hash']
                      and row.get('version_id') == observation['version_id']
@@ -299,8 +309,8 @@ def _find_archives_by_sha256(digest, *, state=None, focus=None):
 
 
 def monitored_archives(state, focus):
-    """Find local copies of the exact latest upload named by this own-seat replay."""
-    latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+    """Find local copies of the monitored baseline named by this own-seat replay."""
+    latest = monitor_accounts.baseline(state, 'fps') or {}
     played = series.played_identity('fps', focus)
     if not latest or not played or any(latest.get(k) != played[k] for k in ('version_id', 'bundle_sha256')):
         return
@@ -315,7 +325,7 @@ def monitored_reference(state, focus, observation, *, research_only=False):
             or (observation['version_id'], observation['source_hash']) != (played['version_id'], played['bundle_sha256'])
             or observation['round_wins'] != focus.get('round_wins')):
         raise ValueError('Waiting for a healthy own-seat replay matching the monitored FPS version and result.')
-    latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+    latest = monitor_accounts.baseline(state, 'fps') or {}
     protected = latest['protected_sha256'] if 'protected_sha256' in latest else None
     contract_id = latest.get('contract_id')
     error = None
@@ -354,9 +364,9 @@ def draft_study(state, draft):
     focus = None
     if state is not None:
         if 'fps_monitor_upload' in state:
-            latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+            latest = monitor_accounts.baseline(state, 'fps') or {}
             if not latest:
-                raise ValueError('Waiting for the monitored account’s latest FPS upload.')
+                raise ValueError('Waiting for activation or verified play of a monitored FPS version.')
             if latest.get('version_id') != version_id or latest.get('bundle_sha256') != bundle_sha:
                 raise ValueError(
                     f"The draft targets FPS version {version_id[:8]}, which differs from monitored active "
@@ -390,7 +400,7 @@ def require_draft_runtime(state, identity, *, draft=None, study=None, agent_id=N
             version_label=study.identity['reference'].get('agx_version_id'))
         return study
     if state is not None and 'fps_monitor_upload' in state:
-        latest = (state.get('fps_monitor_upload') or {}).get('latest') or {}
+        latest = monitor_accounts.baseline(state, 'fps') or {}
         if 'protected_sha256' in latest:
             fps_plan.require_protected_runtime(
                 target_agent, identity,
@@ -435,7 +445,7 @@ def planning_context(cfg, state):
             _evaluator_key(), _fixture_key(), validation_policy.view('fps'),
             state.get('fps_retry_generation'), state.get('improvement_plan_generation'),
             bool(upload_control.local_rsi_enabled('fps')), bool(upload_control.monitoring_only()),
-            (state.get('fps_monitor_upload') or {}).get('latest'), monitor_accounts.baseline_issue(state, 'fps')]
+            monitor_accounts.baseline(state, 'fps'), monitor_accounts.baseline_issue(state, 'fps')]
 
 
 def _played_plan(state, focus, reference, hosted):
@@ -653,6 +663,53 @@ def _fallback_target(choices, plan, map_id, review):
     return None
 
 
+FIRST_CONTACT_STALL_MIN_S = 0.25
+FIRST_CONTACT_ALIGNED_YAW_DEG = 35.0
+FIRST_CONTACT_WIDE_STALL_MIN_S = 0.50
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _first_contact_stalled(row):
+    if 'first_fire_request_s' in row:
+        return False
+    contact = row.get('first_contact') or {}
+    if not contact.get('weapon_ready_on_first_visible'):
+        return False
+    visible_s = contact.get('continuous_visible_s')
+    if not _number(visible_s):
+        return False
+    yaw_error = contact.get('yaw_error_deg')
+    min_s = (FIRST_CONTACT_WIDE_STALL_MIN_S
+             if _number(yaw_error) and yaw_error > FIRST_CONTACT_ALIGNED_YAW_DEG
+             else FIRST_CONTACT_STALL_MIN_S)
+    return visible_s >= min_s
+
+
+def _caution_needed(outcome, benchmark):
+    if outcome == 'win':
+        return True
+    if not isinstance(benchmark, dict):
+        return outcome == 'draw'
+    if benchmark.get('is_top_frag') is True:
+        return True
+    if benchmark.get('team_leading_damage') and benchmark.get('team_leading_kills'):
+        return True
+    if benchmark.get('strong_hltv') is True:
+        return True
+    if outcome == 'draw':
+        if benchmark.get('status') != 'verified':
+            return True
+        kd = benchmark.get('kd_ratio')
+        adr = benchmark.get('adr')
+        if kd is not None and kd < 0.90 and (adr is None or adr < 65.0):
+            return False
+        return True
+    return False
+
+
 def contribution(focus):
     evidence = fps_contribution.benchmark(focus)
     if evidence['status'] != 'verified':
@@ -662,11 +719,27 @@ def contribution(focus):
     peers = [row for row in public['players'] if row['seat'] // 5 == seat // 5]
     own = next(row for row in peers if row['seat'] == seat)
     evidence.update({field: own[field] for field in
-                     ('hp_damage', 'opening_kills', 'opening_deaths', 'deaths_without_firing')
+                     ('deaths', 'assists', 'hp_damage', 'opening_kills', 'opening_deaths', 'deaths_without_firing')
                      if field in own})
-    evidence['team_leading_damage'] = (type(own.get('hp_damage')) is int and own['hp_damage'] > 0
-        and all(type(row.get('hp_damage')) is int and own['hp_damage'] >= row['hp_damage'] for row in peers))
+    own_dmg = own.get('hp_damage')
+    evidence['team_leading_damage'] = (_number(own_dmg) and own_dmg > 0
+        and all(_number(row.get('hp_damage')) and own_dmg >= row['hp_damage'] for row in peers))
     evidence['team_leading_kills'] = own['kills'] > 0 and all(own['kills'] >= row['kills'] for row in peers)
+    deaths = own.get('deaths')
+    if type(deaths) is int and deaths >= 0:
+        evidence['kd_ratio'] = round(own['kills'] / max(1, deaths), 3)
+    rw = focus.get('round_wins')
+    if isinstance(rw, list) and len(rw) == 2 and all(type(item) is int and item >= 0 for item in rw) and sum(rw) > 0:
+        rounds_played = sum(rw)
+        evidence['rounds_played'] = rounds_played
+        if _number(own_dmg) and own_dmg >= 0:
+            evidence['adr'] = round(own_dmg / rounds_played, 2)
+    kd = evidence.get('kd_ratio')
+    adr = evidence.get('adr')
+    evidence['strong_hltv'] = bool(
+        (kd is not None and kd >= 1.15 and (adr is None or adr >= 70.0))
+        or (kd is not None and kd >= 1.00 and adr is not None and adr >= 75.0)
+    )
     return evidence
 
 
@@ -740,14 +813,38 @@ def classify_admission(tactical, *, experimental=None):
     }
 
 
-def publication_policy_issue(receipt, assessment):
+def _strong_paired_gain(assessment):
+    if not isinstance(assessment, dict) or assessment.get('gain') is not True:
+        return False
+    if assessment.get('admissible') is not True:
+        return False
+    summary = assessment.get('summary')
+    if not isinstance(summary, dict):
+        return False
+    if summary.get('opponent_free_objective_gain') is not True:
+        return False
+    if any(summary.get(key) for key in (
+            'worse_pairs', 'lost_completions', 'lost_defuses_after_setup', 'material_retake_regressions')):
+        return False
+    opening = summary.get('opening_survival') or {}
+    if opening.get('gain') is False:
+        return False
+    if any((row.get('regressions') or 0) > 0 for row in (opening.get('cohorts') or ()) if isinstance(row, dict)):
+        return False
+    return True
+
+
+def publication_policy_issue(receipt, assessment, *, experimental=None):
     """Single source of truth for FPS publication eligibility checks."""
     assessment = assessment or {}
     if assessment.get('admissible') is False:
         return 'The current paired evaluation is not admissible for publication.'
+    if experimental is None:
+        experimental = validation_policy.experimental('fps')
     if receipt.get('caution') and (receipt.get('corroborated') is not True
                                    or assessment.get('gain') is not True):
-        return 'The incumbent has strong results. Publication requires corroboration and a paired benefit.'
+        if not (experimental and _strong_paired_gain(assessment)):
+            return 'The incumbent has strong results. Publication requires corroboration and a paired benefit.'
     return None
 
 
@@ -1041,8 +1138,11 @@ def propose(cfg, state, client, focus, *, local_review=False):
         return (None, 'NOTE fps_plan_tactics: Match failed. Review retained runtime evidence.',
                 {'status': 'match_failed', 'match_id': focus.get('match_id'), 'fault': fault}, 'manual_review')
     if reason := monitor_accounts.baseline_issue(state, 'fps', series.played_identity('fps', focus) or {}):
-        return (None, 'NOTE fps_plan_tactics: ' + reason,
-                {'status': EVIDENCE_HOLD, 'match_id': focus.get('match_id'), 'reason': reason}, 'need_evidence')
+        hosted = {'status': EVIDENCE_HOLD, 'match_id': focus.get('match_id'), 'reason': reason}
+        if monitor_issue := monitor_accounts.retryable_issue(state, 'fps'):
+            hosted.update(monitor_retryable=True, monitor_status=monitor_issue['status'],
+                          retry_at=monitor_issue.get('retry_at'))
+        return (None, 'NOTE fps_plan_tactics: ' + reason, hosted, 'need_evidence')
     monitored = 'fps_monitor_upload' in state
     reference = study = played = None
     try:
@@ -1231,10 +1331,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
             'contribution': benchmark,
         }
         if not choices:
-            stalled = [row for row in review['own_live_rounds']
-                       if (row.get('first_contact') or {}).get('weapon_ready_on_first_visible')
-                       and (row['first_contact'].get('continuous_visible_s') or 0) > 0
-                       and 'first_fire_request_s' not in row]
+            stalled = [row for row in review['own_live_rounds'] if _first_contact_stalled(row)]
             if len(stalled) >= 2:
                 hosted['foundation_review'] = {
                     'level': 'L3', 'component': 'first-contact firing',
@@ -1450,8 +1547,7 @@ def propose(cfg, state, client, focus, *, local_review=False):
     passed, report, tactical = assess(snapshot, focus_for_runtime, archive=archive, **study_kwargs)
     snapshot.update(ready=passed, report=report, assessment=tactical)
     if guided:
-        caution = bool(outcome in ('win', 'draw') or benchmark.get('is_top_frag') is True
-                       or benchmark.get('team_leading_damage') and benchmark.get('team_leading_kills'))
+        caution = _caution_needed(outcome, benchmark)
         receipt_candidate = {'caution': caution, 'corroborated': repeated}
         policy_block = publication_policy_issue(receipt_candidate, tactical)
         eligible = bool(not research_only and passed and policy_block is None)

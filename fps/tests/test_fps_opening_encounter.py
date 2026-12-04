@@ -2,11 +2,11 @@
 
 from types import SimpleNamespace
 
-from coach import fps_engine_maps, fps_engine_sim, fps_opening_encounter, fps_plan, fps_plan_evidence
+from coach import fps_engine_maps, fps_engine_sim, fps_opening_encounter, fps_plan, fps_plan_evidence, fps_plan_workflow
 from coach.fps_tactics import base_observation
 
 
-def test_nevaio_style_route_slowdown_leaves_opening_survival_unmeasured(monkeypatch):
+def _route_evaluation(monkeypatch, deltas, prediction):
     variant = {'before': 'A', 'after': 'B'}
     monkeypatch.setattr(fps_plan, 'verify', lambda *_args, **_kw: {'schema': 1})
     monkeypatch.setattr(fps_plan, 'is_map_schema', lambda _: False)
@@ -19,14 +19,44 @@ def test_nevaio_style_route_slowdown_leaves_opening_survival_unmeasured(monkeypa
     pairs = [{'id': f'nevaio:{i}', 'decision_changed': True,
               'reference': {'arrived': True, 'elapsed_s': 10., 'objective_completed': True},
               'candidate': {'arrived': True, 'elapsed_s': 10. + delta, 'objective_completed': True}}
-             for i, delta in enumerate((2.5, 2.9, 3., 3.2))]
+             for i, delta in enumerate(deltas)]
     monkeypatch.setattr(fps_plan_evidence, '_opening_cases', lambda *_args, **_kw: (pairs, []))
-    result = fps_plan_evidence.evaluate('before', 'after', lever='default_site',
+    return fps_plan_evidence.evaluate('before', 'after', lever='default_site',
         records=[{'map': {'id': 'nevaio-fixture'}, 'map_sha256': 'fixture-map'}],
-        predicted_outcome='opening_survival')
+        predicted_outcome=prediction)
+
+
+def test_nevaio_style_route_slowdown_leaves_opening_survival_unmeasured(monkeypatch):
+    result = _route_evaluation(monkeypatch, (2.5, 2.9, 3., 3.2), 'opening_survival')
     assert result['ok'] and not result['gain']
     assert result['summary']['median_completed_pair_time_delta_s'] == 2.95
     assert result['opening_survival']['status'] == 'unmeasured'
+
+
+def test_dominating_objective_gain_qualifies_for_experimental_caution_exception(monkeypatch):
+    result = _route_evaluation(monkeypatch, (-3., -2., -2., -1.), 'objective_progress')
+    assert result['admissible'] and result['gain']
+    assert result['summary']['opponent_free_objective_gain'] is True
+    assert 'opening_survival' not in result['summary']
+    receipt = {'caution': True, 'corroborated': False}
+    assert fps_plan_workflow.publication_policy_issue(receipt, result, experimental=True) is None
+    assert fps_plan_workflow.publication_policy_issue(receipt, result, experimental=False)
+
+
+def test_first_contact_observation_reports_absolute_weapon_ready_tick():
+    world = SimpleNamespace(geometry=SimpleNamespace(raycast=lambda *_: (False,)))
+    probe = fps_opening_encounter.Encounter(world, {'position': (15, 0, 0), 'reaction_ticks': 18}, 'T')
+    obs = base_observation('attack')
+    obs['me']['crouch'] = False
+    obs['match_tick'] = 360
+    assert probe.observe(obs)
+    probe.act({'fire': True}, 360)
+    for tick in (363, 366, 369):
+        obs['match_tick'] = tick
+        assert probe.observe(obs)
+        ready_at = obs['me']['weapons'][0]['shot_ready']
+        assert ready_at == 369
+        assert (ready_at <= tick) == (tick == 369)
 
 
 def test_first_contact_credits_earlier_response_only_with_objective_progress():
@@ -101,7 +131,8 @@ def test_fixtures_avoid_spawn_los_and_fall_back_to_per_route_on_separated_maps()
         'reference': {'contact_tick': 500, 'damage_before_first_action': 20, 'survived_opening': True, 'arrived': True, 'progress_fraction': 1.0},
         'candidate': {'contact_tick': 500, 'damage_before_first_action': 0, 'survived_opening': True, 'arrived': True, 'progress_fraction': 1.0},
     }])
-    assert summary['status'] == 'measured' and summary['gain'] is True
+    assert summary['status'] == 'unmeasured' and summary['gain'] is False
+    assert summary['cohorts'][0]['matched'] == 0
     assert summary['placements'] == ['per_route']
 
 

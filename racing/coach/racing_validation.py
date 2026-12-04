@@ -109,6 +109,7 @@ def source_budget(parent, *, scoped=False, methods=()):
     driver_bytes = len(driver.encode())
     modules_bytes = sum(len(body.encode()) for body in modules.values())
     design_bytes, extra_source_bytes = 0, 0
+    design_doc = None
     blob = None
     if parent.get('archive') and parent.get('bundle_sha256') and Path(parent['archive']).is_file():
         try:
@@ -122,12 +123,16 @@ def source_budget(parent, *, scoped=False, methods=()):
                 if len(path.parts) == 1 and (path.suffix == '.py' or path.name == 'design.json'):
                     if entry.filename == 'design.json':
                         design_bytes = entry.file_size
+                        design_doc = json.loads(package.read('design.json'))
                     elif entry.filename not in ('agent.py', 'strategy.py', 'formula_driver.py', *modules):
                         extra_source_bytes += entry.file_size
     else:
         from coach.bundle import ensure_racing_template
         base_design = json.loads((ensure_racing_template() / 'design.json').read_text())
-        design_bytes = len(json.dumps(design_document(base_design, parent.get('strategy') or {}), indent=2).encode())
+        design_doc = design_document(base_design, parent.get('strategy') or {})
+        design_bytes = len(json.dumps(design_doc, indent=2, sort_keys=True).encode())
+    compact_design_bytes = (len(json.dumps(design_doc, separators=(',', ':'), sort_keys=True).encode())
+                            if design_doc is not None else design_bytes)
     total_source = wrapper_bytes + driver_bytes + modules_bytes + strategy_bytes + design_bytes + extra_source_bytes
     try:
         adapter_overhead = len(racing_strategy.dispatcher(wrapper).encode()) - wrapper_bytes
@@ -136,11 +141,19 @@ def source_budget(parent, *, scoped=False, methods=()):
     nodes = racing_driver.methods(driver)
     scoped_dup = sum(len(ast.unparse(nodes[name]).encode()) for name in methods if name in nodes) if scoped else 0
     headroom = mib - total_source
-    available = headroom - (adapter_overhead + scoped_dup if scoped else 0)
+    compactable_bytes = (
+        max(0, wrapper_bytes - len(racing_strategy.compact_dispatcher(wrapper).encode()))
+        + max(0, driver_bytes - len(racing_driver.compact_source(driver).encode()))
+        + max(0, design_bytes - compact_design_bytes)
+    )
+    compacted_headroom = headroom + compactable_bytes
+    available = compacted_headroom - (adapter_overhead + scoped_dup if scoped else 0)
     return {
         'source_bytes': total_source,
         'source_limit_bytes': mib,
         'source_headroom_bytes': headroom,
+        'compactable_bytes': compactable_bytes,
+        'compacted_headroom_bytes': compacted_headroom,
         'driver_bytes': driver_bytes,
         'driver_limit_bytes': racing_driver.AGX_SOURCE_LIMIT,
         'driver_headroom_bytes': racing_driver.AGX_SOURCE_LIMIT - driver_bytes,

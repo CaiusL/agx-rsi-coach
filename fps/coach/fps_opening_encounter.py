@@ -6,7 +6,7 @@ WINDOW_TICKS = 180
 MAX_RANGE_M = 32
 LIMITS = ("Stationary opponent with line-of-sight acquisition, reaction delay and fixed damage. "
           "Excludes spawn-sightline placements where map geometry allows; cross-site switches on "
-          "separated maps use per-route lane fixtures (disclosed in placement). Does not model "
+          "separated maps use per-route lane fixtures for diagnostics. Does not model "
           "dynamic enemy rotation timing. Uses synthetic aim and hit rules. Results apply to these local fixtures.")
 
 
@@ -114,7 +114,7 @@ class Encounter:
         observation['visible'] = ([{'seat': self.enemy_seat, 'alive': True, 'x': x, 'y': y, 'z': z,
                                     'crouch': False, 'parts': ['chest']}] if self.visible else [])
         me.update(hp=self.hp, alive=self.hp > 0)
-        me['weapons'][0]['shot_ready'] = max(0, self.own_ready - tick)
+        me['weapons'][0]['shot_ready'] = self.own_ready
         return self.hp > 0
 
     def act(self, action, tick):
@@ -140,18 +140,21 @@ def summarize(rows):
                                          'pairs': 0, 'matched': 0, 'gains': 0, 'regressions': 0})
         counts['pairs'] += 1
         before, after = row['reference'], row['candidate']
-        exercised = all(arm.get('contact_tick') is not None and not arm.get('error') for arm in (before, after))
+        same_opposition = ((row.get('fixture') or {}).get('placement') != 'per_route'
+                           and before.get('fixture_position') == after.get('fixture_position'))
+        exercised = same_opposition and all(arm.get('contact_tick') is not None and not arm.get('error')
+                                            for arm in (before, after))
         completed = bool(after.get('arrived'))
         progress_loss = ((before.get('arrived') and not completed)
                          or after.get('progress_fraction', 0) + .1 < before.get('progress_fraction', 0))
         survival_loss = before.get('survived_opening') is True and after.get('survived_opening') is False
         damage = [arm.get('damage_before_first_action') for arm in (before, after)]
         measured_damage = None not in damage
-        regression = bool(progress_loss or (exercised and (survival_loss or
-                          (measured_damage and damage[1] > damage[0]))))
+        regression = same_opposition and bool(progress_loss or (exercised and (survival_loss or
+                                              (measured_damage and damage[1] > damage[0]))))
         gain = bool(exercised and completed and not regression and after.get('survived_opening') is True
                     and (before.get('survived_opening') is False or (measured_damage and damage[1] < damage[0])))
-        row.update(matched_contact=exercised, objective_regression=bool(progress_loss),
+        row.update(matched_contact=exercised, objective_regression=same_opposition and bool(progress_loss),
                    regression=regression, gain=gain)
         counts['matched'] += exercised
         counts['gains'] += gain

@@ -4,13 +4,16 @@ Legacy racing code remains a dispatcher string. Driver revisions use an internal
 JSON snapshot; packaging writes ordinary agent.py and formula_driver.py files.
 """
 import ast
+import base64
 import builtins
 import hashlib
+import io
 import json
 import re
 import symtable
 import textwrap
-from pathlib import Path
+import tokenize
+from pathlib import Path, PurePosixPath
 
 from coach.omlx import OmlxError, OmlxJsonConflict
 
@@ -45,13 +48,165 @@ def unpack(code):
     return code,baseline()
 
 
-def snapshot(wrapper,driver,profiles=None,*,base=None,modules=None,pace_imports=None):
+_FSTRING_START = getattr(tokenize, 'FSTRING_START', -1)
+_FSTRING_END = getattr(tokenize, 'FSTRING_END', -1)
+
+
+def _strip_docstrings(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (node.body and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)):
+                if len(node.body) > 1:
+                    node.body = node.body[1:]
+                elif not isinstance(node, ast.Module):
+                    node.body = [ast.Pass()]
+                else:
+                    node.body = []
+    return tree
+
+
+def compact_source(source: str) -> str:
+    """Safely strip comments, docstrings, blank lines, and wide indent while preserving AST."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    doc_starts = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (node.body and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)):
+                expr = node.body[0]
+                needs_pass = len(node.body) == 1 and not isinstance(node, ast.Module)
+                doc_starts[(expr.lineno, expr.col_offset)] = needs_pass
+
+    src_lines = source.splitlines(keepends=True)
+
+    def slice_src(start, end):
+        r1, c1 = start
+        r2, c2 = end
+        if r1 == r2:
+            return src_lines[r1 - 1][c1:c2]
+        parts = [src_lines[r1 - 1][c1:]]
+        parts.extend(src_lines[r1:r2 - 1])
+        parts.append(src_lines[r2 - 1][:c2])
+        return ''.join(parts)
+
+    tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    indent_level = 0
+    lines_out = []
+    cur = []
+    at_line_start = True
+    prev_end_col = 0
+    prev_line = 0
+    skip_stmt = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        ttype, tstr, start, end, _ = tokens[i]
+        i += 1
+        if ttype == tokenize.ENDMARKER:
+            break
+        if ttype == tokenize.ENCODING:
+            continue
+        if ttype == tokenize.INDENT:
+            indent_level += 1
+            continue
+        if ttype == tokenize.DEDENT:
+            indent_level -= 1
+            continue
+        if ttype in (tokenize.NL, tokenize.COMMENT):
+            continue
+        if ttype == tokenize.NEWLINE:
+            if cur:
+                lines_out.append(''.join(cur).rstrip())
+                cur = []
+            at_line_start = True
+            skip_stmt = False
+            continue
+        if skip_stmt:
+            if ttype == tokenize.OP and tstr == ';':
+                skip_stmt = False
+            continue
+        if ttype == tokenize.STRING and start in doc_starts:
+            if doc_starts[start]:
+                if at_line_start:
+                    cur.append(' ' * indent_level)
+                    at_line_start = False
+                cur.append('pass')
+            skip_stmt = True
+            continue
+        if ttype == _FSTRING_START:
+            f_start = start
+            depth = 1
+            f_end = end
+            while i < n and depth > 0:
+                nt, _, _, ne, _ = tokens[i]
+                i += 1
+                if nt == _FSTRING_START:
+                    depth += 1
+                elif nt == _FSTRING_END:
+                    depth -= 1
+                    f_end = ne
+            tstr = slice_src(f_start, f_end)
+            end = f_end
+        if at_line_start:
+            cur.append(' ' * indent_level)
+            at_line_start = False
+        elif start[0] != prev_line or start[1] > prev_end_col:
+            cur.append(' ')
+        cur.append(tstr)
+        prev_line = end[0]
+        prev_end_col = end[1]
+    if cur:
+        lines_out.append(''.join(cur).rstrip())
+    out = ('\n'.join(lines_out) + '\n') if lines_out else ''
+    try:
+        comp_tree = ast.parse(out)
+        if ast.dump(_strip_docstrings(tree)) != ast.dump(_strip_docstrings(comp_tree)):
+            return source
+        compile(out, '<compact>', 'exec')
+    except (SyntaxError, ValueError):
+        return source
+    return out if len(out.encode()) < len(source.encode()) else source
+
+
+def package_extra_weights(code):
+    if not is_snapshot(code):
+        return {}
+    raw = json.loads(code).get('extra_weights') or {}
+    if not isinstance(raw, dict):
+        raise ValueError('Invalid racing extra weights snapshot')
+    weights = {}
+    for name, encoded in raw.items():
+        if not isinstance(name, str) or not isinstance(encoded, str):
+            raise ValueError('Invalid racing extra weight entry')
+        path = PurePosixPath(name)
+        if (path.is_absolute() or '..' in path.parts or path.as_posix() != name
+                or not name.startswith('weights/') or path.suffix != '.npz'):
+            raise ValueError(f'Invalid racing extra weight path: {name}')
+        weights[name] = base64.b64decode(encoded.encode('ascii'), validate=True)
+    return weights
+
+
+def snapshot(wrapper,driver,profiles=None,*,base=None,modules=None,pace_imports=None,extra_weights=None):
     row={'format':FORMAT,'agent':wrapper,'driver':driver}
     if profiles:row['profiles']=profiles
     if base is not None:
-        modules,pace_imports=package_support(base)
+        if modules is None and pace_imports is None:
+            modules,pace_imports=package_support(base)
+        if extra_weights is None:
+            extra_weights=package_extra_weights(base)
     if modules:row['modules']=modules
     if pace_imports:row['pace_imports']=pace_imports
+    if extra_weights:
+        row['extra_weights']={
+            name:(value if isinstance(value,str) else base64.b64encode(value).decode('ascii'))
+            for name,value in sorted(extra_weights.items())
+        }
     return json.dumps(row,sort_keys=True,ensure_ascii=False)
 
 
@@ -62,7 +217,7 @@ def package_support(code):
     imports=row.get('pace_imports','')
     if not isinstance(modules,dict) or not isinstance(imports,str):
         raise ValueError('Invalid racing module snapshot')
-    reserved={'agent.py','strategy.py','formula_driver.py','formula_pace.py'}
+    reserved={'agent.py','strategy.py','formula_driver.py'}
     for name,source in modules.items():
         if name in reserved or not re.fullmatch(r'[a-zA-Z_]\w*\.py',name,flags=re.ASCII):
             raise ValueError(f'Invalid racing helper module name: {name}')
@@ -89,11 +244,29 @@ def methods(source):
     return {n.name:n for n in cls.body if isinstance(n,ast.FunctionDef)}
 
 
+def indentation(line):
+    return line[:len(line) - len(line.lstrip(' \t'))]
+
+
 def packaged_sources(source, *, code=None):
     """Lay out a large driver as ordinary Python modules for AGX admission."""
     modules,pace_imports=package_support(code)
+    if 'formula_pace.py' in modules:
+        # An exact archived ZIP can supply the already split module. Preserve
+        # its bytes and edit the methods defined in the main driver source.
+        if pace_imports:
+            raise ValueError('Archived Racing pace module cannot also be regenerated')
+        if len(source.encode()) > AGX_SOURCE_LIMIT:
+            source = compact_source(source)
+        if len(source.encode()) > AGX_SOURCE_LIMIT:
+            raise PackageBudgetError('formula_driver.py exceeds the AGX 256 KiB source limit')
+        return {'formula_driver.py': source, **modules}
     if len(source.encode()) <= AGX_SOURCE_LIMIT and not pace_imports:
         return {'formula_driver.py': source, **modules}
+    if not pace_imports:
+        compacted = compact_source(source)
+        if len(compacted.encode()) <= AGX_SOURCE_LIMIT:
+            return {'formula_driver.py': compacted, **modules}
 
     tree = ast.parse(source)
     driver = next((node for node in tree.body
@@ -139,10 +312,13 @@ def packaged_sources(source, *, code=None):
             raise ValueError(f'Pace module binding is unavailable for {scope.get_name()}: {", ".join(sorted(unbound))}')
         scopes.extend(scope.get_children())
     for node in sorted([clip, *pace], key=lambda node: node.lineno, reverse=True):
-        indent = '' if node is clip else '    '
+        indent = indentation(lines[node.lineno - 1])
         lines[node.lineno-1:node.end_lineno] = [f'{indent}from formula_pace import {node.name}\n']
     files = {'formula_driver.py': ''.join(lines), 'formula_pace.py': pace_source}
-    for name, text in files.items():
+    for name, text in list(files.items()):
+        if len(text.encode()) > AGX_SOURCE_LIMIT:
+            text = compact_source(text)
+            files[name] = text
         if len(text.encode()) > AGX_SOURCE_LIMIT:
             raise PackageBudgetError(f'{name} exceeds the AGX 256 KiB source limit')
         compile(text, name, 'exec')
@@ -169,7 +345,8 @@ def replace_method(source,name,reply):
     if body(new)==body(old[name]):
         raise UnchangedMethod('Driver method has no semantic change')
     lines=source.splitlines(keepends=True);prior=old[name]
-    lines[prior.lineno-1:prior.end_lineno]=[textwrap.indent(ast.unparse(new),'    ')+'\n']
+    indent = indentation(lines[prior.lineno - 1])
+    lines[prior.lineno-1:prior.end_lineno]=[textwrap.indent(ast.unparse(new),indent)+'\n']
     result=''.join(lines);compile(result,'formula_driver.py','exec')
     return result
 

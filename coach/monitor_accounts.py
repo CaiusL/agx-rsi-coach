@@ -12,6 +12,7 @@ from coach.agx import AgxError, loads
 DEFAULT = 'configured'
 GAMES = ('fps', 'racing')
 DIGEST = re.compile(r'[a-f0-9]{64}')
+RETRYABLE_STATUS = 'monitor_unavailable'
 
 
 def account_id(key):
@@ -88,6 +89,7 @@ def view(cfg, state, store, game):
                       'configured': bool(default_key)},
                      *(row for row in accounts if row != default or row['id'] == selection.get('account'))],
         'latest': {**latest, **played_matches(state, latest)} if latest else None,
+        'baseline': baseline(state, game),
         'played': latest_played(state, game),
         'destination_releases': releases,
         'reason': baseline_issue(state, game),
@@ -160,24 +162,82 @@ def publication_state(cfg, store, game, destination_key):
 
 
 def refresh(state, client, game, competition, now=None):
-    """Read the selected account's newest admitted upload and its provenance."""
+    """Read admission and select the baseline using activation or play evidence."""
     from coach import sessions
 
     now = now or datetime.now(timezone.utc)
     previous = state.get(f'{game}_monitor_upload') or {}
-    if previous.get('retry_at') and now < datetime.fromisoformat(previous['retry_at']):
+    if ('baseline' in previous and previous.get('retry_at')
+            and now < datetime.fromisoformat(previous['retry_at'])):
         return False
-    observation = {'retry_at': (now + timedelta(seconds=60)).isoformat()}
+    observation = {'retry_at': (now + timedelta(seconds=60)).isoformat(), 'baseline': None}
     try:
         with sessions.until((datetime.now(timezone.utc) + timedelta(seconds=8)).isoformat()):
             observation.update(_read_latest(state, client, game, competition))
     except (sessions.Deadline, AgxError, OSError, AttributeError, KeyError, TypeError, ValueError):
+        observation['status'] = RETRYABLE_STATUS
+        observation['retryable'] = True
         observation['reason'] = f'Could not check the monitored account’s latest {label(game)} upload. Retrying shortly.'
     state[f'{game}_monitor_upload'] = observation
     return True
 
 
+def retryable_issue(state, game):
+    """Return structured retry metadata only for transient monitor fetch failures."""
+    observation = (state or {}).get(f'{game}_monitor_upload')
+    if not isinstance(observation, dict):
+        return None
+    if observation.get('retryable') is True or observation.get('status') == RETRYABLE_STATUS:
+        return {
+            'status': observation.get('status') or RETRYABLE_STATUS,
+            'reason': observation.get('reason')
+            or f'Could not check the monitored account’s latest {label(game)} upload. Retrying shortly.',
+            'retry_at': observation.get('retry_at'),
+        }
+    return None
+
+
+def recover_retryable_wait(state, game, now=None):
+    """Clear only monitor-timeout waits and stage stalls after refresh recovers."""
+    if not isinstance(state, dict) or retryable_issue(state, game) is not None:
+        return False
+    from coach import sessions
+
+    changed = False
+    if game == 'fps':
+        from coach import fps_plan_workflow
+
+        if fps_plan_workflow.is_monitor_retry_plan(state.get('fps_planning')):
+            state.pop('fps_planning', None)
+            changed = True
+    research = state.get('research')
+    if isinstance(research, dict) and research.get('monitor_retry_wait'):
+        research.pop('monitor_retry_wait', None)
+        research['retry_at'] = None
+        if research.get('status') == 'waiting_evidence':
+            research['status'] = 'queued'
+        changed = True
+    session = state.get('session')
+    if isinstance(session, dict):
+        if session.get('monitor_retry_wait'):
+            session.pop('monitor_retry_wait', None)
+            session.pop('retry_at', None)
+            changed = True
+        timeout_np = session.pop('monitor_timeout_no_progress', 0)
+        if type(timeout_np) is int and timeout_np > 0:
+            session['no_progress'] = max(0, int(session.get('no_progress') or 0) - timeout_np)
+            changed = True
+        if changed and session.get('enabled') and session.get('status') in ('waiting_evidence', 'stalled'):
+            try:
+                if sessions.stage(session, now) == 'improve':
+                    session['status'] = 'improving'
+            except (KeyError, TypeError, ValueError):
+                pass
+    return changed
+
+
 def _read_latest(state, client, game, competition):
+    from coach import outcomes, series, upload_target
     from coach.loop import admission_of
 
     registration = loads(client.get(
@@ -195,25 +255,58 @@ def _read_latest(state, client, game, competition):
                 and DIGEST.fullmatch(str(row.get('bundle_sha256')))]
     if not versions:
         return {'reason': f'The monitored account has no admitted {label(game)} upload yet.'}
-    row = max(versions, key=lambda version: version['number'])
-    files = row.get('files') or {}
     credential = getattr(client, 'api_key', None)
-    return {'latest': {
-        **{name: row[name] for name in ('version_id', 'bundle_sha256', 'number')},
-        'contract_id': row.get('contract_id'),
-        'account_id': account_id(credential) if isinstance(credential, str) and credential else None,
-        'agent_id': agent,
-        'protected_sha256': {name: entry['sha256'] for name, entry in files.items()
-                             if name != 'strategy.py' and isinstance(entry, dict)
-                             and DIGEST.fullmatch(str(entry.get('sha256')))},
-    }}
+    owner = account_id(credential) if isinstance(credential, str) and credential else None
+
+    def identity(row):
+        protected = {name: entry['sha256'] for name, entry in (row.get('files') or {}).items()
+                     if name != 'strategy.py' and isinstance(entry, dict)
+                     and DIGEST.fullmatch(str(entry.get('sha256')))}
+        return {**{name: row[name] for name in ('version_id', 'bundle_sha256', 'number')},
+                'contract_id': row.get('contract_id'), 'account_id': owner, 'agent_id': agent,
+                **({'protected_sha256': protected} if protected else {})}
+
+    def matches(evidence, row):
+        return bool(evidence and series.matches_publication(evidence, {
+            'account_id': owner, 'agent_id': agent, 'version_id': row['version_id'],
+            'bundle_sha256': row['bundle_sha256'],
+        }))
+
+    latest = max(versions, key=lambda row: row['number'])
+    active = next((row for row in versions if row.get('activation_state') == 'active'), None)
+    if active is None:
+        played = latest_played(state, game)
+        # A receipt may precede the first replay. A subsequent own-seat replay
+        # takes precedence, including when an older version was reactivated.
+        attempts = [state.get('release_attempt') or {}]
+        for account in upload_control.ACCOUNT_VARIABLES:
+            try:
+                attempts.append(upload_target.read(game, account).get('attempt') or {})
+            except ValueError:
+                continue
+        receipts = [series.publication_identity(attempt) for attempt in attempts
+                    if isinstance(attempt, dict) and attempt.get('account_id') == owner]
+        observed = [(outcomes._time({'created_at': receipt['activated_at']}), row)
+                    for receipt in receipts for row in versions if matches(receipt, row)]
+        observed.extend((outcomes._time(_focus(state)), row) for row in versions if matches(played, row))
+        if observed:
+            active = max(observed, key=lambda pair: pair[0])[1]
+    return {'latest': identity(latest), 'baseline': identity(active) if active else None}
+
+
+def baseline(state, game):
+    observation = state.get(f'{game}_monitor_upload') or {}
+    return observation.get('baseline', observation.get('latest'))
+
+
+def _focus(state):
+    return (state.get('B' if state.get('phase') == 'play_B' else 'A') or {}).get('last') or {}
 
 
 def latest_played(state, game):
     from coach import series
 
-    focus = (state.get('B' if state.get('phase') == 'play_B' else 'A') or {}).get('last') or {}
-    return series.played_identity(game, focus)
+    return series.played_identity(game, _focus(state))
 
 
 def played_matches(state, publication):
@@ -232,11 +325,11 @@ def baseline_issue(state, game, played=None):
         return None
     if observation.get('reason'):
         return observation['reason']
-    latest = observation.get('latest')
-    if not latest:
-        return f'Waiting for the monitored account’s latest {label(game)} upload.'
+    target = baseline(state, game)
+    if not target:
+        return f'Waiting for activation or verified play of a monitored {label(game)} version.'
     played = latest_played(state, game) if played is None else played
-    if (not played or any(played.get(field) != latest.get(field) for field in ('version_id', 'bundle_sha256'))
-            or (latest.get('account_id') and not series.matches_publication(played, latest))):
-        return f"Waiting for a verified own-seat replay of the monitored account’s {label(game)} v{latest['number']}."
+    if (not played or any(played.get(field) != target.get(field) for field in ('version_id', 'bundle_sha256'))
+            or (target.get('account_id') and not series.matches_publication(played, target))):
+        return f"Waiting for a verified own-seat replay of the monitored account’s {label(game)} v{target['number']}."
     return None
